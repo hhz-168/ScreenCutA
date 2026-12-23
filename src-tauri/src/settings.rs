@@ -20,6 +20,29 @@ pub struct Settings {
     pub theme: String,
     /// 空字串 = 自動偵測（app 目錄 sidecar / PATH）
     pub ffmpeg_path: String,
+    /// 編輯器各工具的預設值（前端定義結構，後端只驗證是 object 且大小上限）。
+    /// 舊設定檔缺此欄位時補空 object（不可用 #[serde(default)]，
+    /// 那會給 Value::Null 而非 {}）。
+    #[serde(default = "default_tool_defaults")]
+    pub tool_defaults: serde_json::Value,
+}
+
+fn default_tool_defaults() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+/// tool_defaults 上限（序列化後 bytes）。
+pub const MAX_TOOL_DEFAULTS_BYTES: usize = 64 * 1024;
+
+pub fn validate_tool_defaults(value: &serde_json::Value) -> Result<(), String> {
+    if !value.is_object() {
+        return Err("toolDefaults 必須是 object".into());
+    }
+    let len = serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX);
+    if len > MAX_TOOL_DEFAULTS_BYTES {
+        return Err("toolDefaults 太大（上限 64KB）".into());
+    }
+    Ok(())
 }
 
 impl Default for Settings {
@@ -35,6 +58,7 @@ impl Default for Settings {
             language: "zh-TW".into(),
             theme: "system".into(),
             ffmpeg_path: String::new(),
+            tool_defaults: default_tool_defaults(),
         }
     }
 }
@@ -115,6 +139,9 @@ pub fn load(app: &AppHandle) -> Settings {
     }
     if settings.record_fps == 0 || settings.record_fps > 60 {
         settings.record_fps = 24;
+    }
+    if !settings.tool_defaults.is_object() {
+        settings.tool_defaults = default_tool_defaults();
     }
     settings
 }
@@ -198,5 +225,50 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_defaults_roundtrip() {
+        let dir = temp_dir("tool-defaults");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        assert_eq!(settings.tool_defaults, serde_json::json!({}));
+        settings.tool_defaults = serde_json::json!({
+            "rect": { "color": "#ff0000", "strokeWidth": 4, "arrowHead": true },
+            "text": { "fontSize": 28, "textStyle": "torn" }
+        });
+        save_to_path(&path, &settings).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.tool_defaults, settings.tool_defaults);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_settings_without_tool_defaults() {
+        let dir = temp_dir("old-settings");
+        let path = dir.join("settings.json");
+        // v0.3 以前的設定檔：沒有 toolDefaults 欄位
+        std::fs::write(
+            &path,
+            r#"{"screenshotDir":"/tmp/shots","videoDir":"/tmp/videos","recordFps":30}"#,
+        )
+        .unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.record_fps, 30);
+        assert_eq!(loaded.tool_defaults, serde_json::json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_defaults_validation() {
+        assert!(validate_tool_defaults(&serde_json::json!({})).is_ok());
+        assert!(validate_tool_defaults(&serde_json::json!({"rect": {"color": "#000"}})).is_ok());
+        assert!(validate_tool_defaults(&serde_json::Value::Null).is_err());
+        assert!(validate_tool_defaults(&serde_json::json!([])).is_err());
+        assert!(validate_tool_defaults(&serde_json::json!("x")).is_err());
+        let big = serde_json::json!({ "blob": "x".repeat(MAX_TOOL_DEFAULTS_BYTES) });
+        assert!(validate_tool_defaults(&big).is_err());
     }
 }

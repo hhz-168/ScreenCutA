@@ -93,6 +93,52 @@ export function rectFromPoints(
  * 事件去重（capture-done / recording-done 可能由 invoke 回傳與事件雙路徑觸發）：
  * 同 key 在 windowMs 內只放行第一次。回傳 true 表示應處理。
  */
+export interface VirtualWindow {
+  /** 第一列（含 overscan）的索引，0-based。 */
+  startRow: number;
+  /** 最後一列的下一個索引（exclusive，可直接 slice(startRow, endRow)）。 */
+  endRow: number;
+  /** startRow 的 y 偏移（px），供絕對定位/transform。 */
+  offsetY: number;
+  /** 全部列的總高度（px），供捲動容器撐高。 */
+  totalHeight: number;
+}
+
+/**
+ * 虛擬列表視窗計算：由捲動位置算出應渲染的列範圍。
+ * 邊界 clamp：負/NaN scrollTop 視為 0、超底時夾到最後一個視窗、
+ * totalRows <= 0 或 rowHeight <= 0 時全回 0；overscan 預設 5 列。
+ */
+export function virtualWindow(opts: {
+  scrollTop: number;
+  viewportHeight: number;
+  rowHeight: number;
+  totalRows: number;
+  overscan?: number;
+}): VirtualWindow {
+  const totalRows = Number.isFinite(opts.totalRows)
+    ? Math.max(0, Math.floor(opts.totalRows)) : 0;
+  const rowHeight = Number.isFinite(opts.rowHeight) && opts.rowHeight > 0
+    ? opts.rowHeight : 0;
+  if (totalRows === 0 || rowHeight === 0) {
+    return { startRow: 0, endRow: 0, offsetY: 0, totalHeight: 0 };
+  }
+  const totalHeight = totalRows * rowHeight;
+  const viewportHeight = Number.isFinite(opts.viewportHeight)
+    ? Math.max(0, opts.viewportHeight) : 0;
+  const overscan = opts.overscan === undefined
+    ? 5
+    : Number.isFinite(opts.overscan) ? Math.max(0, Math.floor(opts.overscan)) : 0;
+  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const scrollTop = Number.isFinite(opts.scrollTop)
+    ? Math.min(maxScroll, Math.max(0, opts.scrollTop)) : 0;
+  const firstVisible = Math.floor(scrollTop / rowHeight);
+  const lastVisibleExclusive = Math.ceil((scrollTop + viewportHeight) / rowHeight);
+  const startRow = Math.max(0, firstVisible - overscan);
+  const endRow = Math.min(totalRows, Math.max(startRow, lastVisibleExclusive + overscan));
+  return { startRow, endRow, offsetY: startRow * rowHeight, totalHeight };
+}
+
 export function shouldHandleEvent(
   seen: Map<string, number>,
   key: string,

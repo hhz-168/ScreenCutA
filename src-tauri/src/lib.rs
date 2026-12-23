@@ -740,6 +740,7 @@ fn save_settings(
     if settings.record_fps == 0 || settings.record_fps > 60 {
         return Err("錄製 FPS 必須在 1 到 60 之間".into());
     }
+    settings::validate_tool_defaults(&settings.tool_defaults)?;
     for dir in [&settings.screenshot_dir, &settings.video_dir] {
         if dir.trim().is_empty() {
             return Err("儲存目錄不可為空".into());
@@ -1350,6 +1351,100 @@ async fn copy_image_base64(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardImage {
+    data_url: String,
+    width: u32,
+    height: u32,
+}
+
+/// 讀剪貼簿圖片的 RGBA 像素。剪貼簿沒有圖片（或讀取失敗無法區分原因）回 Ok(None)，
+/// 不把「無圖片」當錯誤。尺寸為 0 也視為無圖片；像素過大或資料不完整才 Err。
+fn read_clipboard_rgba(app: &AppHandle) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    let image = match app.clipboard().read_image() {
+        Ok(image) => image,
+        Err(_) => return Ok(None),
+    };
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    if width as u64 * height as u64 > MAX_PIXELS {
+        return Err("剪貼簿圖片像素過大".into());
+    }
+    let rgba = image.rgba().to_vec();
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+        return Err("剪貼簿圖片資料不完整".into());
+    }
+    Ok(Some((rgba, width, height)))
+}
+
+fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut buf))
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("PNG 編碼失敗：{e}"))?;
+    Ok(buf)
+}
+
+/// 讀剪貼簿圖片回前端（PNG data URL，不落檔）；無圖片回 null。
+#[tauri::command]
+async fn read_clipboard_image(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<ClipboardImage>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((rgba, width, height)) = read_clipboard_rgba(&app)? else {
+            return Ok(None);
+        };
+        let png = encode_png(&rgba, width, height)?;
+        Ok(Some(ClipboardImage {
+            data_url: format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            ),
+            width,
+            height,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 把剪貼簿圖片存成 PNG 到截圖目錄；無圖片回 null。
+#[tauri::command]
+async fn paste_clipboard_image(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<CaptureResult>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((rgba, width, height)) = read_clipboard_rgba(&app)? else {
+            return Ok(None);
+        };
+        let png = encode_png(&rgba, width, height)?;
+        let dir = settings::load(&app).screenshot_dir;
+        let name = format!(
+            "paste-{}.png",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let path = unique_in_dir(&dir, &name)?;
+        std::fs::write(&path, png).map_err(|e| e.to_string())?;
+        grant_asset_file(&app, &path);
+        Ok(Some(CaptureResult {
+            path: path.to_string_lossy().into_owned(),
+            width,
+            height,
+            kind: "paste".into(),
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn thumb_cache_key(path: &Path, modified_ms: i64, size_bytes: u64) -> String {
     // FNV-1a：路徑+修改時間+大小，檔案變更後縮圖自動失效
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -1361,6 +1456,39 @@ fn thumb_cache_key(path: &Path, modified_ms: i64, size_bytes: u64) -> String {
     format!("{hash:016x}")
 }
 
+/// 縮圖快取檔路徑（app cache/thumbs/<key>.jpg），不建立目錄。
+/// key 由路徑字串+mtime+size 決定：呼叫端必須傳與 list_history 相同形式的
+/// 路徑（儲存目錄字串 + 檔名），否則同一檔案會算出不同 key、快取永遠對不上。
+fn thumb_cache_path(
+    app: &AppHandle,
+    path: &Path,
+    modified_ms: i64,
+    size_bytes: u64,
+) -> Option<PathBuf> {
+    let cache_dir = app.path().app_cache_dir().ok()?.join("thumbs");
+    Some(cache_dir.join(format!(
+        "{}.jpg",
+        thumb_cache_key(path, modified_ms, size_bytes)
+    )))
+}
+
+/// 只查既有縮圖快取、不產生（list 用，避免同步產生上萬張縮圖卡住清單）。
+fn cached_thumbnail_path(
+    app: &AppHandle,
+    path: &Path,
+    kind: &str,
+    modified_ms: i64,
+    size_bytes: u64,
+) -> Option<String> {
+    if kind == "scene" {
+        return None;
+    }
+    let thumb = thumb_cache_path(app, path, modified_ms, size_bytes)?;
+    thumb
+        .is_file()
+        .then(|| thumb.to_string_lossy().into_owned())
+}
+
 /// 產生/取得歷史縮圖（app cache/thumbs）。失敗回 None，前端 fallback 原圖。
 fn ensure_thumbnail(
     app: &AppHandle,
@@ -1370,12 +1498,10 @@ fn ensure_thumbnail(
     size_bytes: u64,
     ffmpeg_configured: &str,
 ) -> Option<String> {
-    let cache_dir = app.path().app_cache_dir().ok()?.join("thumbs");
-    std::fs::create_dir_all(&cache_dir).ok()?;
-    let thumb = cache_dir.join(format!(
-        "{}.jpg",
-        thumb_cache_key(path, modified_ms, size_bytes)
-    ));
+    let thumb = thumb_cache_path(app, path, modified_ms, size_bytes)?;
+    if let Some(cache_dir) = thumb.parent() {
+        std::fs::create_dir_all(cache_dir).ok()?;
+    }
     if thumb.is_file() {
         return Some(thumb.to_string_lossy().into_owned());
     }
@@ -1427,6 +1553,93 @@ fn ensure_thumbnail(
         let _ = std::fs::remove_file(&thumb);
         None
     }
+}
+
+/// get_thumbnail 的路徑守衛：canonical 後父目錄必須正好是某個儲存目錄
+/// （擋目錄外、子目錄、../ 與 symlink 指向外面）、副檔名 image/gif/video
+/// 白名單、非敏感路徑。回傳 (canonical 路徑, 命中的儲存目錄字串)；
+/// 儲存目錄字串供呼叫端重組 list_history 形式的路徑算縮圖 key。
+fn validate_history_path(path: &str, dirs: &[&str]) -> Result<(PathBuf, String), String> {
+    if !util::ffmpeg_input_string_ok(path) {
+        return Err("不接受 URL 或協定形式的路徑".into());
+    }
+    let canonical = util::strip_verbatim_prefix(
+        std::fs::canonicalize(path).map_err(|_| format!("檔案不存在：{path}"))?,
+    );
+    if !canonical.is_file() {
+        return Err("路徑不是檔案".into());
+    }
+    if is_sensitive_path(&canonical) {
+        return Err("不允許讀取系統目錄內的檔案".into());
+    }
+    if !util::extension_allowed(&canonical, IMAGE_EXTS)
+        && !util::extension_allowed(&canonical, VIDEO_EXTS)
+    {
+        return Err("此檔案類型沒有縮圖".into());
+    }
+    for dir in dirs {
+        if let Ok(root) = std::fs::canonicalize(dir) {
+            let root = util::strip_verbatim_prefix(root);
+            if canonical.parent() == Some(root.as_path()) {
+                return Ok((canonical, dir.to_string()));
+            }
+        }
+    }
+    Err("只能取得 ScreenCutA 儲存目錄內檔案的縮圖".into())
+}
+
+/// 依需求產生/取得單一歷史檔案的縮圖（list 不再同步產生，前端顯示時逐張要）。
+/// 產生失敗回 null，前端 fallback 原圖/佔位圖。
+#[tauri::command]
+async fn get_thumbnail(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<Option<String>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = settings::load(&app);
+        let (canonical, dir) =
+            validate_history_path(&path, &[&s.screenshot_dir, &s.video_dir])?;
+        let ext = canonical
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let kind = match ext.as_str() {
+            "gif" => "gif",
+            "mp4" | "mov" | "mkv" | "webm" => "video",
+            _ => "image",
+        };
+        let metadata = std::fs::metadata(&canonical).ok();
+        let modified_ms = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+        // 用 list_history 形式的路徑（儲存目錄字串 + 原檔名）算 key，
+        // 之後 list 才能直接命中這次產生的快取。
+        let file_name = Path::new(&path)
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        let list_path = Path::new(&dir).join(file_name);
+        let thumb = ensure_thumbnail(
+            &app,
+            &list_path,
+            kind,
+            modified_ms,
+            size_bytes,
+            &s.ffmpeg_path,
+        );
+        if let Some(thumb) = &thumb {
+            grant_asset_file(&app, Path::new(thumb));
+        }
+        Ok(thumb)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1508,16 +1721,16 @@ async fn list_history(
             }
         }
         items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-        items.truncate(120);
-        // 只為顯示範圍內的項目產生縮圖快取
+        items.truncate(20000);
+        // 不同步產生縮圖（上萬筆會卡住清單）：只填既有快取，
+        // 缺的由前端顯示時逐張呼叫 get_thumbnail。
         for item in &mut items {
-            item.thumb_path = ensure_thumbnail(
+            item.thumb_path = cached_thumbnail_path(
                 &app,
                 Path::new(&item.path),
                 &item.kind,
                 item.modified_ms,
                 item.size_bytes,
-                &s.ffmpeg_path,
             );
         }
         items
@@ -1558,15 +1771,42 @@ async fn delete_file(
         {
             return Err("此檔案類型不允許刪除".into());
         }
-        let allowed = [&s.screenshot_dir, &s.video_dir].iter().any(|dir| {
-            std::fs::canonicalize(dir)
-                .map(|root| target.parent() == Some(root.as_path()))
-                .unwrap_or(false)
-        });
-        if !allowed {
+        let matched_dir = [&s.screenshot_dir, &s.video_dir]
+            .iter()
+            .find(|dir| {
+                std::fs::canonicalize(dir)
+                    .map(|root| target.parent() == Some(root.as_path()))
+                    .unwrap_or(false)
+            })
+            .map(|dir| dir.to_string());
+        let Some(matched_dir) = matched_dir else {
             return Err("只能刪除 ScreenCutA 儲存目錄內的檔案".into());
-        }
+        };
+        // 刪前先算縮圖快取路徑（刪後就拿不到 mtime/size 了）；
+        // key 用 list_history 形式的路徑（儲存目錄字串 + 原檔名）。
+        let metadata = std::fs::metadata(&target).ok();
+        let modified_ms = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+        let file_name = Path::new(&path)
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        let thumb = thumb_cache_path(
+            &app,
+            &Path::new(&matched_dir).join(file_name),
+            modified_ms,
+            size_bytes,
+        );
         std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        // 一併清掉縮圖快取（失敗不影響主刪除結果）
+        if let Some(thumb) = thumb {
+            let _ = std::fs::remove_file(&thumb);
+        }
         // 圖片刪除成功後一併清掉 sidecar 伴隨標註檔（失敗不影響主刪除結果）
         if util::extension_allowed(&target, IMAGE_EXTS) {
             let sidecar = sidecar_path_for(&target);
@@ -1580,7 +1820,8 @@ async fn delete_file(
     .map_err(|e| e.to_string())?
 }
 
-/// 截圖分頁清單：只掃 screenshot_dir 的圖片（modified 降冪、上限 100、附縮圖）。
+/// 截圖分頁清單：只掃 screenshot_dir 的圖片（modified 降冪、上限 100、
+/// thumb_path 只填既有快取，缺的由前端呼叫 get_thumbnail）。
 #[tauri::command]
 async fn list_screenshot_tabs(
     app: AppHandle,
@@ -1629,14 +1870,14 @@ async fn list_screenshot_tabs(
         }
         items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
         items.truncate(100);
+        // 同 list_history：只填既有縮圖快取，不同步產生
         for item in &mut items {
-            item.thumb_path = ensure_thumbnail(
+            item.thumb_path = cached_thumbnail_path(
                 &app,
                 Path::new(&item.path),
                 &item.kind,
                 item.modified_ms,
                 item.size_bytes,
-                &s.ffmpeg_path,
             );
         }
         items
@@ -1841,6 +2082,9 @@ pub fn run() {
             read_text_file,
             copy_image_file,
             copy_image_base64,
+            read_clipboard_image,
+            paste_clipboard_image,
+            get_thumbnail,
             list_history,
             delete_file,
             list_screenshot_tabs,
@@ -1996,6 +2240,69 @@ mod tests {
             sidecar_path_for(Path::new("shot.JPG")),
             PathBuf::from("shot.JPG.screencut.json")
         );
+    }
+
+    #[test]
+    fn thumb_cache_key_invalidates_on_change() {
+        let path = Path::new("/tmp/shots/a.png");
+        let key = thumb_cache_key(path, 1_700_000_000_000, 12345);
+        // 同路徑+mtime+size 穩定
+        assert_eq!(key, thumb_cache_key(path, 1_700_000_000_000, 12345));
+        // mtime 或 size 改變 → key 不同（舊縮圖自動失效）
+        assert_ne!(key, thumb_cache_key(path, 1_700_000_000_001, 12345));
+        assert_ne!(key, thumb_cache_key(path, 1_700_000_000_000, 12346));
+        // 不同路徑也不同
+        assert_ne!(
+            key,
+            thumb_cache_key(Path::new("/tmp/shots/b.png"), 1_700_000_000_000, 12345)
+        );
+    }
+
+    #[test]
+    fn validate_history_path_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "screencuta-history-{}",
+            std::process::id()
+        ));
+        let shots = base.join("shots");
+        let videos = base.join("videos");
+        let sub = shots.join("sub");
+        let outside = base.join("outside");
+        for dir in [&shots, &videos, &sub, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let img = shots.join("a.png");
+        let gif = shots.join("b.gif");
+        let video = videos.join("c.mp4");
+        let nested = sub.join("d.png");
+        let external = outside.join("e.png");
+        let scene = shots.join("f.screencut.json");
+        for f in [&img, &gif, &video, &nested, &external, &scene] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let dirs = [shots.to_string_lossy().into_owned(), videos.to_string_lossy().into_owned()];
+        let dir_refs: Vec<&str> = dirs.iter().map(|d| d.as_str()).collect();
+
+        // 目錄內 image/gif/video 通過，並回報命中的儲存目錄
+        let (_, matched) = validate_history_path(&img.to_string_lossy(), &dir_refs).unwrap();
+        assert_eq!(matched, dirs[0]);
+        assert!(validate_history_path(&gif.to_string_lossy(), &dir_refs).is_ok());
+        let (_, matched) = validate_history_path(&video.to_string_lossy(), &dir_refs).unwrap();
+        assert_eq!(matched, dirs[1]);
+        // 子目錄、目錄外、非白名單副檔名、不存在、URL 形式都拒絕
+        assert!(validate_history_path(&nested.to_string_lossy(), &dir_refs).is_err());
+        assert!(validate_history_path(&external.to_string_lossy(), &dir_refs).is_err());
+        assert!(validate_history_path(&scene.to_string_lossy(), &dir_refs).is_err());
+        assert!(validate_history_path(
+            &shots.join("missing.png").to_string_lossy(),
+            &dir_refs
+        )
+        .is_err());
+        assert!(validate_history_path("https://example.com/a.png", &dir_refs).is_err());
+        // ../ 形式指到目錄外也擋
+        let traversal = shots.join("..").join("outside").join("e.png");
+        assert!(validate_history_path(&traversal.to_string_lossy(), &dir_refs).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

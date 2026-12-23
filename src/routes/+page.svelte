@@ -11,12 +11,13 @@
     type CaptureResult,
   } from "$lib/api";
   import { listen } from "@tauri-apps/api/event";
-  import { convertFileSrc } from "@tauri-apps/api/core";
   import { getVersion } from "@tauri-apps/api/app";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
-  import { clampDelaySecs, shouldHandleEvent } from "$lib/util";
+  import { clampDelaySecs, shouldHandleEvent, virtualWindow } from "$lib/util";
+  import type { ToolDefault } from "$lib/editor-model";
   import Editor from "$lib/components/Editor.svelte";
+  import LazyThumb from "$lib/components/LazyThumb.svelte";
   import VideoTrim from "$lib/components/VideoTrim.svelte";
   import {
     Camera,
@@ -39,6 +40,7 @@
     Timer,
     X,
     Images,
+    ClipboardPaste,
   } from "@lucide/svelte";
 
   type View = "home" | "editor" | "trim" | "history" | "settings";
@@ -72,6 +74,61 @@
   let savingSettings = $state(false);
   let settingsSaveSeq = 0;
   let modalEl = $state<HTMLDivElement | undefined>(undefined);
+
+  // 歷史虛擬列表：固定列高，只渲染可見列 ± overscan（3000 筆 DOM 有界）。
+  const HISTORY_ROW_H = 216;
+  const HISTORY_GAP = 14;
+  const HISTORY_CARD_W = 244;
+  let historyScrollEl = $state<HTMLDivElement | undefined>(undefined);
+  let historyScrollTop = $state(0);
+  let historyViewportW = $state(0);
+  let historyViewportH = $state(0);
+  const historyCols = $derived(
+    Math.max(1, Math.floor((historyViewportW + HISTORY_GAP) / (HISTORY_CARD_W + HISTORY_GAP))),
+  );
+  const historyTotalRows = $derived(Math.ceil(history.length / historyCols));
+  const historyWindow = $derived(
+    virtualWindow({
+      scrollTop: historyScrollTop,
+      viewportHeight: historyViewportH || 600,
+      rowHeight: HISTORY_ROW_H,
+      totalRows: historyTotalRows,
+      overscan: 2,
+    }),
+  );
+  // virtualWindow 的 endRow 為 exclusive。
+  const historyVisibleItems = $derived(
+    history.slice(historyWindow.startRow * historyCols, historyWindow.endRow * historyCols),
+  );
+  const historyBottomSpacer = $derived(
+    Math.max(
+      0,
+      historyWindow.totalHeight
+        - historyWindow.offsetY
+        - Math.ceil(historyVisibleItems.length / historyCols) * HISTORY_ROW_H,
+    ),
+  );
+  $effect(() => {
+    const el = historyScrollEl;
+    if (!el) return;
+    const update = () => {
+      historyViewportW = el.clientWidth;
+      historyViewportH = el.clientHeight;
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  // 分頁列上限 100；作用中分頁若在 100 之外，替換最後一個顯示。
+  const visibleTabs = $derived.by(() => {
+    const head = tabs.slice(0, 100);
+    if (activeTabPath && !head.some((tab) => tab.path === activeTabPath)) {
+      const active = tabs.find((tab) => tab.path === activeTabPath);
+      if (active) return [...head.slice(0, 99), active];
+    }
+    return head;
+  });
 
   let recording = $state(false);
   let paused = $state(false);
@@ -279,6 +336,16 @@
   }
 
   onMount(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (view !== "home" && view !== "history") return;
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "v") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      e.preventDefault();
+      void pasteClipboardToEditor();
+    };
+    window.addEventListener("keydown", onKeyDown);
     let cleanup: (() => void) | undefined;
     let disposed = false;
     (async () => {
@@ -330,7 +397,9 @@
     return () => {
       disposed = true;
       cleanup?.();
+      window.removeEventListener("keydown", onKeyDown);
       if (toastTimer) clearTimeout(toastTimer);
+      if (toolDefaultsTimer) clearTimeout(toolDefaultsTimer);
     };
   });
 
@@ -477,17 +546,6 @@
     }
   }
 
-  function thumbSrc(item: HistoryItem): string {
-    return convertFileSrc(item.thumbPath ?? item.thumb_path ?? item.path);
-  }
-
-  function onThumbError(e: Event, item: HistoryItem) {
-    // 縮圖載入失敗 fallback 原圖（只試一次）
-    const img = e.currentTarget as HTMLImageElement;
-    const original = convertFileSrc(item.path);
-    if (img.src !== original) img.src = original;
-  }
-
   async function copyHistoryImage(item: HistoryItem) {
     try {
       // 以 base64 複製，不產生新檔案
@@ -507,6 +565,51 @@
       await refreshHistory();
     } catch (e) {
       showToast(String(e), true);
+    }
+  }
+
+  /** 主畫面/歷史頁貼上剪貼簿圖片：落檔後開進編輯器分頁。 */
+  async function pasteClipboardToEditor() {
+    try {
+      const result = await api.pasteClipboardImage();
+      if (!result) {
+        showToast($t.editor.noClipboardImage);
+        return;
+      }
+      openInEditor(result.path);
+      void refreshHistory();
+      void loadTabs();
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  }
+
+  // Editor 工具預設值：debounce 800ms 合併進目前 settings（只換 toolDefaults，
+  // 不覆蓋設定頁未存編輯的畫面狀態）後儲存；失敗 toast。
+  let toolDefaultsTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingToolDefaults: Record<string, ToolDefault> | null = null;
+  function handleToolDefaultsChange(next: Record<string, ToolDefault>) {
+    pendingToolDefaults = next;
+    if (toolDefaultsTimer) clearTimeout(toolDefaultsTimer);
+    toolDefaultsTimer = setTimeout(() => {
+      toolDefaultsTimer = null;
+      void saveToolDefaults();
+    }, 800);
+  }
+  async function saveToolDefaults() {
+    const next = pendingToolDefaults;
+    pendingToolDefaults = null;
+    if (!next || !settings) return;
+    const snapshot: Settings = { ...settings, toolDefaults: next };
+    settings = snapshot;
+    try {
+      const saved = await api.saveSettings(snapshot);
+      // 儲存期間若又改了預設值，不以舊回應覆蓋。
+      if (settings && JSON.stringify(settings.toolDefaults) === JSON.stringify(next)) {
+        settings = { ...settings, toolDefaults: saved.toolDefaults ?? next };
+      }
+    } catch (e) {
+      showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
     }
   }
 
@@ -611,6 +714,9 @@
       </div>
 
       <div class="options-row card">
+        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.pasteFromClipboard}>
+          <ClipboardPaste size={15} />{$t.editor.pasteFromClipboard}
+        </button>
         <label>
           <Timer size={15} />
           {$t.home.delay}
@@ -662,7 +768,7 @@
     <!-- MinorTool 分頁：縮圖分頁列＋每分頁獨立 Editor（開啟過的保留狀態） -->
     <div class={["keepalive editor-keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
       <div class="tab-strip" role="tablist" aria-label={$t.history.screenshots}>
-        {#each tabs as item (item.path)}
+        {#each visibleTabs as item (item.path)}
           <div
             class={["tab-item", !editorScene && activeTabPath === item.path && "active"]}
             role="tab"
@@ -672,7 +778,7 @@
             onclick={() => selectTab(item.path)}
             onkeydown={(e) => { if (e.key === "Enter") selectTab(item.path); }}
           >
-            <img src={thumbSrc(item)} alt="" loading="lazy" onerror={(e) => onThumbError(e, item)} />
+            <LazyThumb {item} alt="" class="tab-thumb" />
             <span class="tab-name">{item.name}</span>
             <button
               class="tab-close"
@@ -692,6 +798,8 @@
             <Editor
               scenePath={editorScene}
               theme={effectiveTheme}
+            toolDefaults={settings?.toolDefaults ?? null}
+              onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor"}
               onToast={showToast}
               onOpenImage={(path) => openInEditor(path)}
@@ -706,6 +814,8 @@
             <Editor
               imagePath={path}
               theme={effectiveTheme}
+            toolDefaults={settings?.toolDefaults ?? null}
+              onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor" && path === activeTabPath}
               onToast={showToast}
               onOpenImage={(p) => openInEditor(p)}
@@ -718,6 +828,8 @@
         <div class="tab-editor">
           <Editor
             theme={effectiveTheme}
+            toolDefaults={settings?.toolDefaults ?? null}
+            onToolDefaultsChange={handleToolDefaultsChange}
             active={view === "editor"}
             onToast={showToast}
             onOpenImage={(p) => openInEditor(p)}
@@ -744,6 +856,9 @@
       <div class="page-head">
         <h1>{$t.nav.history}</h1>
         <span class="spacer"></span>
+        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.pasteFromClipboard}>
+          <ClipboardPaste size={15} />{$t.editor.pasteFromClipboard}
+        </button>
         <button onclick={() => { refreshHistory(); void loadTabs(); }} aria-label={$t.home.refresh}><RefreshCw size={15} />{$t.home.refresh}</button>
         {#if settings}
           <button
@@ -756,90 +871,63 @@
       </div>
 
       <div class="page-head" style="margin-top:18px">
-        <h2 style="margin:0">{$t.history.screenshots}</h2>
+        <h2 style="margin:0">{$t.history.allItems} ({history.length})</h2>
         <span class="spacer"></span>
         <button class="primary" onclick={() => { view = "editor"; if (tabs.length) selectTab(activeTabPath ?? tabs[0].path); }}>
           <Images size={15} />{$t.history.openTabs}
         </button>
       </div>
-      {#if tabs.length === 0}
-        <div class="empty card"><p class="muted">{$t.editor.tabsEmpty}</p></div>
-      {:else}
-        <div class="history-grid">
-          {#each tabs.slice(0, 8) as item (item.path)}
-            <div class="history-item card">
-              <img src={thumbSrc(item)} alt={item.name} loading="lazy" onerror={(e) => onThumbError(e, item)} />
-              <div class="history-meta">
-                <div class="history-name" title={item.path}>{item.name}</div>
-                <div class="muted small">{new Date(item.modifiedMs).toLocaleString()} · {fmtSize(item.sizeBytes)}</div>
-              </div>
-              <div class="history-actions">
-                <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
-                  <PenLine size={16} />
-                </button>
-                <button class="ghost" title={$t.history.copy} aria-label={$t.history.copy} onclick={() => copyHistoryImage(item)}>
-                  <ClipboardCopy size={16} />
-                </button>
-                <button class="ghost" title={$t.history.reveal} aria-label={$t.history.reveal}
-                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}>
-                  <FolderOpen size={16} />
-                </button>
-                <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteTab(item)}>
-                  <Trash2 size={16} />
-                </button>
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      <h2 style="margin:26px 0 0">{$t.history.videosAndProjects}</h2>
-      {#if history.filter((i) => i.kind === "video" || i.kind === "gif" || i.kind === "scene").length === 0}
+      {#if history.length === 0}
         <div class="empty card"><p class="muted">{$t.history.empty}</p></div>
       {:else}
-        <div class="history-grid">
-          {#each history.filter((i) => i.kind === "video" || i.kind === "gif" || i.kind === "scene") as item (item.path)}
-            <div class="history-item card">
-              {#if item.kind === "gif" || ((item.thumbPath ?? item.thumb_path) && item.kind === "video")}
-                <img src={thumbSrc(item)} alt={item.name} loading="lazy" onerror={(e) => onThumbError(e, item)} />
-              {:else if item.kind === "video"}
-                <div class="thumb-placeholder"><Video size={36} /></div>
-              {:else}
-                <div class="thumb-placeholder"><PenLine size={36} /></div>
-              {/if}
-              <div class="history-meta">
-                <div class="history-name" title={item.path}>{item.name}</div>
-                <div class="muted small">
-                  {new Date(item.modifiedMs).toLocaleString()} · {fmtSize(item.sizeBytes)}
+        <div
+          class="history-scroll"
+          bind:this={historyScrollEl}
+          onscroll={(e) => (historyScrollTop = e.currentTarget.scrollTop)}
+        >
+          <div style="height:{historyWindow.offsetY}px"></div>
+          <div
+            class="history-grid"
+            style="grid-template-columns:repeat({historyCols},minmax(0,1fr))"
+          >
+            {#each historyVisibleItems as item (item.path)}
+              <div class="history-item card">
+                <LazyThumb {item} alt={item.name} class="history-thumb" />
+                <div class="history-meta">
+                  <div class="history-name" title={item.path}>{item.name}</div>
+                  <div class="muted small history-sub">
+                    {new Date(item.modifiedMs).toLocaleString()} · {fmtSize(item.sizeBytes)}
+                  </div>
+                </div>
+                <div class="history-actions">
+                  {#if item.kind === "image" || item.kind === "gif"}
+                    <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
+                      <PenLine size={16} />
+                    </button>
+                    <button class="ghost" title={$t.history.copy} aria-label={$t.history.copy} onclick={() => copyHistoryImage(item)}>
+                      <ClipboardCopy size={16} />
+                    </button>
+                  {:else if item.kind === "video"}
+                    <button class="ghost" title={$t.history.trim} aria-label={$t.history.trim} onclick={() => openInTrim(item.path)}>
+                      <Scissors size={16} />
+                    </button>
+                  {:else}
+                    <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openSceneInEditor(item.path)}>
+                      <PenLine size={16} />
+                    </button>
+                  {/if}
+                  <button class="ghost" title={$t.history.reveal} aria-label={$t.history.reveal}
+                    onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}>
+                    <FolderOpen size={16} />
+                  </button>
+                  <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteHistoryItem(item)}>
+                    <Trash2 size={16} />
+                  </button>
                 </div>
               </div>
-              <div class="history-actions">
-                {#if item.kind === "gif"}
-                  <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
-                    <PenLine size={16} />
-                  </button>
-                  <button class="ghost" title={$t.history.copy} aria-label={$t.history.copy} onclick={() => copyHistoryImage(item)}>
-                    <ClipboardCopy size={16} />
-                  </button>
-                {:else if item.kind === "video"}
-                  <button class="ghost" title={$t.history.trim} aria-label={$t.history.trim} onclick={() => openInTrim(item.path)}>
-                    <Scissors size={16} />
-                  </button>
-                {:else}
-                  <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openSceneInEditor(item.path)}>
-                    <PenLine size={16} />
-                  </button>
-                {/if}
-                <button class="ghost" title={$t.history.reveal} aria-label={$t.history.reveal}
-                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}>
-                  <FolderOpen size={16} />
-                </button>
-                <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteHistoryItem(item)}>
-                  <Trash2 size={16} />
-                </button>
-              </div>
-            </div>
-          {/each}
+            {/each}
+          </div>
+          <div style="height:{historyBottomSpacer}px"></div>
         </div>
       {/if}
     {:else if view === "settings" && settings}
@@ -1030,9 +1118,8 @@
   }
   .tab-item:hover { background: var(--surface-2); }
   .tab-item.active { background: var(--accent-soft); border-color: var(--accent); }
-  .tab-item img {
-    width: 54px; height: 34px; object-fit: cover; border-radius: 6px;
-    background: var(--surface-2); flex-shrink: 0;
+  .tab-item :global(.tab-thumb) {
+    width: 54px; height: 34px; border-radius: 6px;
   }
   .tab-name {
     font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -1101,22 +1188,27 @@
   .page-head { display: flex; align-items: center; gap: 10px; }
   .page-head h1 { margin: 0; }
   .empty { text-align: center; padding: 48px 24px; margin-top: 16px; }
+  .history-scroll {
+    margin-top: 14px;
+    height: calc(100dvh - 250px);
+    min-height: 260px;
+    overflow-y: auto;
+    padding-right: 4px;
+    scrollbar-width: thin;
+  }
   .history-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
     gap: 14px;
-    margin-top: 16px;
   }
-  .history-item { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-  .history-item img {
-    width: 100%; height: 130px; object-fit: cover;
-    border-radius: 8px; background: var(--surface-2);
+  /* 列高固定 216（卡片 202 + gap 14），與 HISTORY_ROW_H 對齊供虛擬列表計算。 */
+  .history-item {
+    padding: 8px; display: flex; flex-direction: column; gap: 6px;
+    height: 202px; box-sizing: border-box; overflow: hidden;
   }
-  .thumb-placeholder {
-    height: 130px; border-radius: 8px;
-    background: var(--surface-2); color: var(--muted);
-    display: flex; align-items: center; justify-content: center;
+  .history-item :global(.history-thumb) {
+    width: 100%; height: 100px; border-radius: 8px;
   }
+  .history-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .history-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .history-actions { display: flex; gap: 2px; }
   .settings-form { display: flex; flex-direction: column; gap: 14px; max-width: 640px; }

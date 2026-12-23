@@ -7,6 +7,7 @@ import {
   clampPoint,
   rectFromPoints,
   shouldHandleEvent,
+  virtualWindow,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -54,4 +55,51 @@ test("shouldHandleEvent: 同 key 視窗內去重、過期放行", () => {
   assert.equal(shouldHandleEvent(seen, "capture:/a.png", 1500), false);
   assert.equal(shouldHandleEvent(seen, "capture:/b.png", 1500), true);
   assert.equal(shouldHandleEvent(seen, "capture:/a.png", 1000 + 3001), true);
+});
+
+test("virtualWindow: 基本視窗與 overscan", () => {
+  // rowHeight 32、viewport 640（20 列）、scrollTop 3200（第 100 列）、overscan 預設 5
+  assert.deepEqual(
+    virtualWindow({ scrollTop: 3200, viewportHeight: 640, rowHeight: 32, totalRows: 3000 }),
+    { startRow: 95, endRow: 125, offsetY: 95 * 32, totalHeight: 3000 * 32 },
+  );
+  assert.deepEqual(
+    virtualWindow({ scrollTop: 3200, viewportHeight: 640, rowHeight: 32, totalRows: 3000, overscan: 0 }),
+    { startRow: 100, endRow: 120, offsetY: 3200, totalHeight: 96000 },
+  );
+  // scrollTop 非列高整數倍時含部分可見列
+  const partial = virtualWindow({ scrollTop: 3210, viewportHeight: 640, rowHeight: 32, totalRows: 3000, overscan: 0 });
+  assert.equal(partial.startRow, 100);
+  assert.equal(partial.endRow, 121);
+});
+
+test("virtualWindow: 邊界 clamp（負 scroll、超底、0 列、3000 筆有界）", () => {
+  const top = virtualWindow({ scrollTop: -500, viewportHeight: 640, rowHeight: 32, totalRows: 3000 });
+  assert.equal(top.startRow, 0);
+  assert.equal(top.offsetY, 0);
+  const bottom = virtualWindow({ scrollTop: 10 ** 9, viewportHeight: 640, rowHeight: 32, totalRows: 3000 });
+  assert.equal(bottom.endRow, 3000);
+  assert.equal(bottom.startRow, 3000 - 20 - 5); // 夾到最後一個視窗
+  assert.equal(bottom.offsetY, bottom.startRow * 32);
+  assert.deepEqual(
+    virtualWindow({ scrollTop: 100, viewportHeight: 640, rowHeight: 32, totalRows: 0 }),
+    { startRow: 0, endRow: 0, offsetY: 0, totalHeight: 0 },
+  );
+  assert.deepEqual(
+    virtualWindow({ scrollTop: NaN, viewportHeight: 640, rowHeight: 0, totalRows: 3000 }),
+    { startRow: 0, endRow: 0, offsetY: 0, totalHeight: 0 },
+  );
+  // viewport 比全部內容高：全顯示
+  assert.deepEqual(
+    virtualWindow({ scrollTop: 999, viewportHeight: 10000, rowHeight: 32, totalRows: 10 }),
+    { startRow: 0, endRow: 10, offsetY: 0, totalHeight: 320 },
+  );
+  // 3000 筆任意捲動位置：渲染列數有界（可見 20 + 部分列 1 + overscan 10）
+  for (const scrollTop of [0, 1, 12345, 48000, 95360, 96000, 10 ** 7]) {
+    const w = virtualWindow({ scrollTop, viewportHeight: 640, rowHeight: 32, totalRows: 3000 });
+    assert.ok(w.startRow >= 0 && w.endRow <= 3000, `scrollTop=${scrollTop}`);
+    assert.ok(w.endRow - w.startRow <= 31, `scrollTop=${scrollTop} 列數=${w.endRow - w.startRow}`);
+    assert.equal(w.offsetY, w.startRow * 32);
+    assert.equal(w.totalHeight, 96000);
+  }
 });

@@ -7,15 +7,22 @@
     newId, nextStepValue, parseProject, parseSidecar, resizeAnnotation, resizeBounds,
     serializeProject, serializeSidecar, simplifyPoints, tornPaperPath, translateAnnotation,
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
+    curvePath, elbowPath, elbowPoints, lineArrowHead,
+    sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     type Annotation, type Bounds, type Handle, type Point, type ProjectFile, type Tool,
-    type TextAnnotation,
+    type TextAnnotation, type ToolDefault,
   } from "$lib/editor-model";
+
+  type CurveAnnotation = Extract<Annotation, { kind: "curve" }>;
+  type ElbowAnnotation = Extract<Annotation, { kind: "elbow" }>;
+  type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
     Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, Trash2, StickyNote,
+    Spline, Waypoints, ClipboardPaste, Scissors, Bookmark, RotateCcw,
   } from "@lucide/svelte";
 
   // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
@@ -28,6 +35,8 @@
     onOpenImage,
     onOpenScene,
     onDirtyChange,
+    toolDefaults: toolDefaultsProp = null,
+    onToolDefaultsChange,
   }: {
     imagePath?: string | null;
     scenePath?: string | null;
@@ -37,6 +46,9 @@
     onOpenImage?: (path: string) => void;
     onOpenScene?: (path: string) => void;
     onDirtyChange?: (dirty: boolean) => void;
+    /** 父層持久化的 per-tool 預設值（settings.toolDefaults）；變更以 onToolDefaultsChange 回報。 */
+    toolDefaults?: Record<string, ToolDefault> | null;
+    onToolDefaultsChange?: (defaults: Record<string, ToolDefault>) => void;
   } = $props();
 
   const COLORS = ["#e11d48", "#f59e0b", "#16a34a", "#2563eb", "#7c3aed", "#000000", "#ffffff", "#6b7280"];
@@ -53,6 +65,13 @@
   let imgW = $state(0);
   let imgH = $state(0);
   let baseImageEl: HTMLImageElement | null = null;
+  let baseTorn = $state(false);
+  let baseSeed = $state(0);
+  // clipPath id 需跨 keep-alive 多個 Editor 實例唯一
+  const clipUid = `sc-${Math.random().toString(36).slice(2, 9)}`;
+  function clipIdFor(id: string): string {
+    return `${clipUid}-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  }
 
   let annotations = $state<Annotation[]>([]);
   let selectedIds = $state<string[]>([]);
@@ -63,25 +82,116 @@
   let layersOpen = $state(true);
   let dragLayerId: string | null = null;
 
-  // 工具預設（屬性列修改時同步記住）
-  let defColor = $state("#e11d48");
-  let defStroke = $state(4);
-  let defFontSize = $state(28);
-  let defOpacity = $state(1);
-  let defTextStyle = $state<"outline" | "torn">("outline");
-  let defPaperColor = $state("#fef3c7");
+  // per-tool 預設值：屬性列修改自動記住（debounce 回報父層持久化到 settings）。
+  // 選取物件時屬性列顯示物件值，修改同時套物件＋同步該物件工具的預設。
+  const FALLBACK_DEFAULT: ToolDefault = {
+    color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
+    paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
+  };
+  // svelte-ignore state_referenced_locally -- 初始值即可，後續 prop 變更由下方 $effect 同步
+  let toolDefaultsState = $state<Record<string, ToolDefault>>(
+    sanitizeToolDefaults(toolDefaultsProp ?? DEFAULT_TOOL_DEFAULTS),
+  );
+  let defaultsEmitTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastEmittedJson = "";
+  // svelte-ignore state_referenced_locally -- 同上，只需初始 prop 快照
+  let lastPropJson = JSON.stringify(toolDefaultsProp ?? null);
+
+  function defaultForKey(key: string): ToolDefault {
+    return toolDefaultsState[key]
+      ?? (DEFAULT_TOOL_DEFAULTS as Record<string, ToolDefault>)[key]
+      ?? FALLBACK_DEFAULT;
+  }
+  function defaultKeyForAnnotation(a: Annotation): string {
+    switch (a.kind) {
+      case "rect": return a.filled ? "rectFill" : "rect";
+      case "ellipse": return a.filled ? "ellipseFill" : "ellipse";
+      default: return a.kind; // text/arrow/step/pen/mosaic/curve/elbow/image
+    }
+  }
+  const curDefault = $derived(defaultForKey(tool));
+  function emitDefaults() {
+    const clone = JSON.parse(JSON.stringify(toolDefaultsState)) as Record<string, ToolDefault>;
+    lastEmittedJson = JSON.stringify(clone);
+    onToolDefaultsChange?.(clone);
+  }
+  function scheduleDefaultsEmit() {
+    if (defaultsEmitTimer) clearTimeout(defaultsEmitTimer);
+    defaultsEmitTimer = setTimeout(() => { defaultsEmitTimer = null; emitDefaults(); }, 400);
+  }
+  function updateToolDefault(key: string, patch: Partial<ToolDefault>) {
+    toolDefaultsState = {
+      ...toolDefaultsState,
+      [key]: { ...defaultForKey(key), ...patch },
+    };
+    scheduleDefaultsEmit();
+  }
+  /** 屬性 patch → 同步到相關工具預設（有選取用選取物件的工具，否則目前工具）。 */
+  function syncDefaultsFromPatch(patch: Partial<Annotation> & Record<string, unknown>) {
+    const defPatch: Partial<ToolDefault> = {};
+    if (typeof patch.color === "string") defPatch.color = patch.color;
+    if (typeof patch.strokeWidth === "number") defPatch.strokeWidth = patch.strokeWidth;
+    if (typeof patch.opacity === "number") defPatch.opacity = patch.opacity;
+    if (typeof patch.fontSize === "number") defPatch.fontSize = patch.fontSize;
+    if (typeof patch.paperColor === "string") defPatch.paperColor = patch.paperColor;
+    if (patch.style === "outline" || patch.style === "torn") defPatch.textStyle = patch.style;
+    if (typeof patch.blockSize === "number") defPatch.blockSize = patch.blockSize;
+    if (typeof patch.arrowHead === "boolean") defPatch.arrowHead = patch.arrowHead;
+    if (!Object.keys(defPatch).length) return;
+    // 專屬欄位只同步到相關 kind 的工具（例如選著矩形調字級是改文字工具預設）。
+    const relevant = selectedList.filter((a) => {
+      if ("fontSize" in patch) return a.kind === "text" || a.kind === "step";
+      if ("blockSize" in patch) return a.kind === "mosaic";
+      if ("paperColor" in patch || "style" in patch) return a.kind === "text";
+      if ("arrowHead" in patch) return a.kind === "curve" || a.kind === "elbow";
+      return true;
+    });
+    const keys = relevant.length
+      ? [...new Set(relevant.map(defaultKeyForAnnotation))]
+      : [tool];
+    for (const key of keys) updateToolDefault(key, defPatch);
+  }
+  function setSelectedAsDefault() {
+    if (!selected) return;
+    const a = selected;
+    const patch: Partial<ToolDefault> = {
+      color: a.color, strokeWidth: a.strokeWidth, opacity: a.opacity,
+    };
+    if (a.kind === "text" || a.kind === "step") patch.fontSize = a.fontSize;
+    if (a.kind === "text") { patch.paperColor = a.paperColor; patch.textStyle = a.style; }
+    if (a.kind === "mosaic") patch.blockSize = a.blockSize;
+    if (a.kind === "curve" || a.kind === "elbow") patch.arrowHead = a.arrowHead;
+    updateToolDefault(defaultKeyForAnnotation(a), patch);
+  }
+  function resetToolDefaults() {
+    if (!confirm($t.editor.resetDefaultsConfirm)) return;
+    toolDefaultsState = sanitizeToolDefaults(DEFAULT_TOOL_DEFAULTS);
+    if (defaultsEmitTimer) { clearTimeout(defaultsEmitTimer); defaultsEmitTimer = null; }
+    emitDefaults();
+  }
+  // 其他分頁/設定改了預設值時同步進來；自己剛 emit 的、或本地有更新的待送變更不覆蓋。
+  $effect(() => {
+    const incomingJson = JSON.stringify(toolDefaultsProp ?? null);
+    if (incomingJson === lastPropJson) return;
+    lastPropJson = incomingJson;
+    if (incomingJson === lastEmittedJson || defaultsEmitTimer) return;
+    toolDefaultsState = sanitizeToolDefaults(toolDefaultsProp ?? DEFAULT_TOOL_DEFAULTS);
+  });
 
   const history = new History();
   let canUndo = $state(false);
   let canRedo = $state(false);
-  let baselineSig = "[]";
-  let sidecarSig = "[]";
+  const EMPTY_SIG = JSON.stringify({ a: [], t: false, s: 0 });
+  let baselineSig = EMPTY_SIG;
+  let sidecarSig = EMPTY_SIG;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveDisabled = false;
   let dirty = false;
   let cancelled = false;
   let timers: ReturnType<typeof setTimeout>[] = [];
   let clipboard: Annotation[] = [];
+  // 剛 copySelected 時 Ctrl+V 優先貼物件；貼過一次後改貼系統剪貼簿圖片。
+  let clipboardFresh = false;
   let spaceDown = false;
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
@@ -91,6 +201,7 @@
     | { type: "draw"; id: string; start: Point; tool: Tool }
     | { type: "move"; ids: string[]; start: Point; origs: Annotation[]; pushed: boolean }
     | { type: "resize"; id: string; handle: Handle; start: Point; orig: Annotation; origBounds: Bounds; pushed: boolean }
+    | { type: "elbowMid"; id: string; orig: ElbowAnnotation; pushed: boolean }
     | { type: "pan"; startClient: Point; origPan: Point };
   let drag: Drag | null = null;
 
@@ -112,6 +223,8 @@
     { id: "arrow", icon: ArrowUpRight, label: () => $t.editor.toolArrow },
     { id: "step", icon: ListOrdered, label: () => $t.editor.toolStep },
     { id: "pen", icon: Pencil, label: () => $t.editor.toolPen },
+    { id: "curve", icon: Spline, label: () => $t.editor.toolCurve },
+    { id: "elbow", icon: Waypoints, label: () => $t.editor.toolElbow },
     { id: "mosaic", icon: Grid2x2, label: () => $t.editor.toolMosaic },
   ];
 
@@ -126,8 +239,11 @@
     dirty = next;
     onDirtyChange?.(next);
   }
+  function currentSig(): string {
+    return JSON.stringify({ a: annotations, t: baseTorn, s: baseSeed });
+  }
   function refreshDirty() {
-    const sig = JSON.stringify(annotations);
+    const sig = currentSig();
     if (imagePath && !scenePath) {
       setDirty(sig !== sidecarSig);
       scheduleAutosave(sig);
@@ -136,7 +252,7 @@
     }
   }
   function markSaved() {
-    baselineSig = JSON.stringify(annotations);
+    baselineSig = currentSig();
     if (!imagePath || scenePath) setDirty(false);
     else refreshDirty();
   }
@@ -148,18 +264,24 @@
   }
   async function saveSidecarNow() {
     if (!imagePath || scenePath || autosaveDisabled) return;
-    const sig = JSON.stringify(annotations);
+    const sig = currentSig();
     if (sig === sidecarSig) return;
     try {
       await api.writeSidecar(imagePath, serializeSidecar({
         width: imgW, height: imgH, annotations: cloneAnnotations(annotations),
+        baseTorn, baseSeed,
       }));
       sidecarSig = sig;
-      setDirty(JSON.stringify(annotations) !== sidecarSig);
+      setDirty(currentSig() !== sidecarSig);
     } catch {
       // 截圖目錄外的圖片（dialog 開啟）不自動存，之後不再嘗試
       autosaveDisabled = true;
     }
+  }
+  function toggleBaseTorn() {
+    baseTorn = !baseTorn;
+    if (baseTorn && !baseSeed) baseSeed = Math.floor(Math.random() * 2 ** 31);
+    refreshDirty();
   }
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
@@ -198,6 +320,8 @@
         baseDataUrl = project.baseImage;
         imgW = project.width; imgH = project.height;
         annotations = project.annotations;
+        baseTorn = project.baseTorn === true;
+        baseSeed = project.baseSeed ?? 0;
       } else if (imagePath) {
         baseName = fileNameOf(imagePath);
         const base64 = await api.readFileBase64(imagePath);
@@ -207,6 +331,8 @@
         if (cancelled) return;
         imgW = img.naturalWidth; imgH = img.naturalHeight;
         annotations = [];
+        baseTorn = false;
+        baseSeed = 0;
         // MinorTool 作法：開啟分頁自動還原 sidecar 標註狀態
         try {
           const sidecarText = await api.readSidecar(imagePath);
@@ -214,6 +340,8 @@
             const sidecar = parseSidecar(sidecarText);
             if (sidecar.width === imgW && sidecar.height === imgH) {
               annotations = sidecar.annotations;
+              baseTorn = sidecar.baseTorn === true;
+              baseSeed = sidecar.baseSeed ?? 0;
             }
           }
         } catch { /* sidecar 損壞不擋開啟圖片 */ }
@@ -221,7 +349,7 @@
       baseImageEl = await loadHtmlImage(baseDataUrl);
       if (cancelled) return;
       annotations = annotations.map((a) => a.kind === "mosaic" && !a.dataUrl ? { ...a, dataUrl: makeMosaic(a) } : a);
-      baselineSig = JSON.stringify(annotations);
+      baselineSig = currentSig();
       sidecarSig = baselineSig;
       loaded = true;
       await tick();
@@ -290,7 +418,7 @@
       else if (mod && (key === "y" || (key === "z" && e.shiftKey))) { e.preventDefault(); redo(); }
       else if (mod && key === "a") { e.preventDefault(); setSelection(annotations.map((a) => a.id)); }
       else if (mod && key === "c" && selectedList.length) { e.preventDefault(); copySelected(); }
-      else if (mod && key === "v" && clipboard.length) { e.preventDefault(); pasteClipboard(); }
+      else if (mod && key === "v") { e.preventDefault(); void pasteAny(); }
       else if (mod && key === "d" && selectedList.length) { e.preventDefault(); duplicateSelected(); }
       else if ((e.key === "Delete" || e.key === "Backspace") && selectedList.length) { e.preventDefault(); deleteSelected(); }
       else if (e.key.startsWith("Arrow") && selectedList.length) {
@@ -305,7 +433,7 @@
         annotations = annotations.map((a) => ids.has(a.id) ? translateAnnotation(a, dx, dy) : a);
         refreshDirty();
       } else if (!mod) {
-        const map: Record<string, Tool> = { v: "select", r: e.shiftKey ? "rectFill" : "rect", o: e.shiftKey ? "ellipseFill" : "ellipse", t: "text", a: "arrow", s: "step", p: "pen", m: "mosaic" };
+        const map: Record<string, Tool> = { v: "select", r: e.shiftKey ? "rectFill" : "rect", o: e.shiftKey ? "ellipseFill" : "ellipse", t: "text", a: "arrow", s: "step", p: "pen", c: "curve", l: "elbow", m: "mosaic" };
         if (map[key]) tool = map[key];
         if (e.key === "Escape") { ctxMenu = null; setSelection([]); tool = "select"; }
       }
@@ -337,6 +465,11 @@
   });
   onDestroy(() => {
     cancelled = true;
+    if (defaultsEmitTimer) {
+      clearTimeout(defaultsEmitTimer);
+      defaultsEmitTimer = null;
+      emitDefaults();
+    }
     for (const id of timers) clearTimeout(id);
     if (autosaveTimer) {
       clearTimeout(autosaveTimer);
@@ -386,8 +519,9 @@
   }
 
   function createAnnotation(at: Point): Annotation {
+    const def = defaultForKey(tool);
     const base = {
-      id: newId(), color: defColor, strokeWidth: defStroke, opacity: defOpacity,
+      id: newId(), color: def.color, strokeWidth: def.strokeWidth, opacity: def.opacity,
       visible: true, locked: false,
     };
     switch (tool) {
@@ -397,18 +531,20 @@
       case "ellipseFill": return { ...base, kind: "ellipse", x: at.x, y: at.y, width: 1, height: 1, filled: true };
       case "arrow": return { ...base, kind: "arrow", x1: at.x, y1: at.y, x2: at.x, y2: at.y };
       case "pen": return { ...base, kind: "pen", points: [at] };
-      case "mosaic": return { ...base, kind: "mosaic", x: at.x, y: at.y, width: 1, height: 1, blockSize: 12, dataUrl: "" };
+      case "curve": return { ...base, kind: "curve", points: [at], arrowHead: def.arrowHead };
+      case "elbow": return { ...base, kind: "elbow", x1: at.x, y1: at.y, x2: at.x, y2: at.y, midRatio: 0.5, arrowHead: def.arrowHead };
+      case "mosaic": return { ...base, kind: "mosaic", x: at.x, y: at.y, width: 1, height: 1, blockSize: def.blockSize, dataUrl: "" };
       case "text": {
         const draft: TextAnnotation = {
           ...base, kind: "text", x: at.x, y: at.y, width: 240, height: 64,
-          text: "", fontSize: defFontSize, style: defTextStyle,
-          paperColor: defPaperColor, seed: Math.floor(Math.random() * 2 ** 31),
+          text: "", fontSize: def.fontSize, style: def.textStyle,
+          paperColor: def.paperColor, seed: Math.floor(Math.random() * 2 ** 31),
         };
         const size = textSizeFor(draft, "文字");
         return { ...draft, width: size.width, height: size.height };
       }
       case "step": {
-        const radius = Math.max(14, defFontSize * 0.65);
+        const radius = Math.max(14, def.fontSize * 0.65);
         return { ...base, kind: "step", x: at.x, y: at.y, radius, value: nextStepValue(annotations), fontSize: radius * 1.05 };
       }
       default: return { ...base, kind: "rect", x: at.x, y: at.y, width: 1, height: 1, filled: false };
@@ -418,6 +554,20 @@
   function hitAnnotation(e: { target: EventTarget | null }): Annotation | null {
     const hitEl = (e.target as Element)?.closest?.("[data-annotation-id]") as HTMLElement | null;
     return hitEl ? annotations.find((a) => a.id === hitEl.dataset.annotationId) ?? null : null;
+  }
+
+  function distToSegment(p: Point, a: Point, b: Point): number {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq === 0 ? 0 : Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+    return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+  }
+  /** 點是否落在 elbow 中段（垂直段）附近，容忍 10/scale。 */
+  function nearElbowMid(a: ElbowAnnotation, point: Point): boolean {
+    const pts = elbowPoints(a);
+    if (pts.length < 3) return false;
+    return distToSegment(point, pts[1], pts[2]) < 10 / scale;
   }
 
   function onPointerDown(e: PointerEvent) {
@@ -442,6 +592,18 @@
     }
     if (tool === "select") {
       const hit = hitAnnotation(e);
+      // elbow 中段拖曳調整 midRatio：優先已選取的 elbow，其次點到的 elbow。
+      const elbowTarget =
+        (selected?.kind === "elbow" && !selected.locked && nearElbowMid(selected, point) ? selected : null)
+        ?? (hit?.kind === "elbow" && !hit.locked && nearElbowMid(hit, point) ? hit : null);
+      if (elbowTarget && !e.shiftKey) {
+        setSelection([elbowTarget.id]);
+        drag = {
+          type: "elbowMid", id: elbowTarget.id,
+          orig: cloneAnnotations([elbowTarget])[0] as ElbowAnnotation, pushed: false,
+        };
+        return;
+      }
       if (hit) {
         if (e.shiftKey) {
           setSelection(selectedIds.includes(hit.id)
@@ -499,9 +661,9 @@
       if (current.kind === "rect" || current.kind === "ellipse" || current.kind === "mosaic") {
         next = { ...current, x: Math.min(s.x, point.x), y: Math.min(s.y, point.y),
           width: Math.max(1, Math.abs(point.x - s.x)), height: Math.max(1, Math.abs(point.y - s.y)) };
-      } else if (current.kind === "arrow") {
+      } else if (current.kind === "arrow" || current.kind === "elbow") {
         next = { ...current, x2: point.x, y2: point.y };
-      } else if (current.kind === "pen") {
+      } else if (current.kind === "pen" || current.kind === "curve") {
         const last = current.points[current.points.length - 1];
         if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 1.5) {
           next = { ...current, points: [...current.points, point] };
@@ -519,6 +681,16 @@
           return orig ? translateAnnotation(orig, dx, dy) : a;
         });
       }
+    } else if (drag.type === "elbowMid") {
+      const orig = drag.orig;
+      const pts = elbowPoints(orig);
+      const vertical = pts.length >= 3 && Math.abs(pts[2].x - pts[1].x) <= Math.abs(pts[2].y - pts[1].y);
+      const ratio = vertical
+        ? (Math.abs(orig.x2 - orig.x1) < 1 ? orig.midRatio : (point.x - orig.x1) / (orig.x2 - orig.x1))
+        : (Math.abs(orig.y2 - orig.y1) < 1 ? orig.midRatio : (point.y - orig.y1) / (orig.y2 - orig.y1));
+      const midRatio = Math.min(0.95, Math.max(0.05, ratio));
+      if (!drag.pushed && Math.abs(midRatio - orig.midRatio) > 0.001) { pushHistory(); drag.pushed = true; }
+      if (drag.pushed) replaceAnnotation({ ...orig, midRatio });
     } else if (drag.type === "resize") {
       const dx = point.x - drag.start.x;
       const dy = point.y - drag.start.y;
@@ -540,14 +712,15 @@
       const b = boundsOf(current);
       const tooSmall =
         ((current.kind === "rect" || current.kind === "ellipse" || current.kind === "mosaic") && (b.width < 5 || b.height < 5)) ||
-        (current.kind === "arrow" && Math.hypot(current.x2 - current.x1, current.y2 - current.y1) < 8) ||
-        (current.kind === "pen" && current.points.length < 2);
+        ((current.kind === "arrow" || current.kind === "elbow") && Math.hypot(current.x2 - current.x1, current.y2 - current.y1) < 8) ||
+        (current.kind === "pen" && current.points.length < 2) ||
+        (current.kind === "curve" && (current.points.length < 2 || Math.max(b.width, b.height) < 8));
       if (tooSmall) {
         annotations = annotations.filter((a) => a.id !== current.id);
         setSelection([]);
       } else {
         let next = current;
-        if (next.kind === "pen") next = { ...next, points: simplifyPoints(next.points) };
+        if (next.kind === "pen" || next.kind === "curve") next = { ...next, points: simplifyPoints(next.points) };
         next = refreshMosaic(next);
         replaceAnnotation(next);
         setSelection([next.id]);
@@ -571,8 +744,26 @@
     editing = { id: hit.id, value: hit.text, original: hit.text };
   }
   function onDblClick(e: MouseEvent) {
-    const hit = hitAnnotation(e);
-    if (hit?.kind === "text") beginTextEdit(hit);
+    if (!loaded || !viewport) return;
+    // 手動 hit-test：由上層往下找 bounds 含點的 text，不受 tool/pointer-events 影響。
+    const rect = viewport.getBoundingClientRect();
+    const point = {
+      x: (e.clientX - rect.left - pan.x) / scale,
+      y: (e.clientY - rect.top - pan.y) / scale,
+    };
+    for (let i = annotations.length - 1; i >= 0; i--) {
+      const a = annotations[i];
+      if (a.kind !== "text" || a.visible === false || a.locked) continue;
+      const b = boundsOf(a);
+      if (point.x >= b.x && point.x <= b.x + b.width && point.y >= b.y && point.y <= b.y + b.height) {
+        beginTextEdit(a);
+        return;
+      }
+    }
+  }
+  function focusTextEditor(node: HTMLTextAreaElement) {
+    node.focus();
+    node.select();
   }
   function syncEditingText(value: string) {
     if (!editing) return;
@@ -639,10 +830,14 @@
     refreshDirty();
   }
   function copySelected() {
-    if (selectedList.length) clipboard = cloneAnnotations(selectedList);
+    if (selectedList.length) {
+      clipboard = cloneAnnotations(selectedList);
+      clipboardFresh = true;
+    }
   }
   function pasteClipboard() {
     if (!clipboard.length) return;
+    clipboardFresh = false;
     pushHistory();
     const copies = clipboard.map((a) => {
       const copy = translateAnnotation(cloneAnnotations([a])[0], 16, 16);
@@ -658,7 +853,70 @@
   function duplicateSelected() {
     if (!selectedList.length) return;
     clipboard = cloneAnnotations(selectedList);
+    clipboardFresh = false;
     pasteClipboard();
+  }
+  /** Ctrl+V/貼上按鈕：剛複製物件時優先貼物件，否則貼系統剪貼簿圖片成 image 物件。 */
+  async function pasteAny() {
+    if (clipboardFresh && clipboard.length) {
+      pasteClipboard();
+      return;
+    }
+    await pasteImageFromClipboard();
+  }
+  async function pasteImageFromClipboard() {
+    if (!loaded) return;
+    try {
+      const img = await api.readClipboardImage();
+      if (!img) {
+        onToast($t.editor.noClipboardImage);
+        return;
+      }
+      const def = defaultForKey("image");
+      const fit = Math.min(1, (imgW * 0.8) / Math.max(1, img.width), (imgH * 0.8) / Math.max(1, img.height));
+      const width = Math.max(1, img.width * fit);
+      const height = Math.max(1, img.height * fit);
+      const created: ImageAnnotation = {
+        id: newId(), kind: "image",
+        x: (imgW - width) / 2, y: (imgH - height) / 2, width, height,
+        dataUrl: img.dataUrl, torn: false,
+        seed: Math.floor(Math.random() * 2 ** 31),
+        color: def.color, strokeWidth: def.strokeWidth, opacity: def.opacity,
+        visible: true, locked: false,
+      };
+      pushHistory();
+      annotations = [...annotations, created];
+      setSelection([created.id]);
+      tool = "select";
+      refreshDirty();
+    } catch (e) {
+      onToast(String(e), true);
+    }
+  }
+  function toggleArrowHead() {
+    const targets = selectedList.filter(
+      (a): a is CurveAnnotation | ElbowAnnotation =>
+        (a.kind === "curve" || a.kind === "elbow") && !a.locked,
+    );
+    if (targets.length) {
+      const next = !targets[0].arrowHead;
+      pushHistory();
+      const ids = new Set(targets.map((a) => a.id));
+      annotations = annotations.map((a) =>
+        ids.has(a.id) && (a.kind === "curve" || a.kind === "elbow") ? { ...a, arrowHead: next } : a);
+      for (const key of new Set(targets.map(defaultKeyForAnnotation))) {
+        updateToolDefault(key, { arrowHead: next });
+      }
+      refreshDirty();
+    } else if (tool === "curve" || tool === "elbow") {
+      updateToolDefault(tool, { arrowHead: !curDefault.arrowHead });
+    }
+  }
+  function toggleTornImage(a: ImageAnnotation) {
+    if (a.locked) return;
+    pushHistory();
+    replaceAnnotation({ ...a, torn: !a.torn, seed: a.seed || Math.floor(Math.random() * 2 ** 31) });
+    refreshDirty();
   }
   function moveLayerDir(dir: "front" | "back" | "up" | "down") {
     if (!selectedList.length) return;
@@ -710,15 +968,18 @@
   }
   function endPropEdit() { propEditCaptured = false; refreshDirty(); }
   function applyProp(patch: Partial<Annotation>) {
-    if (patch.color) defColor = patch.color as string;
-    if (patch.strokeWidth) defStroke = patch.strokeWidth as number;
-    if (patch.opacity !== undefined) defOpacity = patch.opacity as number;
-    if ((patch as any).fontSize) defFontSize = (patch as any).fontSize;
+    syncDefaultsFromPatch(patch as Partial<Annotation> & Record<string, unknown>);
     const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
     if (!ids.size) return;
     annotations = annotations.map((a) => {
       if (!ids.has(a.id)) return a;
-      let next = { ...a, ...patch } as Annotation;
+      // 專屬欄位不寫進不相關的 kind，避免專案檔多出雜欄位。
+      const filtered: Record<string, unknown> = { ...(patch as Record<string, unknown>) };
+      if (a.kind !== "text" && a.kind !== "step") delete filtered.fontSize;
+      if (a.kind !== "mosaic") delete filtered.blockSize;
+      if (a.kind !== "text") { delete filtered.paperColor; delete filtered.style; }
+      if (a.kind !== "curve" && a.kind !== "elbow") delete filtered.arrowHead;
+      let next = { ...a, ...filtered } as Annotation;
       if (next.kind === "text" && (patch as any).fontSize) {
         const size = textSizeFor(next, next.text || "文字");
         next = { ...next, width: size.width, height: size.height };
@@ -726,11 +987,14 @@
       if (next.kind === "step" && (patch as any).fontSize) {
         next = { ...next, radius: Math.max(12, next.fontSize / 1.05) };
       }
+      if (next.kind === "mosaic" && (patch as any).blockSize) {
+        next = refreshMosaic(next);
+      }
       return next;
     });
   }
   function pickColor(color: string) {
-    defColor = color;
+    syncDefaultsFromPatch({ color });
     const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
     if (ids.size) {
       pushHistory();
@@ -739,21 +1003,21 @@
     }
   }
   function applyTextStyle(style: "outline" | "torn") {
-    defTextStyle = style;
+    syncDefaultsFromPatch({ style });
     const texts = selectedList.filter((a): a is TextAnnotation => a.kind === "text" && !a.locked);
     if (!texts.length) return;
     pushHistory();
     const ids = new Set(texts.map((a) => a.id));
     annotations = annotations.map((a) => {
       if (!ids.has(a.id) || a.kind !== "text") return a;
-      const next = { ...a, style, paperColor: a.paperColor || defPaperColor };
+      const next = { ...a, style, paperColor: a.paperColor || defaultForKey("text").paperColor };
       const size = textSizeFor(next, next.text || "文字");
       return { ...next, width: size.width, height: size.height };
     });
     refreshDirty();
   }
   function pickPaperColor(color: string) {
-    defPaperColor = color;
+    syncDefaultsFromPatch({ paperColor: color });
     const ids = new Set(selectedList.filter((a) => a.kind === "text" && !a.locked).map((a) => a.id));
     if (!ids.size) return;
     pushHistory();
@@ -790,7 +1054,9 @@
     const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
     if (!target) {
       return [
-        { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !clipboard.length, action: close(pasteClipboard) },
+        { label: $t.editor.pasteFromClipboard, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
+        { label: $t.editor.pasteObject, disabled: !clipboard.length, action: close(pasteClipboard) },
+        { label: $t.editor.baseTorn, action: close(toggleBaseTorn) },
         { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => setSelection(annotations.map((a) => a.id))) },
         "sep",
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
@@ -804,6 +1070,14 @@
     const items: Array<CtxItem | "sep"> = [];
     if (target.kind === "text") {
       items.push({ label: $t.editor.editText, disabled: target.locked, action: close(() => beginTextEdit(target)) });
+      items.push("sep");
+    }
+    if (target.kind === "image") {
+      items.push({ label: $t.editor.tornImage, disabled: target.locked, action: close(() => toggleTornImage(target)) });
+      items.push("sep");
+    }
+    if (target.kind === "curve" || target.kind === "elbow") {
+      items.push({ label: $t.editor.arrowHead, disabled: target.locked, action: close(toggleArrowHead) });
       items.push("sep");
     }
     items.push(
@@ -829,7 +1103,8 @@
     if (a.name) return a.name;
     const kindLabel = {
       rect: $t.editor.kindRect, ellipse: $t.editor.kindEllipse, arrow: $t.editor.kindArrow,
-      pen: $t.editor.kindPen, text: $t.editor.kindText, step: $t.editor.kindStep,
+      pen: $t.editor.kindPen, curve: $t.editor.kindCurve, elbow: $t.editor.kindElbow,
+      image: $t.editor.kindImage, text: $t.editor.kindText, step: $t.editor.kindStep,
       mosaic: $t.editor.kindMosaic,
     }[a.kind];
     const summary = annotationSummary(a);
@@ -848,7 +1123,7 @@
   }
 
   function currentProject(): ProjectFile {
-    return { format: "screencuta-project", version: 1, width: imgW, height: imgH, baseImage: baseDataUrl, annotations: cloneAnnotations(annotations) };
+    return { format: "screencuta-project", version: 1, width: imgW, height: imgH, baseImage: baseDataUrl, annotations: cloneAnnotations(annotations), baseTorn, baseSeed };
   }
   async function exportPngBlob(): Promise<Blob> {
     if (!loaded || !imgW) throw new Error($t.editor.notReady);
@@ -933,8 +1208,24 @@
     tool === "text" || selectedList.some((a) => a.kind === "text"),
   );
   const currentTextStyle = $derived(
-    selected?.kind === "text" ? selected.style : defTextStyle,
+    selected?.kind === "text" ? selected.style : defaultForKey("text").textStyle,
   );
+  const showArrowHead = $derived(
+    tool === "curve" || tool === "elbow"
+      || selectedList.some((a) => a.kind === "curve" || a.kind === "elbow"),
+  );
+  const currentArrowHead = $derived(
+    selected?.kind === "curve" || selected?.kind === "elbow"
+      ? selected.arrowHead
+      : curDefault.arrowHead,
+  );
+  const showBlockSize = $derived(
+    tool === "mosaic" || selectedList.some((a) => a.kind === "mosaic"),
+  );
+  const currentBlockSize = $derived(
+    selected?.kind === "mosaic" ? selected.blockSize : defaultForKey("mosaic").blockSize,
+  );
+  const selectedImage = $derived(selected?.kind === "image" ? selected : null);
 </script>
 
 <div class="editor-wrap" bind:this={wrapEl}>
@@ -946,6 +1237,9 @@
     <button class="icon" disabled={!loaded} onclick={fit} title={$t.editor.zoomFit} aria-label={$t.editor.zoomFit}><Maximize size={16} /></button>
     <button disabled={!loaded} onclick={zoom100}>{$t.editor.zoom100}</button>
     <span class="muted small">{Math.round(scale * 100)}%</span>
+    <button disabled={!loaded} onclick={() => void pasteAny()} title={$t.editor.pasteFromClipboard} aria-label={$t.editor.pasteFromClipboard}>
+      <ClipboardPaste size={16} />{$t.editor.pasteImage}
+    </button>
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     <span class="spacer"></span>
@@ -1003,7 +1297,27 @@
             style="width:{imgW}px;height:{imgH}px;transform:translate({pan.x}px,{pan.y}px) scale({scale});"
           >
             <svg width={imgW} height={imgH} viewBox="0 0 {imgW} {imgH}" aria-hidden="true">
-              <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl} />
+              <defs>
+                {#if baseTorn}
+                  <clipPath id={clipIdFor("base")}>
+                    <path d={tornPaperPath(0, 0, imgW, imgH, baseSeed)} />
+                  </clipPath>
+                {/if}
+                {#each annotations as a (a.id)}
+                  {#if a.kind === "image" && a.torn}
+                    <clipPath id={clipIdFor(a.id)}>
+                      <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} />
+                    </clipPath>
+                  {/if}
+                {/each}
+              </defs>
+              {#if baseTorn}
+                <path d={tornPaperPath(0, 0, imgW, imgH, baseSeed)} transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
+                <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl}
+                  clip-path="url(#{clipIdFor('base')})" />
+              {:else}
+                <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl} />
+              {/if}
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
                   opacity={a.visible === false ? a.opacity * 0.18 : a.opacity}
@@ -1023,6 +1337,32 @@
                       fill="none" stroke="transparent" stroke-width={Math.max(14, a.strokeWidth * 3)} stroke-linecap="round" stroke-linejoin="round" />
                     <path d={a.points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x} ${p.y}`).join(" ")}
                       fill="none" stroke={a.color} stroke-width={a.strokeWidth} stroke-linecap="round" stroke-linejoin="round" />
+                  {:else if a.kind === "curve"}
+                    <path d={curvePath(a.points)}
+                      fill="none" stroke="transparent" stroke-width={Math.max(14, a.strokeWidth * 3)} stroke-linecap="round" stroke-linejoin="round" />
+                    <path d={curvePath(a.points)}
+                      fill="none" stroke={a.color} stroke-width={a.strokeWidth} stroke-linecap="round" stroke-linejoin="round" />
+                    {#if a.arrowHead && a.points.length >= 2}
+                      <polygon points={lineArrowHead(a.points[a.points.length - 1], a.points[a.points.length - 2], a.strokeWidth).map((p) => `${p.x},${p.y}`).join(" ")} fill={a.color} />
+                    {/if}
+                  {:else if a.kind === "elbow"}
+                    <path d={elbowPath(a)}
+                      fill="none" stroke="transparent" stroke-width={Math.max(14, a.strokeWidth * 3)} stroke-linecap="round" stroke-linejoin="round" />
+                    <path d={elbowPath(a)}
+                      fill="none" stroke={a.color} stroke-width={a.strokeWidth} stroke-linecap="round" stroke-linejoin="round" />
+                    {#if a.arrowHead}
+                      {const pts = $derived(elbowPoints(a))}
+                      <polygon points={lineArrowHead({ x: a.x2, y: a.y2 }, pts[pts.length - 2] ?? { x: a.x1, y: a.y1 }, a.strokeWidth).map((p) => `${p.x},${p.y}`).join(" ")} fill={a.color} />
+                    {/if}
+                  {:else if a.kind === "image"}
+                    {#if a.torn}
+                      <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)}
+                        transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
+                      <image x={a.x} y={a.y} width={a.width} height={a.height} preserveAspectRatio="none"
+                        href={a.dataUrl} clip-path="url(#{clipIdFor(a.id)})" />
+                    {:else}
+                      <image x={a.x} y={a.y} width={a.width} height={a.height} preserveAspectRatio="none" href={a.dataUrl} />
+                    {/if}
                   {:else if a.kind === "text" && a.style === "torn"}
                     <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)}
                       transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
@@ -1074,10 +1414,9 @@
           {#if editing}
             {const target = $derived(annotations.find((a) => a.id === editing?.id))}
             {#if target?.kind === "text"}
-              <!-- svelte-ignore a11y_autofocus -->
               <textarea
                 class="text-editor"
-                autofocus
+                {@attach focusTextEditor}
                 placeholder={$t.editor.textPlaceholder}
                 value={editing.value}
                 style="left:{pan.x + target.x * scale}px;top:{pan.y + target.y * scale}px;width:{Math.max(180, target.width * scale)}px;font-size:{target.fontSize * scale}px;color:{target.color}"
@@ -1089,6 +1428,7 @@
                 }}
                 onblur={commitText}
                 onpointerdown={(e) => e.stopPropagation()}
+                ondblclick={(e) => e.stopPropagation()}
                 oncontextmenu={(e) => e.stopPropagation()}
               ></textarea>
             {/if}
@@ -1138,6 +1478,11 @@
             <div class="layer-row base-row" title={$t.editor.baseLayer}>
               <GripVertical size={13} class="grip invisible" />
               <span class="layer-name">{$t.editor.baseLayer}</span>
+              <button class={["layer-btn", baseTorn && "active"]} title={$t.editor.baseTorn}
+                aria-label={$t.editor.baseTorn} aria-pressed={baseTorn}
+                onclick={(e) => { e.stopPropagation(); toggleBaseTorn(); }}>
+                <Scissors size={14} />
+              </button>
               <span class="layer-btn static"><Eye size={14} /></span>
               <span class="layer-btn static"><Lock size={14} /></span>
             </div>
@@ -1149,26 +1494,26 @@
     <div class="prop-bar">
       <span class="muted small">{$t.editor.color}</span>
       {#each COLORS as color (color)}
-        <button class={["swatch", (selected?.color ?? defColor) === color && "active"]}
+        <button class={["swatch", (selected?.color ?? curDefault.color) === color && "active"]}
           style="background:{color}" title={color} aria-label={color} onclick={() => pickColor(color)}></button>
       {/each}
-      <input type="color" value={selected?.color ?? defColor} aria-label={$t.editor.color}
+      <input type="color" value={selected?.color ?? curDefault.color} aria-label={$t.editor.color}
         onfocus={beginPropEdit} oninput={(e) => applyProp({ color: e.currentTarget.value })} onchange={endPropEdit} />
       <label>{$t.editor.strokeWidth}
-        <input type="range" min="1" max="24" step="1" value={selected?.strokeWidth ?? defStroke}
+        <input type="range" min="1" max="24" step="1" value={selected?.strokeWidth ?? curDefault.strokeWidth}
           onfocus={beginPropEdit} onpointerdown={beginPropEdit}
           oninput={(e) => applyProp({ strokeWidth: Number(e.currentTarget.value) })} onchange={endPropEdit} />
-        <span class="num">{selected?.strokeWidth ?? defStroke}</span>
+        <span class="num">{selected?.strokeWidth ?? curDefault.strokeWidth}</span>
       </label>
       <label>{$t.editor.fontSize}
         <input type="range" min="12" max="96" step="1"
-          value={(selected?.kind === "text" || selected?.kind === "step") ? selected.fontSize : defFontSize}
+          value={(selected?.kind === "text" || selected?.kind === "step") ? selected.fontSize : curDefault.fontSize}
           onfocus={beginPropEdit} onpointerdown={beginPropEdit}
           oninput={(e) => applyProp({ fontSize: Number(e.currentTarget.value) } as Partial<Annotation>)} onchange={endPropEdit} />
-        <span class="num">{Math.round((selected?.kind === "text" || selected?.kind === "step") ? selected.fontSize : defFontSize)}</span>
+        <span class="num">{Math.round((selected?.kind === "text" || selected?.kind === "step") ? selected.fontSize : curDefault.fontSize)}</span>
       </label>
       <label>{$t.editor.opacity}
-        <input type="range" min="0.1" max="1" step="0.05" value={selected?.opacity ?? defOpacity}
+        <input type="range" min="0.1" max="1" step="0.05" value={selected?.opacity ?? curDefault.opacity}
           onfocus={beginPropEdit} onpointerdown={beginPropEdit}
           oninput={(e) => applyProp({ opacity: Number(e.currentTarget.value) })} onchange={endPropEdit} />
       </label>
@@ -1184,11 +1529,33 @@
         {#if currentTextStyle === "torn"}
           <span class="muted small">{$t.editor.paperColor}</span>
           {#each PAPER_COLORS as color (color)}
-            <button class={["swatch paper", (selected?.kind === "text" ? selected.paperColor : defPaperColor) === color && "active"]}
+            <button class={["swatch paper", (selected?.kind === "text" ? selected.paperColor : defaultForKey('text').paperColor) === color && "active"]}
               style="background:{color}" title={color} aria-label={color} onclick={() => pickPaperColor(color)}></button>
           {/each}
         {/if}
       {/if}
+      {#if showArrowHead}
+        <button class={["prop-toggle", currentArrowHead && "active"]} aria-pressed={currentArrowHead}
+          onclick={toggleArrowHead}>{$t.editor.arrowHead}</button>
+      {/if}
+      {#if selectedImage}
+        <button class={["prop-toggle", selectedImage.torn && "active"]} aria-pressed={selectedImage.torn}
+          disabled={selectedImage.locked} onclick={() => toggleTornImage(selectedImage)}>{$t.editor.tornImage}</button>
+      {/if}
+      {#if showBlockSize}
+        <label>{$t.editor.blockSize}
+          <input type="range" min="4" max="64" step="2" value={currentBlockSize}
+            onfocus={beginPropEdit} onpointerdown={beginPropEdit}
+            oninput={(e) => applyProp({ blockSize: Number(e.currentTarget.value) } as Partial<Annotation>)} onchange={endPropEdit} />
+          <span class="num">{currentBlockSize}</span>
+        </label>
+      {/if}
+      <button disabled={!selected} onclick={setSelectedAsDefault} title={$t.editor.setDefault} aria-label={$t.editor.setDefault}>
+        <Bookmark size={14} />{$t.editor.setDefault}
+      </button>
+      <button onclick={resetToolDefaults} title={$t.editor.resetDefaults} aria-label={$t.editor.resetDefaults}>
+        <RotateCcw size={14} />{$t.editor.resetDefaults}
+      </button>
       <span class="spacer"></span>
       <button class="icon" disabled={!selectedList.length} onclick={duplicateSelected} title={$t.editor.duplicate} aria-label={$t.editor.duplicate}><Copy size={16} /></button>
       <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("front")} title={$t.editor.bringFront} aria-label={$t.editor.bringFront}><BringToFront size={16} /></button>
@@ -1274,6 +1641,8 @@
   }
   .layer-btn:hover { background: var(--surface-2); }
   .layer-btn.static { cursor: default; }
+  .layer-btn.active { color: var(--accent); background: var(--accent-soft); }
+  .prop-bar .prop-toggle.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   :global(.grip) { color: var(--muted); flex-shrink: 0; cursor: grab; }
   :global(.grip.invisible) { visibility: hidden; }
   .prop-bar {

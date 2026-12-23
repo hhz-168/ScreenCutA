@@ -5,6 +5,8 @@ import {
   nextStepValue, mosaicGrid, History, serializeProject, parseProject, buildExportSvg,
   moveLayerOrder, reorderAnnotations, visibleAnnotations, annotationSummary,
   tornPaperPath, wrapTextLines, serializeSidecar, parseSidecar,
+  curvePath, elbowPoints, elbowPath, lineArrowHead, arrowHeadPoints,
+  DEFAULT_TOOL_DEFAULTS, sanitizeToolDefaults,
 } from "../src/lib/editor-model.ts";
 
 const base = { id: "a", color: "#e11d48", strokeWidth: 4, opacity: 1 };
@@ -243,4 +245,231 @@ test("parseProject 舊檔相容：缺 visible/locked/style 給預設", () => {
   assert.equal(parsed.annotations[1].style, "outline");
   assert.equal(parsed.annotations[1].paperColor, "#fef3c7");
   assert.equal(parsed.annotations[1].seed, 0);
+});
+
+test("curvePath: 平滑曲線與退化處理", () => {
+  assert.equal(curvePath([]), "");
+  assert.equal(curvePath([{ x: 10, y: 20 }]), "M10 20");
+  assert.equal(curvePath([{ x: 0, y: 0 }, { x: 100, y: 50 }]), "M0 0 L100 50");
+  const d = curvePath([
+    { x: 0, y: 0 }, { x: 50, y: 80 }, { x: 100, y: 0 }, { x: 150, y: 80 },
+  ]);
+  assert.match(d, /^M0 0 C/);
+  assert.equal((d.match(/ C/g) || []).length, 3); // 4 點 → 3 段 cubic
+  assert.match(d, /150 80$/); // 結尾恰為最後一點
+  assert.doesNotMatch(d, / L/);
+  // 控制點由鄰點推算（非折線）：第一段 c1 = (0,0) + ((50,80)-(0,0))/6
+  assert.match(d, /^M0 0 C8\.33 13\.33 /);
+});
+
+test("elbowPoints/elbowPath: 直角轉折與 midRatio clamp", () => {
+  const pts = elbowPoints({ x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 0.25 });
+  assert.deepEqual(pts, [
+    { x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 100 }, { x: 200, y: 100 },
+  ]);
+  for (let i = 1; i < pts.length; i++) {
+    const horizontal = pts[i].y === pts[i - 1].y;
+    const vertical = pts[i].x === pts[i - 1].x;
+    assert.ok(horizontal !== vertical, `第 ${i} 段應為水平或垂直`);
+  }
+  assert.equal(
+    elbowPath({ x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 0.25 }),
+    "M0 0 L50 0 L50 100 L200 100",
+  );
+  // midRatio 超出 0.05..0.95 時 clamp
+  assert.equal(elbowPoints({ x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 2 })[1].x, 190);
+  assert.equal(elbowPoints({ x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 0 })[1].x, 10);
+  assert.equal(elbowPoints({ x1: 0, y1: 0, x2: 200, y2: 100, midRatio: NaN })[1].x, 100);
+});
+
+test("lineArrowHead/arrowHeadPoints: 方向與相容", () => {
+  const head = lineArrowHead({ x: 100, y: 0 }, { x: 0, y: 0 }, 4);
+  assert.deepEqual(head[0], { x: 100, y: 0 });
+  assert.ok(head[1].x < 100 && head[2].x < 100); // 往回張開
+  assert.ok(Math.abs(head[1].y + head[2].y) < 1e-9); // 對稱於方向軸
+  assert.ok(Math.abs(Math.hypot(head[1].x - 100, head[1].y) - 18) < 1e-9); // max(14, 4*4.5)
+  const down = lineArrowHead({ x: 0, y: 100 }, { x: 0, y: 0 }, 2);
+  assert.ok(down[1].y < 100 && down[2].y < 100);
+  assert.ok(Math.abs(Math.hypot(down[1].x, down[1].y - 100) - 14) < 1e-9); // 最短 14
+  assert.deepEqual(
+    arrowHeadPoints({ ...base, kind: "arrow", x1: 0, y1: 0, x2: 100, y2: 0 }),
+    head,
+  );
+});
+
+test("bounds/translate/resize/summary: curve、elbow、image", () => {
+  const curve = { ...base, kind: "curve", points: [{ x: 10, y: 20 }, { x: 110, y: 70 }], arrowHead: true };
+  assert.deepEqual(boundsOf(curve), { x: 6, y: 16, width: 108, height: 58 }); // pad max(4, stroke)
+  assert.deepEqual(translateAnnotation(curve, 5, -5).points, [{ x: 15, y: 15 }, { x: 115, y: 65 }]);
+  const curveResized = resizeAnnotation(curve, boundsOf(curve), { x: 6, y: 16, width: 216, height: 116 });
+  assert.deepEqual(curveResized.points, [{ x: 14, y: 24 }, { x: 214, y: 124 }]);
+  assert.equal(annotationSummary(curve), "curve");
+
+  const elbow = { ...base, kind: "elbow", x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 0.25, arrowHead: true };
+  assert.deepEqual(boundsOf(elbow), { x: -8, y: -8, width: 216, height: 116 }); // pad max(8, stroke*2)
+  const elbowMoved = translateAnnotation(elbow, 10, 20);
+  assert.deepEqual([elbowMoved.x1, elbowMoved.y1, elbowMoved.x2, elbowMoved.y2], [10, 20, 210, 120]);
+  const elbowResized = resizeAnnotation(elbow, boundsOf(elbow), { x: -8, y: -8, width: 432, height: 232 });
+  assert.deepEqual([elbowResized.x1, elbowResized.y1, elbowResized.x2, elbowResized.y2], [8, 8, 408, 208]);
+  assert.equal(elbowResized.midRatio, 0.25);
+  assert.equal(annotationSummary(elbow), "elbow");
+
+  const image = { ...base, kind: "image", x: 10, y: 20, width: 100, height: 50, dataUrl: png, torn: true, seed: 7 };
+  assert.deepEqual(boundsOf(image), { x: 10, y: 20, width: 100, height: 50 });
+  assert.equal(translateAnnotation(image, 5, 5).x, 15);
+  const imageResized = resizeAnnotation(image, boundsOf(image), { x: 0, y: 0, width: 200, height: 25 });
+  assert.deepEqual([imageResized.x, imageResized.y, imageResized.width, imageResized.height], [0, 0, 200, 25]);
+  assert.equal(annotationSummary(image), "image");
+});
+
+test("專案往返: curve/elbow/image、baseTorn 與惡意 dataUrl 拒絕", () => {
+  const project = {
+    format: "screencuta-project", version: 1, width: 800, height: 450, baseImage: png,
+    baseTorn: true, baseSeed: 123,
+    annotations: [
+      { ...base, id: "c1", kind: "curve", points: [{ x: 0, y: 0 }, { x: 50, y: 50 }, { x: 100, y: 0 }], arrowHead: true, visible: true, locked: false },
+      { ...base, id: "e1", kind: "elbow", x1: 0, y1: 0, x2: 200, y2: 100, midRatio: 0.3, arrowHead: false, visible: true, locked: false },
+      { ...base, id: "i1", kind: "image", x: 10, y: 20, width: 100, height: 50, dataUrl: png, torn: true, seed: 42, visible: true, locked: false },
+      { ...base, id: "bad1", kind: "image", x: 0, y: 0, width: 10, height: 10, dataUrl: "https://evil.example/x.png", torn: false, seed: 0 },
+      { ...base, id: "bad2", kind: "image", x: 0, y: 0, width: 10, height: 10, dataUrl: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", torn: false, seed: 0 },
+      { ...base, id: "bad3", kind: "image", x: 0, y: 0, width: 10, height: 10, dataUrl: "data:text/html;base64,PHNjcmlwdD4=", torn: false, seed: 0 },
+    ],
+  };
+  const parsed = parseProject(serializeProject(project));
+  assert.deepEqual(parsed.annotations.map((a) => a.id), ["c1", "e1", "i1"]);
+  assert.equal(parsed.annotations[0].arrowHead, true);
+  assert.equal(parsed.annotations[1].midRatio, 0.3);
+  assert.equal(parsed.annotations[1].arrowHead, false);
+  assert.equal(parsed.annotations[2].torn, true);
+  assert.equal(parsed.annotations[2].seed, 42);
+  assert.equal(parsed.annotations[2].dataUrl, png);
+  assert.equal(parsed.baseTorn, true);
+  assert.equal(parsed.baseSeed, 123);
+
+  // sanitize clamp: midRatio、seed、torn/arrowHead 非 boolean
+  const clamped = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 1, width: 100, height: 100, baseImage: png,
+    baseTorn: "yes", baseSeed: -9,
+    annotations: [
+      { ...base, id: "e", kind: "elbow", x1: 0, y1: 0, x2: 10, y2: 10, midRatio: 5, arrowHead: "yes" },
+      { ...base, id: "e2", kind: "elbow", x1: 0, y1: 0, x2: 10, y2: 10 },
+      { ...base, id: "i", kind: "image", x: 0, y: 0, width: 10, height: 10, dataUrl: png, torn: 1, seed: 2 ** 40 },
+    ],
+  }));
+  assert.equal(clamped.baseTorn, false);
+  assert.equal(clamped.baseSeed, 0);
+  assert.equal(clamped.annotations[0].midRatio, 0.95);
+  assert.equal(clamped.annotations[0].arrowHead, false);
+  assert.equal(clamped.annotations[1].midRatio, 0.5);
+  assert.equal(clamped.annotations[2].torn, false);
+  assert.equal(clamped.annotations[2].seed, 2 ** 31);
+
+  // curve points 走 pointBudget 上限（MAX_TOTAL_POINTS = 20000）
+  const many = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 1, width: 100, height: 100, baseImage: png,
+    annotations: [{
+      ...base, id: "big", kind: "curve", arrowHead: false,
+      points: Array.from({ length: 20005 }, (_, i) => ({ x: i, y: 0 })),
+    }],
+  }));
+  assert.equal(many.annotations[0].points.length, 20000);
+});
+
+test("sidecar baseTorn 往返與舊格式預設", () => {
+  const parsed = parseSidecar(serializeSidecar({
+    width: 800, height: 450, annotations: [], baseTorn: true, baseSeed: 77,
+  }));
+  assert.equal(parsed.baseTorn, true);
+  assert.equal(parsed.baseSeed, 77);
+  const legacy = parseSidecar(JSON.stringify({
+    format: "screencuta-sidecar", version: 1, width: 800, height: 450, annotations: [],
+  }));
+  assert.equal(legacy.baseTorn, false);
+  assert.equal(legacy.baseSeed, 0);
+  const legacyProject = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 1, width: 800, height: 450, baseImage: png, annotations: [],
+  }));
+  assert.equal(legacyProject.baseTorn, false);
+  assert.equal(legacyProject.baseSeed, 0);
+});
+
+test("buildExportSvg: curve/elbow 箭頭方向、image torn clip、baseTorn", () => {
+  const svg = buildExportSvg({
+    format: "screencuta-project", version: 1, width: 800, height: 450, baseImage: png,
+    baseTorn: true, baseSeed: 5,
+    annotations: [
+      { ...base, id: "c1", kind: "curve", points: [{ x: 0, y: 100 }, { x: 50, y: 150 }, { x: 100, y: 100 }], arrowHead: true, visible: true, locked: false },
+      { ...base, id: "c2", color: "#112233", kind: "curve", points: [{ x: 0, y: 200 }, { x: 50, y: 250 }, { x: 100, y: 200 }], arrowHead: false, visible: true, locked: false },
+      { ...base, id: "e1", kind: "elbow", x1: 200, y1: 0, x2: 400, y2: 100, midRatio: 0.5, arrowHead: true, visible: true, locked: false },
+      { ...base, id: "img/a", kind: "image", x: 500, y: 10, width: 100, height: 80, dataUrl: png, torn: true, seed: 9, visible: true, locked: false },
+      { ...base, id: "img-a", kind: "image", x: 500, y: 110, width: 100, height: 80, dataUrl: png, torn: true, seed: 9, visible: true, locked: false },
+      { ...base, id: "plain", kind: "image", x: 500, y: 210, width: 100, height: 80, dataUrl: png, torn: false, seed: 0, visible: true, locked: false },
+    ],
+  });
+  // 底圖撕邊: 白底 rect 保留、clipPath + 陰影、底圖帶 clip-path
+  assert.match(svg, /<rect width="800" height="450" fill="#ffffff"\/>/);
+  assert.match(svg, /<clipPath id="torn-base">/);
+  assert.match(svg, /clip-path="url\(#torn-base\)"/);
+  assert.match(svg, /fill="rgba\(0,0,0,0\.25\)"/);
+  // curve 平滑 path + 箭頭頭（tip = 最後一點 100,100；arrowHead:false 的不畫 polygon）
+  assert.match(svg, /<path d="M0 100 C/);
+  assert.match(svg, /<polygon points="100,100 /);
+  assert.equal((svg.match(/<polygon /g) || []).length, 2); // curve c1 + elbow e1
+  // elbow polyline 四點 + 箭頭頭 tip = end（400,100），方向為最後一段水平向右
+  assert.match(svg, /<polyline points="200,0 300,0 300,100 400,100"/);
+  const elbowHead = svg.match(/<polygon points="400,100 ([\d.]+),([\d.]+) ([\d.]+),([\d.]+)"/);
+  assert.ok(elbowHead, "elbow 箭頭頭存在");
+  assert.ok(Number(elbowHead[1]) < 400 && Number(elbowHead[3]) < 400);
+  // image torn: 兩張淨化後 id 相同仍靠 index 唯一；非 torn 直接 image 無 clip
+  const clipIds = [...svg.matchAll(/<clipPath id="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(clipIds.length, 3); // torn-base + 兩張 torn image
+  assert.equal(new Set(clipIds).size, 3);
+  assert.equal((svg.match(/clip-path=/g) || []).length, 3);
+  assert.equal((svg.match(/<image /g) || []).length, 4); // 底圖 + 3 張 image
+  // 未撕底圖不產生 torn-base
+  const plain = buildExportSvg({
+    format: "screencuta-project", version: 1, width: 800, height: 450, baseImage: png, annotations: [],
+  });
+  assert.doesNotMatch(plain, /clipPath/);
+});
+
+test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設", () => {
+  const tools = ["rect", "rectFill", "ellipse", "ellipseFill", "text", "arrow",
+    "step", "pen", "mosaic", "curve", "elbow", "image"];
+  assert.deepEqual(Object.keys(DEFAULT_TOOL_DEFAULTS).sort(), [...tools].sort());
+  assert.deepEqual(DEFAULT_TOOL_DEFAULTS.rect, {
+    color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
+    paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
+  });
+  // 各工具預設為獨立物件
+  assert.notEqual(DEFAULT_TOOL_DEFAULTS.rect, DEFAULT_TOOL_DEFAULTS.pen);
+
+  for (const raw of [undefined, null, "x", 42, []]) {
+    assert.deepEqual(sanitizeToolDefaults(raw), DEFAULT_TOOL_DEFAULTS);
+  }
+  const merged = sanitizeToolDefaults({
+    rect: { color: "#00ff00", strokeWidth: 999, opacity: 0, unknownField: 1 },
+    text: { fontSize: 1, textStyle: "torn", paperColor: "red", arrowHead: false },
+    mosaic: { blockSize: 9999 },
+    curve: { strokeWidth: "8", opacity: NaN },
+    evilTool: { color: "#000000" },
+  });
+  assert.equal(merged.rect.color, "#00ff00");
+  assert.equal(merged.rect.strokeWidth, 64);
+  assert.equal(merged.rect.opacity, 0.05);
+  assert.equal(merged.rect.fontSize, 28); // 未提供欄位保留預設
+  assert.equal("unknownField" in merged.rect, false);
+  assert.equal(merged.text.fontSize, 8);
+  assert.equal(merged.text.textStyle, "torn");
+  assert.equal(merged.text.paperColor, "#fef3c7"); // 不合法顏色退回預設
+  assert.equal(merged.text.arrowHead, false);
+  assert.equal(merged.mosaic.blockSize, 128);
+  assert.equal(merged.curve.strokeWidth, 4); // 非數字退回預設
+  assert.equal(merged.curve.opacity, 1);
+  assert.equal("evilTool" in merged, false);
+  assert.deepEqual(merged.elbow, DEFAULT_TOOL_DEFAULTS.elbow); // 缺工具補預設
+  // 回傳值不與 DEFAULT 共用參照
+  merged.rect.color = "#123456";
+  assert.equal(DEFAULT_TOOL_DEFAULTS.rect.color, "#e11d48");
+  assert.notEqual(sanitizeToolDefaults(null).rect, DEFAULT_TOOL_DEFAULTS.rect);
 });

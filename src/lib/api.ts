@@ -23,7 +23,19 @@ export interface CaptureResult {
   path: string;
   width: number;
   height: number;
-  kind: "fullscreen" | "window" | "region";
+  kind: "fullscreen" | "window" | "region" | "paste";
+}
+
+/** 編輯器單一工具的預設值（存在 Settings.toolDefaults，key 為工具名） */
+export interface ToolDefault {
+  color: string;
+  strokeWidth: number;
+  fontSize: number;
+  opacity: number;
+  paperColor: string;
+  textStyle: "outline" | "torn";
+  blockSize: number;
+  arrowHead: boolean;
 }
 
 export interface Settings {
@@ -37,6 +49,7 @@ export interface Settings {
   language: "zh-TW" | "en";
   theme: "system" | "light" | "dark";
   ffmpegPath: string;
+  toolDefaults: Record<string, ToolDefault>;
 }
 
 export interface FfmpegStatus {
@@ -66,7 +79,7 @@ export interface HistoryItem {
   kind: "image" | "video" | "gif" | "scene";
   sizeBytes: number;
   modifiedMs: number;
-  /** 後端產生的縮圖路徑（可為 null，前端 fallback 原圖/佔位圖） */
+  /** 既有縮圖快取路徑（list 不同步產生；null 時前端呼叫 getThumbnail 逐張取得） */
   thumbPath?: string | null;
   /** 若後端未做 camelCase rename 時的欄位名（前端兩者都讀） */
   thumb_path?: string | null;
@@ -118,6 +131,13 @@ export const api = {
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
   /** 直接以 base64 PNG 複製到剪貼簿，不落檔 */
   copyImageBase64: (data: string) => invoke<void>("copy_image_base64", { data }),
+  /** 讀剪貼簿圖片（PNG data URL，不落檔）；無圖片回 null */
+  readClipboardImage: () =>
+    invoke<{ dataUrl: string; width: number; height: number } | null>("read_clipboard_image"),
+  /** 把剪貼簿圖片存成 PNG 到截圖目錄；無圖片回 null */
+  pasteClipboardImage: () => invoke<CaptureResult | null>("paste_clipboard_image"),
+  /** 依需求產生/取得單一歷史檔案的縮圖路徑；失敗回 null */
+  getThumbnail: (path: string) => invoke<string | null>("get_thumbnail", { path }),
   listHistory: () => invoke<HistoryItem[]>("list_history"),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
   listScreenshotTabs: () => invoke<HistoryItem[]>("list_screenshot_tabs"),

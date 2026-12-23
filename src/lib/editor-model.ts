@@ -12,7 +12,9 @@ export type Tool =
   | "arrow"
   | "step"
   | "pen"
-  | "mosaic";
+  | "mosaic"
+  | "curve"
+  | "elbow";
 
 export interface Point { x: number; y: number }
 export interface Bounds { x: number; y: number; width: number; height: number }
@@ -68,6 +70,30 @@ export interface MosaicAnnotation extends BaseAnnotation {
   /** 由底圖區域 pixelate 產生的 PNG data URL；匯出/專案檔直接使用。 */
   dataUrl: string;
 }
+/** 拖曳自由點的平滑曲線（Catmull-Rom，見 curvePath）；arrowHead 為末端箭頭。 */
+export interface CurveAnnotation extends BaseAnnotation {
+  kind: "curve";
+  points: Point[];
+  arrowHead: boolean;
+}
+/**
+ * 流程圖直角轉折線：路徑 start → (midX, y1) → (midX, y2) → end，
+ * midX = x1 + (x2 - x1) * midRatio，midRatio 範圍 0.05..0.95。
+ */
+export interface ElbowAnnotation extends BaseAnnotation {
+  kind: "elbow";
+  x1: number; y1: number; x2: number; y2: number;
+  midRatio: number;
+  arrowHead: boolean;
+}
+/** 貼上圖片物件；torn = 手撕邊（clip + 陰影），seed 為撕邊 deterministic 種子。 */
+export interface ImageAnnotation extends BaseAnnotation {
+  kind: "image";
+  x: number; y: number; width: number; height: number;
+  dataUrl: string;
+  torn: boolean;
+  seed: number;
+}
 
 export type Annotation =
   | BoxAnnotation
@@ -75,7 +101,10 @@ export type Annotation =
   | PenAnnotation
   | TextAnnotation
   | StepAnnotation
-  | MosaicAnnotation;
+  | MosaicAnnotation
+  | CurveAnnotation
+  | ElbowAnnotation
+  | ImageAnnotation;
 
 export interface ProjectFile {
   format: "screencuta-project";
@@ -84,6 +113,10 @@ export interface ProjectFile {
   height: number;
   baseImage: string;
   annotations: Annotation[];
+  /** 底圖手撕邊（匯出時 clip + 陰影）。舊專案檔缺此欄位時視為 false。 */
+  baseTorn?: boolean;
+  /** 底圖撕邊種子（deterministic）。舊專案檔缺此欄位時視為 0。 */
+  baseSeed?: number;
 }
 
 export const PROJECT_EXTENSION = ".screencut.json";
@@ -108,17 +141,23 @@ export function boundsOf(a: Annotation): Bounds {
     case "ellipse":
     case "text":
     case "mosaic":
+    case "image":
       return { x: a.x, y: a.y, width: a.width, height: a.height };
-    case "arrow": {
+    case "arrow":
+    case "elbow": {
+      const pts = a.kind === "elbow" ? elbowPoints(a) : [{ x: a.x1, y: a.y1 }, { x: a.x2, y: a.y2 }];
       const pad = Math.max(8, a.strokeWidth * 2);
+      const xs = pts.map((p) => p.x);
+      const ys = pts.map((p) => p.y);
       return {
-        x: Math.min(a.x1, a.x2) - pad,
-        y: Math.min(a.y1, a.y2) - pad,
-        width: Math.abs(a.x2 - a.x1) + pad * 2,
-        height: Math.abs(a.y2 - a.y1) + pad * 2,
+        x: Math.min(...xs) - pad,
+        y: Math.min(...ys) - pad,
+        width: Math.max(...xs) - Math.min(...xs) + pad * 2,
+        height: Math.max(...ys) - Math.min(...ys) + pad * 2,
       };
     }
-    case "pen": {
+    case "pen":
+    case "curve": {
       if (a.points.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
       const xs = a.points.map((p) => p.x);
       const ys = a.points.map((p) => p.y);
@@ -135,11 +174,11 @@ export function boundsOf(a: Annotation): Bounds {
 export function translateAnnotation(a: Annotation, dx: number, dy: number): Annotation {
   const c = cloneAnnotations([a])[0];
   switch (c.kind) {
-    case "rect": case "ellipse": case "text": case "mosaic": case "step":
+    case "rect": case "ellipse": case "text": case "mosaic": case "step": case "image":
       c.x += dx; c.y += dy; break;
-    case "arrow":
+    case "arrow": case "elbow":
       c.x1 += dx; c.y1 += dy; c.x2 += dx; c.y2 += dy; break;
-    case "pen":
+    case "pen": case "curve":
       c.points = c.points.map((p) => ({ x: p.x + dx, y: p.y + dy })); break;
   }
   return c;
@@ -153,7 +192,7 @@ export function resizeAnnotation(a: Annotation, oldBounds: Bounds, newBounds: Bo
   const mapX = (x: number) => newBounds.x + (x - oldBounds.x) * sx;
   const mapY = (y: number) => newBounds.y + (y - oldBounds.y) * sy;
   switch (c.kind) {
-    case "rect": case "ellipse": case "mosaic":
+    case "rect": case "ellipse": case "mosaic": case "image":
       c.x = newBounds.x; c.y = newBounds.y;
       c.width = Math.max(1, newBounds.width); c.height = Math.max(1, newBounds.height);
       break;
@@ -164,10 +203,11 @@ export function resizeAnnotation(a: Annotation, oldBounds: Bounds, newBounds: Bo
       c.fontSize = clampNumber(c.fontSize * ratio, 8, 512);
       break;
     }
-    case "arrow":
+    case "arrow": case "elbow":
+      // elbow 只映射兩端點，midRatio 不變（轉折點隨端點等比移動）
       c.x1 = mapX(c.x1); c.y1 = mapY(c.y1); c.x2 = mapX(c.x2); c.y2 = mapY(c.y2);
       break;
-    case "pen":
+    case "pen": case "curve":
       c.points = c.points.map((p) => ({ x: mapX(p.x), y: mapY(p.y) }));
       break;
     case "step": {
@@ -302,6 +342,10 @@ export function annotationSummary(a: Annotation): string {
       return a.text.split("\n")[0].slice(0, 24);
     case "step":
       return `#${a.value}`;
+    case "curve":
+    case "elbow":
+    case "image":
+      return a.kind;
     default:
       return a.kind;
   }
@@ -419,6 +463,70 @@ export function mosaicGrid(width: number, height: number, blockSize: number): { 
   };
 }
 
+/**
+ * 自由點平滑曲線的 SVG path d（Catmull-Rom 轉 cubic bezier，張力 1/6）。
+ * 退化處理：0 點回 ""、1 點回 "M x y"、2 點回直線 "M … L …"。
+ */
+export function curvePath(points: readonly Point[]): string {
+  if (points.length === 0) return "";
+  const [first] = points;
+  if (points.length === 1) return `M${num(first.x)} ${num(first.y)}`;
+  if (points.length === 2) {
+    return `M${num(first.x)} ${num(first.y)} L${num(points[1].x)} ${num(points[1].y)}`;
+  }
+  let d = `M${num(first.x)} ${num(first.y)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i - 1] ?? points[i];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[i + 2] ?? p2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C${num(c1x)} ${num(c1y)} ${num(c2x)} ${num(c2y)} ${num(p2.x)} ${num(p2.y)}`;
+  }
+  return d;
+}
+
+/** elbow 四點路徑：start → (midX, y1) → (midX, y2) → end（相鄰段必為水平/垂直）。 */
+export function elbowPoints(
+  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio">,
+): Point[] {
+  const ratio = clampNumber(a.midRatio, 0.05, 0.95, 0.5);
+  const midX = a.x1 + (a.x2 - a.x1) * ratio;
+  return [
+    { x: a.x1, y: a.y1 },
+    { x: midX, y: a.y1 },
+    { x: midX, y: a.y2 },
+    { x: a.x2, y: a.y2 },
+  ];
+}
+
+/** elbow 的 SVG path d（polyline 形式）。 */
+export function elbowPath(
+  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio">,
+): string {
+  return elbowPoints(a)
+    .map((p, i) => `${i === 0 ? "M" : "L"}${num(p.x)} ${num(p.y)}`)
+    .join(" ");
+}
+
+/**
+ * 通用箭頭頭三角形三點：tip 為尖端，from 決定方向（from → tip）。
+ * 長度 max(14, strokeWidth * 4.5)、半張角 π/7（與既有 arrow 相同）。
+ */
+export function lineArrowHead(tip: Point, from: Point, strokeWidth: number): Point[] {
+  const angle = Math.atan2(tip.y - from.y, tip.x - from.x);
+  const len = Math.max(14, strokeWidth * 4.5);
+  const spread = Math.PI / 7;
+  return [
+    { x: tip.x, y: tip.y },
+    { x: tip.x - len * Math.cos(angle - spread), y: tip.y - len * Math.sin(angle - spread) },
+    { x: tip.x - len * Math.cos(angle + spread), y: tip.y - len * Math.sin(angle + spread) },
+  ];
+}
+
 export class History {
   private undoStack: Annotation[][] = [];
   private redoStack: Annotation[][] = [];
@@ -459,6 +567,10 @@ function validColor(v: unknown, fallback = "#e11d48"): string {
   return typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
 }
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+/** 撕邊種子：整數 clamp 0..2^31，非數字/缺省為 0。 */
+function sanitizeSeed(v: unknown): number {
+  return Math.round(clampNumber(v, 0, 2 ** 31, 0));
+}
 
 function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annotation | null {
   if (!raw || typeof raw !== "object") return null;
@@ -479,7 +591,8 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
         height: clampNumber(r.height, 1, MAX_IMAGE_DIMENSION, 1), filled: r.filled === true };
     case "arrow":
       return { ...base, kind: "arrow", x1: finite(r.x1), y1: finite(r.y1), x2: finite(r.x2), y2: finite(r.y2) };
-    case "pen": {
+    case "pen":
+    case "curve": {
       if (!Array.isArray(r.points)) return null;
       const points: Point[] = [];
       for (const p of r.points.slice(0, Math.max(0, pointBudget.left))) {
@@ -489,7 +602,25 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
         }
       }
       pointBudget.left -= points.length;
-      return points.length ? { ...base, kind: "pen", points } : null;
+      if (!points.length) return null;
+      return r.kind === "pen"
+        ? { ...base, kind: "pen", points }
+        : { ...base, kind: "curve", points, arrowHead: r.arrowHead === true };
+    }
+    case "elbow":
+      return { ...base, kind: "elbow", x1: finite(r.x1), y1: finite(r.y1),
+        x2: finite(r.x2), y2: finite(r.y2),
+        midRatio: clampNumber(r.midRatio, 0.05, 0.95, 0.5),
+        arrowHead: r.arrowHead === true };
+    case "image": {
+      // 貼上圖片沒有合法 dataUrl 就沒有內容，整筆拒絕（不像 mosaic 留灰框）
+      if (typeof r.dataUrl !== "string" || r.dataUrl.length > 32_000_000
+        || !IMAGE_DATA_URL.test(r.dataUrl)) return null;
+      return { ...base, kind: "image", x: finite(r.x), y: finite(r.y),
+        width: clampNumber(r.width, 1, MAX_IMAGE_DIMENSION, 1),
+        height: clampNumber(r.height, 1, MAX_IMAGE_DIMENSION, 1),
+        dataUrl: r.dataUrl, torn: r.torn === true,
+        seed: sanitizeSeed(r.seed) };
     }
     case "text": {
       const text = typeof r.text === "string" ? r.text.slice(0, 2000) : "";
@@ -501,7 +632,7 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
         height: clampNumber(r.height, 10, MAX_IMAGE_DIMENSION, size.height), text, fontSize,
         style: r.style === "torn" ? "torn" : "outline",
         paperColor: validColor(r.paperColor, "#fef3c7"),
-        seed: Math.round(clampNumber(r.seed, 0, 2 ** 31, 0)) };
+        seed: sanitizeSeed(r.seed) };
     }
     case "step": {
       const radius = clampNumber(r.radius, 8, 512, 18);
@@ -548,7 +679,8 @@ export function parseProject(text: string): ProjectFile {
   const annotations = r.annotations
     .map((a) => sanitizeAnnotation(a, budget))
     .filter((a): a is Annotation => a !== null);
-  return { format: "screencuta-project", version: 1, width, height, baseImage: r.baseImage, annotations };
+  return { format: "screencuta-project", version: 1, width, height, baseImage: r.baseImage,
+    annotations, baseTorn: r.baseTorn === true, baseSeed: sanitizeSeed(r.baseSeed) };
 }
 
 /**
@@ -561,6 +693,10 @@ export interface SidecarFile {
   width: number;
   height: number;
   annotations: Annotation[];
+  /** 底圖手撕邊。舊標註檔缺此欄位時視為 false。 */
+  baseTorn?: boolean;
+  /** 底圖撕邊種子（deterministic）。舊標註檔缺此欄位時視為 0。 */
+  baseSeed?: number;
 }
 
 export function serializeSidecar(s: Omit<SidecarFile, "format" | "version">): string {
@@ -570,6 +706,8 @@ export function serializeSidecar(s: Omit<SidecarFile, "format" | "version">): st
     width: s.width,
     height: s.height,
     annotations: s.annotations,
+    baseTorn: s.baseTorn === true,
+    baseSeed: sanitizeSeed(s.baseSeed),
   });
 }
 
@@ -592,7 +730,81 @@ export function parseSidecar(text: string): SidecarFile {
   const annotations = r.annotations
     .map((a) => sanitizeAnnotation(a, budget))
     .filter((a): a is Annotation => a !== null);
-  return { format: "screencuta-sidecar", version: 1, width, height, annotations };
+  return { format: "screencuta-sidecar", version: 1, width, height, annotations,
+    baseTorn: r.baseTorn === true, baseSeed: sanitizeSeed(r.baseSeed) };
+}
+
+/** 每工具的預設樣式（切換工具時套用；由 UI 持久化，讀回時走 sanitizeToolDefaults）。 */
+export interface ToolDefault {
+  color: string;
+  strokeWidth: number;
+  fontSize: number;
+  opacity: number;
+  paperColor: string;
+  textStyle: "outline" | "torn";
+  blockSize: number;
+  arrowHead: boolean;
+}
+
+function baseToolDefault(): ToolDefault {
+  return {
+    color: "#e11d48",
+    strokeWidth: 4,
+    fontSize: 28,
+    opacity: 1,
+    paperColor: "#fef3c7",
+    textStyle: "outline",
+    blockSize: 12,
+    arrowHead: true,
+  };
+}
+
+/**
+ * 各工具預設值（沿用既有 defColor/stroke/font/opacity/paper/block）。
+ * 每工具一份獨立物件，改一工具不影響其他工具；mosaic 的 color 不重要但保留同值。
+ */
+export const DEFAULT_TOOL_DEFAULTS: Record<string, ToolDefault> = {
+  rect: baseToolDefault(),
+  rectFill: baseToolDefault(),
+  ellipse: baseToolDefault(),
+  ellipseFill: baseToolDefault(),
+  text: baseToolDefault(),
+  arrow: baseToolDefault(),
+  step: baseToolDefault(),
+  pen: baseToolDefault(),
+  mosaic: baseToolDefault(),
+  curve: baseToolDefault(),
+  elbow: baseToolDefault(),
+  image: baseToolDefault(),
+};
+
+/**
+ * 驗證持久化的工具預設值：以 DEFAULT_TOOL_DEFAULTS 為底逐工具合併，
+ * 逐欄驗證 clamp（color/paperColor 為 #rrggbb、strokeWidth 1..64、
+ * fontSize 8..512、opacity 0.05..1、blockSize 2..128、textStyle outline|torn、
+ * arrowHead boolean）；不合法欄位退回預設、未知工具忽略、缺工具補預設。
+ * 回傳全新物件，不與 DEFAULT_TOOL_DEFAULTS 共用參照。
+ */
+export function sanitizeToolDefaults(raw: unknown): Record<string, ToolDefault> {
+  const result: Record<string, ToolDefault> = {};
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const numField = (v: unknown, min: number, max: number, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+  for (const [tool, def] of Object.entries(DEFAULT_TOOL_DEFAULTS)) {
+    const entry = source[tool];
+    const r = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+    result[tool] = {
+      color: validColor(r.color, def.color),
+      strokeWidth: numField(r.strokeWidth, 1, 64, def.strokeWidth),
+      fontSize: numField(r.fontSize, 8, 512, def.fontSize),
+      opacity: numField(r.opacity, 0.05, 1, def.opacity),
+      paperColor: validColor(r.paperColor, def.paperColor),
+      textStyle: r.textStyle === "torn" || r.textStyle === "outline" ? r.textStyle : def.textStyle,
+      blockSize: numField(r.blockSize, 2, 128, def.blockSize),
+      arrowHead: typeof r.arrowHead === "boolean" ? r.arrowHead : def.arrowHead,
+    };
+  }
+  return result;
 }
 
 function esc(s: string): string {
@@ -602,17 +814,28 @@ function esc(s: string): string {
 function num(n: number): string { return String(Math.round(n * 100) / 100); }
 
 export function arrowHeadPoints(a: ArrowAnnotation): Point[] {
-  const angle = Math.atan2(a.y2 - a.y1, a.x2 - a.x1);
-  const len = Math.max(14, a.strokeWidth * 4.5);
-  const spread = Math.PI / 7;
-  return [
-    { x: a.x2, y: a.y2 },
-    { x: a.x2 - len * Math.cos(angle - spread), y: a.y2 - len * Math.sin(angle - spread) },
-    { x: a.x2 - len * Math.cos(angle + spread), y: a.y2 - len * Math.sin(angle + spread) },
-  ];
+  return lineArrowHead({ x: a.x2, y: a.y2 }, { x: a.x1, y: a.y1 }, a.strokeWidth);
 }
 
-function annotationSvg(a: Annotation): string {
+/** 路徑末端箭頭頭 polygon：方向取最後一段（往回找第一個與 tip 不同的點）。 */
+function pathArrowHeadSvg(points: readonly Point[], color: string, strokeWidth: number): string {
+  if (points.length < 2) return "";
+  const tip = points[points.length - 1];
+  let from: Point | undefined;
+  for (let i = points.length - 2; i >= 0; i--) {
+    if (points[i].x !== tip.x || points[i].y !== tip.y) { from = points[i]; break; }
+  }
+  if (!from) return "";
+  const head = lineArrowHead(tip, from, strokeWidth)
+    .map((p) => `${num(p.x)},${num(p.y)}`).join(" ");
+  return `<polygon points="${head}" fill="${color}"/>`;
+}
+
+function validImageDataUrl(v: unknown): v is string {
+  return typeof v === "string" && v.length <= 32_000_000 && IMAGE_DATA_URL.test(v);
+}
+
+function annotationSvg(a: Annotation, index = 0): string {
   const common = `opacity="${num(a.opacity)}"`;
   switch (a.kind) {
     case "rect":
@@ -646,14 +869,52 @@ function annotationSvg(a: Annotation): string {
     case "step":
       return `<g ${common}><circle cx="${num(a.x)}" cy="${num(a.y)}" r="${num(a.radius)}" fill="${a.color}" stroke="#ffffff" stroke-width="${num(Math.max(2, a.radius / 7))}"/><text x="${num(a.x)}" y="${num(a.y)}" text-anchor="middle" dominant-baseline="central" font-family="'Segoe UI',sans-serif" font-size="${num(a.fontSize)}" font-weight="800" fill="#ffffff">${a.value}</text></g>`;
     case "mosaic":
-      return a.dataUrl
+      return validImageDataUrl(a.dataUrl)
         ? `<image x="${num(a.x)}" y="${num(a.y)}" width="${num(a.width)}" height="${num(a.height)}" preserveAspectRatio="none" href="${a.dataUrl}" ${common}/>`
         : `<rect x="${num(a.x)}" y="${num(a.y)}" width="${num(a.width)}" height="${num(a.height)}" fill="#6b7280" ${common}/>`;
+    case "curve": {
+      const path = `<path d="${curvePath(a.points)}" fill="none" stroke="${a.color}" stroke-width="${num(a.strokeWidth)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+      const head = a.arrowHead ? pathArrowHeadSvg(a.points, a.color, a.strokeWidth) : "";
+      return `<g ${common}>${path}${head}</g>`;
+    }
+    case "elbow": {
+      const pts = elbowPoints(a);
+      const line = `<polyline points="${pts.map((p) => `${num(p.x)},${num(p.y)}`).join(" ")}" fill="none" stroke="${a.color}" stroke-width="${num(a.strokeWidth)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+      const head = a.arrowHead ? pathArrowHeadSvg(pts, a.color, a.strokeWidth) : "";
+      return `<g ${common}>${line}${head}</g>`;
+    }
+    case "image": {
+      if (!validImageDataUrl(a.dataUrl)) {
+        return `<rect x="${num(a.x)}" y="${num(a.y)}" width="${num(a.width)}" height="${num(a.height)}" fill="#6b7280" ${common}/>`;
+      }
+      const img = (extra: string) =>
+        `<image x="${num(a.x)}" y="${num(a.y)}" width="${num(a.width)}" height="${num(a.height)}" preserveAspectRatio="none" href="${a.dataUrl}"${extra}/>`;
+      if (!a.torn) return img(` ${common}`);
+      // clip id：index 保證匯出內唯一，id 淨化後附上方便辨識
+      const clipId = `torn-img-${index}-${a.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40)}`;
+      const seed = Number.isFinite(a.seed) ? a.seed : 0;
+      const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed);
+      const clip = tornPaperPath(a.x, a.y, a.width, a.height, seed);
+      return `<g ${common}><path d="${shadow}" fill="rgba(0,0,0,0.25)"/><clipPath id="${clipId}"><path d="${clip}"/></clipPath>${img(` clip-path="url(#${clipId})"`)}</g>`;
+    }
   }
 }
 
-/** 匯出用完整 SVG：viewBox 恰為截圖像素，超出底圖的標註由 viewport 裁切；隱藏標註不匯出。 */
+/**
+ * 匯出用完整 SVG：viewBox 恰為截圖像素，超出底圖的標註由 viewport 裁切；隱藏標註不匯出。
+ * baseTorn 時底圖以 tornPaperPath clip 並加陰影，撕邊外露出白底 rect（匯出 PNG 白底、陰影可見）。
+ */
 export function buildExportSvg(p: ProjectFile): string {
-  const body = visibleAnnotations(p.annotations).map(annotationSvg).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${p.width}" height="${p.height}" viewBox="0 0 ${p.width} ${p.height}"><rect width="${p.width}" height="${p.height}" fill="#ffffff"/><image x="0" y="0" width="${p.width}" height="${p.height}" preserveAspectRatio="none" href="${p.baseImage}"/>${body}</svg>`;
+  const body = visibleAnnotations(p.annotations)
+    .map((a, i) => annotationSvg(a, i)).join("");
+  const baseImg = (extra: string) =>
+    `<image x="0" y="0" width="${p.width}" height="${p.height}" preserveAspectRatio="none" href="${p.baseImage}"${extra}/>`;
+  let base = baseImg("");
+  if (p.baseTorn === true) {
+    const seed = Number.isFinite(p.baseSeed) ? (p.baseSeed as number) : 0;
+    const shadow = tornPaperPath(3, 4, p.width, p.height, seed);
+    const clip = tornPaperPath(0, 0, p.width, p.height, seed);
+    base = `<path d="${shadow}" fill="rgba(0,0,0,0.25)"/><clipPath id="torn-base"><path d="${clip}"/></clipPath>${baseImg(` clip-path="url(#torn-base)"`)}`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${p.width}" height="${p.height}" viewBox="0 0 ${p.width} ${p.height}"><rect width="${p.width}" height="${p.height}" fill="#ffffff"/>${base}${body}</svg>`;
 }
