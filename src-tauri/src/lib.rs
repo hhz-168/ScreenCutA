@@ -123,7 +123,7 @@ fn grant_asset_file(app: &AppHandle, path: &Path) {
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm"];
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_PIXELS: u64 = 64_000_000;
 
 /// 系統敏感目錄（即使副檔名合法也不讀）。
@@ -1244,12 +1244,12 @@ async fn save_text_file(
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         if content.len() as u64 > MAX_TEXT_BYTES {
-            return Err("文字內容太大（上限 16MB）".into());
+            return Err("專案檔太大（上限 96MB）".into());
         }
         let dir = settings::load(&app).screenshot_dir;
         let name = util::sanitize_file_name(&suggested_name);
-        if !util::extension_allowed(Path::new(&name), &["excalidraw", "json", "txt"]) {
-            return Err("文字檔名副檔名不支援（excalidraw/json/txt）".into());
+        if !name.to_lowercase().ends_with(".screencut.json") {
+            return Err("專案檔名必須以 .screencut.json 結尾".into());
         }
         let path = unique_in_dir(&dir, &name)?;
         std::fs::write(&path, content).map_err(|e| e.to_string())?;
@@ -1280,11 +1280,14 @@ async fn read_file_base64(
 async fn read_text_file(window: WebviewWindow, path: String) -> Result<String, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let canonical = validate_read_path(
-            &path,
-            &["excalidraw", "json", "txt"],
-            MAX_TEXT_BYTES,
-        )?;
+        let canonical = validate_read_path(&path, &["json"], MAX_TEXT_BYTES)?;
+        let file_name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !file_name.ends_with(".screencut.json") {
+            return Err("只能開啟 ScreenCutA 專案檔（.screencut.json）".into());
+        }
         std::fs::read_to_string(&canonical).map_err(|e| e.to_string())
     })
     .await
@@ -1444,7 +1447,14 @@ async fn list_history(
                     "png" | "jpg" | "jpeg" | "webp" | "bmp" => "image",
                     "gif" => "gif",
                     "mp4" | "mov" | "mkv" | "webm" => "video",
-                    "excalidraw" => "scene",
+                    "json"
+                        if path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_lowercase().ends_with(".screencut.json"))
+                            .unwrap_or(false) =>
+                    {
+                        "scene"
+                    }
                     _ => continue,
                 };
                 let metadata = entry.metadata().ok();
@@ -1510,8 +1520,13 @@ async fn delete_file(
         }
         if !util::extension_allowed(
             &target,
-            &["png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "mov", "mkv", "webm", "excalidraw"],
-        ) {
+            &["png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "mov", "mkv", "webm", "json"],
+        ) || (target.extension().map(|e| e == "json").unwrap_or(false)
+            && !target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase().ends_with(".screencut.json"))
+                .unwrap_or(false))
+        {
             return Err("此檔案類型不允許刪除".into());
         }
         let allowed = [&s.screenshot_dir, &s.video_dir].iter().any(|dir| {
@@ -1742,7 +1757,7 @@ mod tests {
         std::fs::write(&img, b"12345").unwrap();
         assert!(validate_read_path(&img.to_string_lossy(), IMAGE_EXTS, 1024).is_ok());
         assert!(validate_read_path(&img.to_string_lossy(), IMAGE_EXTS, 4).is_err());
-        assert!(validate_read_path(&img.to_string_lossy(), &["excalidraw"], 1024).is_err());
+        assert!(validate_read_path(&img.to_string_lossy(), &["json"], 1024).is_err());
         assert!(validate_read_path("https://example.com/a.png", IMAGE_EXTS, 1024).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

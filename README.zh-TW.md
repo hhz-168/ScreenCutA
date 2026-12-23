@@ -9,7 +9,7 @@
 ## 功能
 
 - **截圖**：區域截圖（凍結畫面 overlay 拖曳選取、Esc 取消、即時顯示尺寸）、全螢幕、指定視窗、3/5/10 秒延遲、多螢幕（區域選取開在游標所在螢幕）。
-- **標註編輯**：使用 [Excalidraw](https://github.com/excalidraw/excalidraw)（MIT），以 React island 離線內嵌於 Svelte。截圖為鎖定底圖，可用方塊、箭頭、畫筆、文字標註；敏感資訊可用實心方塊遮蔽。匯出 PNG 自動裁切到截圖範圍、可複製到剪貼簿、可儲存 `.excalidraw` 場景檔之後重開編輯。
+- **標註編輯**：ScreenCutA 自寫的 SVG 物件編輯器（無第三方編輯器）。MinorTool 操作方式的左側工具列——選取、矩形框／實心矩形（遮蔽）、橢圓框／實心橢圓、描邊文字、箭頭、步驟數字、畫筆、馬賽克。選工具拖曳就畫，畫完自動選取可拖移縮放；底部屬性列（顏色／線寬／字級／透明度）、undo/redo、複製貼上、圖層順序、縮放平移。匯出 PNG 恰截圖像素、複製剪貼簿，或儲存 `.screencut.json` 專案檔之後重開編輯。
 - **螢幕錄製**：全螢幕或區域、真暫停/繼續（暫停期間不錄製、計時也不累計）、錄製指示與計時、輸出 MP4。**v0.1 無聲**（不錄音訊）。擷取用 [xcap](https://github.com/nashaofu/xcap)（DXGI / ScreenCaptureKit / X11+PipeWire），編碼用 ffmpeg。
 - **簡單剪輯**：預覽、起訖點裁切匯出 MP4（快速 stream copy 或精確重編碼）、匯出 GIF（可調寬度/FPS）、擷取單格畫面送去標註。
 - **系統整合**：系統托盤、全域快捷鍵（預設 `Ctrl+Shift+A` 區域、`Ctrl+Shift+F` 全螢幕、`Ctrl+Shift+R` 錄製切換，可在設定修改）、截圖後動作（開編輯器/複製剪貼簿/兩者/僅存檔）、儲存目錄設定、歷史紀錄縮圖列表。
@@ -33,9 +33,9 @@
 - **Linux**：`sudo apt install ffmpeg`（.deb 已宣告相依），或 `scripts/download-ffmpeg.sh`（pin 住的 BtbN LGPL build，支援 x86_64/arm64，SHA-256 驗證）。
 - **macOS**：`brew install ffmpeg`（原生 Apple Silicon build）。注意：GUI app 不繼承 shell 的 `PATH`，若 ScreenCutA 沒自動找到，請在 ScreenCutA 設定把 ffmpeg 路徑指到 `/opt/homebrew/bin/ffmpeg`（Apple Silicon）或 `/usr/local/bin/ffmpeg`（Intel）。或者執行 `scripts/download-ffmpeg.sh`，從 evermeet.cx 下載 pin 住的靜態 build 到 `ffmpeg/`（只有 x86_64，Apple Silicon 上以 Rosetta 2 執行，且為 GPL build，見腳本開頭說明）。
 
-## 為什麼用 Excalidraw（不用 draw.io）？
+## 為什麼自寫 SVG 編輯器？
 
-draw.io 的 embed 需要自架整套 draw.io 網頁應用且偏流程圖；Excalidraw 是 MIT 授權的 npm React 元件（`@excalidraw/excalidraw`），可完全離線打包（字型於安裝時複製到本地，不連 CDN），其方塊/箭頭/畫筆正是截圖標註需要的工具。
+標註是物件模型（選取／移動／縮放／改屬性／undo），天然對應 SVG DOM 元素——與 MinorTool 的 Resizable* 物件同模型，本編輯器參考其工具配置與操作方法。canvas 只用在需要像素的地方：馬賽克處理與最終 PNG 光柵化。自寫讓 app 保持小巧、完全離線，不背第三方編輯器的大 bundle。
 
 ## 平台注意事項與限制
 
@@ -68,8 +68,8 @@ cd src-tauri; cargo test
 1. 三處版號一起 bump、commit，打 `vX.Y.Z` tag（必須等於版號）並 push；或手動執行 Release workflow（`workflow_dispatch`，以目前版號為 tag 名）。
 2. Workflow 會驗證 tag/版號一致、三平台建置，並建立 **draft** release，此時尚未公開。Apple 簽章 secrets 只設一部分時 macOS job 會故意失敗（6 個全設或全不設；全不設 = 未簽章 dmg）。
 3. 等三平台 job 都完成，確認 draft 資產齊全（`.dmg`、`.msi`、NSIS `.exe`、`.deb`、`.AppImage`），能實測就先測，再到 GitHub 手動 **Publish release**。
-4. 安裝包必須帶 `THIRD-PARTY-NOTICES.md`（在 `tauri.conf.json` 用 `bundle.resources` 打包）——內嵌字型的 OFL 授權要求散布時附上此聲明。
+
 
 ## 授權
 
-MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Excalidraw、React、Svelte、Lucide、Tauri、xcap、字型）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Svelte、Lucide、Tauri、xcap）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

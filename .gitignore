@@ -8,8 +8,6 @@ node_modules/
 /src-tauri/target
 /src-tauri/gen
 /src-tauri/binaries
-# Excalidraw 字型由 postinstall 從 node_modules 複製，不進版控
-/static/excalidraw-assets/
 
 # ffmpeg sidecar（使用者自行下載，見 README 的授權說明）
 ffmpeg/

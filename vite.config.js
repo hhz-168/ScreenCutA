@@ -23,8 +23,4 @@ export default defineConfig(() => ({
       ignored: ["**/src-tauri/**"],
     },
   },
-  // Excalidraw (React island) 需要 process.env.NODE_ENV
-  define: {
-    "process.env.NODE_ENV": JSON.stringify(process.env.NODE_ENV || "production"),
-  },
 }));
