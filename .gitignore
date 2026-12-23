@@ -13,8 +13,11 @@ node_modules/
 
 # ffmpeg sidecar（使用者自行下載，見 README 的授權說明）
 ffmpeg/
-*.mp4
-*.gif
+# 錄製輸出只擋根目錄，避免誤傷 docs/ 內的範例媒體
+/*.mp4
+/*.gif
+!docs/**/*.mp4
+!docs/**/*.gif
 
 # local config / secrets
 .env
@@ -22,6 +25,7 @@ ffmpeg/
 !.env.example
 *.p8
 *.p12
+*.pfx
 *.key
 *.pem
 
@@ -31,3 +35,6 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Cargo.lock 必須進版控（CI/release 用 --locked），不要忽略它
+!src-tauri/Cargo.lock

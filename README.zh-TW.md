@@ -10,45 +10,66 @@
 
 - **截圖**：區域截圖（凍結畫面 overlay 拖曳選取、Esc 取消、即時顯示尺寸）、全螢幕、指定視窗、3/5/10 秒延遲、多螢幕（區域選取開在游標所在螢幕）。
 - **標註編輯**：使用 [Excalidraw](https://github.com/excalidraw/excalidraw)（MIT），以 React island 離線內嵌於 Svelte。截圖為鎖定底圖，可用方塊、箭頭、畫筆、文字標註；敏感資訊可用實心方塊遮蔽。匯出 PNG 自動裁切到截圖範圍、可複製到剪貼簿、可儲存 `.excalidraw` 場景檔之後重開編輯。
-- **螢幕錄製**：全螢幕或區域、暫停/繼續、錄製指示與計時、輸出 MP4（v0.1 無聲）。擷取用 [xcap](https://github.com/nashaofu/xcap)（DXGI / ScreenCaptureKit / X11+PipeWire），編碼用 ffmpeg。
+- **螢幕錄製**：全螢幕或區域、真暫停/繼續（暫停期間不錄製、計時也不累計）、錄製指示與計時、輸出 MP4。**v0.1 無聲**（不錄音訊）。擷取用 [xcap](https://github.com/nashaofu/xcap)（DXGI / ScreenCaptureKit / X11+PipeWire），編碼用 ffmpeg。
 - **簡單剪輯**：預覽、起訖點裁切匯出 MP4（快速 stream copy 或精確重編碼）、匯出 GIF（可調寬度/FPS）、擷取單格畫面送去標註。
 - **系統整合**：系統托盤、全域快捷鍵（預設 `Ctrl+Shift+A` 區域、`Ctrl+Shift+F` 全螢幕、`Ctrl+Shift+R` 錄製切換，可在設定修改）、截圖後動作（開編輯器/複製剪貼簿/兩者/僅存檔）、儲存目錄設定、歷史紀錄縮圖列表。
 - **介面**：繁體中文 + English、深淺色主題、Lucide 圖示。
+
+## 下載與安裝
+
+到 GitHub Releases 下載對應平台的安裝包。
+
+- **Windows**（`.msi` / NSIS `.exe`）：目前 build **未簽章**，SmartScreen 可能跳「Windows 已保護您的電腦」。確認下載來源可信後，點 **其他資訊 → 仍要執行**。錄製/剪輯另需 ffmpeg（見下）。
+- **macOS**（universal `.dmg`，Apple Silicon + Intel，macOS 11+）：若 build 未簽章/未公證，Gatekeeper 可能拒絕開啟（顯示「已損毀」或「未識別的開發者」）。在 app 上按右鍵 → **打開**，或到系統設定 → 隱私權與安全性 → **仍要打開**。首次擷取需授權**螢幕錄製**權限（系統設定 → 隱私權與安全性 → 螢幕錄製），授權後重開 app。
+- **Linux**（`.deb` / `.AppImage`）：在 Ubuntu 22.04 上建置，需要 **glibc ≥ 2.35**（Ubuntu 22.04+、Debian 12+、Fedora 36+ 或同級）與 WebKitGTK 4.1。`.deb` 已宣告相依套件（含 ffmpeg）；AppImage 仍需系統的 WebKitGTK/GTK 函式庫，某些發行版還需 FUSE 2（`libfuse2`）才能執行。
+
+截圖與標註不需 ffmpeg；錄製與剪輯需要。
+
+## ffmpeg 需求（授權說明）
+
+錄製與剪輯使用 **ffmpeg**，ScreenCutA **不打包** ffmpeg。ffmpeg 依 build 不同為 LGPL/GPL 授權；為保持 MIT 散布乾淨，由使用者自行安裝（見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)）：
+
+- **Windows**：執行 `scripts/download-ffmpeg.ps1`，從 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 下載 pin 住版本的 LGPL build 到專案/app 旁的 `ffmpeg/` 目錄，並以 pin 住的 SHA-256 驗證。ScreenCutA 會依序偵測執行檔旁的 `ffmpeg/` 與系統 `PATH`。LGPL build 無 libx264，會自動改用內含的 libopenh264；若你的 ffmpeg 有 libx264 會優先使用。
+- **Linux**：`sudo apt install ffmpeg`（.deb 已宣告相依），或 `scripts/download-ffmpeg.sh`（pin 住的 BtbN LGPL build，支援 x86_64/arm64，SHA-256 驗證）。
+- **macOS**：`brew install ffmpeg`（原生 Apple Silicon build）。注意：GUI app 不繼承 shell 的 `PATH`，若 ScreenCutA 沒自動找到，請在 ScreenCutA 設定把 ffmpeg 路徑指到 `/opt/homebrew/bin/ffmpeg`（Apple Silicon）或 `/usr/local/bin/ffmpeg`（Intel）。或者執行 `scripts/download-ffmpeg.sh`，從 evermeet.cx 下載 pin 住的靜態 build 到 `ffmpeg/`（只有 x86_64，Apple Silicon 上以 Rosetta 2 執行，且為 GPL build，見腳本開頭說明）。
 
 ## 為什麼用 Excalidraw（不用 draw.io）？
 
 draw.io 的 embed 需要自架整套 draw.io 網頁應用且偏流程圖；Excalidraw 是 MIT 授權的 npm React 元件（`@excalidraw/excalidraw`），可完全離線打包（字型於安裝時複製到本地，不連 CDN），其方塊/箭頭/畫筆正是截圖標註需要的工具。
 
-## ffmpeg 需求（授權說明）
+## 平台注意事項與限制
 
-錄製與剪輯使用 **ffmpeg**，ScreenCutA **不打包** ffmpeg。ffmpeg 依 build 不同為 LGPL/GPL 授權；為保持 MIT 散布乾淨，由使用者自行安裝：
-
-- **Windows**：執行 `scripts/download-ffmpeg.ps1`，從 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 下載 LGPL build 到專案/app 旁的 `ffmpeg/` 目錄。ScreenCutA 會依序偵測執行檔旁的 `ffmpeg/` 與系統 `PATH`。LGPL build 無 libx264，會自動改用內含的 libopenh264；若你的 ffmpeg 有 libx264 會優先使用。
-- **Linux**：`sudo apt install ffmpeg`（.deb 已宣告相依），或 `scripts/download-ffmpeg.sh`。
-- **macOS**：`brew install ffmpeg`。
-
-截圖與標註不需 ffmpeg。
+- **macOS**：首次擷取需授權螢幕錄製權限（見上）；未授權時截圖會是空白/黑畫面。區域座標以 point 計，Retina scale 已處理，匯出 PNG 為完整 Retina 解析度。全域快捷鍵依 macOS 版本可能另需輔助使用/輸入監控權限。
+- **Windows**：擷取使用 DXGI；HDR 螢幕以 SDR 擷取。
+- **Linux / Wayland**：X11 是完整支援路徑。Wayland 下依 compositor 與 xcap/portal 支援程度而定：
+  - *截圖/視窗擷取*：可能走 xdg-desktop-portal（會跳授權/選擇視窗），或在缺少所需協定的 compositor 上失敗。
+  - *區域 overlay*：凍結畫面拖曳選取在某些 compositor 上位置/覆蓋可能不正確。
+  - *全域快捷鍵*：Wayland 沒有通用的全域快捷鍵 API，快捷鍵可能完全不觸發；請改用托盤選單，或用 compositor 自己的快捷鍵綁定。
+  - *托盤圖示*：需要 StatusNotifier/AppIndicator host；原版 GNOME 需要擴充套件。
+  - *錄製*：依 xcap 的 PipeWire/portal 支援程度，預期有功能限制。
 
 ## 開發
 
-需求：Node.js 22+、pnpm 10、Rust stable。Linux 另需 Tauri + xcap 系統函式庫（見 `.github/workflows/release.yml`）。
+需求：Node.js 22+、pnpm 10（見 `package.json` 的 `packageManager`）、Rust stable。Linux 另需 Tauri + xcap 系統函式庫（見 `.github/workflows/ci.yml`）。
 
 ```powershell
 pnpm install
 pnpm tauri dev        # 開發模式
 pnpm check            # svelte-check
+pnpm build            # 只建置前端
 pnpm tauri build      # 目前作業系統的 release 打包
 cd src-tauri; cargo test
 ```
 
-版號同步於 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；設定頁顯示的版號由 Tauri runtime 讀取，不寫死。
+版號同步於 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；設定頁顯示的版號由 Tauri runtime 讀取，不寫死。CI（`.github/workflows/ci.yml`）在每次 push/PR 於 Windows/macOS/Linux 跑 type-check、前端 build、`cargo test --locked` 與不打包的 Tauri build。
 
-### 平台注意事項
+### 發版流程（維護者）
 
-- **macOS**：首次擷取需授權「螢幕錄製」權限（系統設定 → 隱私權與安全性）。區域座標以 point 計，Retina scale 已處理。
-- **Linux**：X11 下截圖/視窗擷取可用；Wayland 依 xcap/portal 支援程度而定，可能受限。
-- **Windows**：擷取使用 DXGI；HDR 螢幕以 SDR 擷取。
+1. 三處版號一起 bump、commit，打 `vX.Y.Z` tag（必須等於版號）並 push；或手動執行 Release workflow（`workflow_dispatch`，以目前版號為 tag 名）。
+2. Workflow 會驗證 tag/版號一致、三平台建置，並建立 **draft** release，此時尚未公開。Apple 簽章 secrets 只設一部分時 macOS job 會故意失敗（6 個全設或全不設；全不設 = 未簽章 dmg）。
+3. 等三平台 job 都完成，確認 draft 資產齊全（`.dmg`、`.msi`、NSIS `.exe`、`.deb`、`.AppImage`），能實測就先測，再到 GitHub 手動 **Publish release**。
+4. 安裝包必須帶 `THIRD-PARTY-NOTICES.md`（在 `tauri.conf.json` 用 `bundle.resources` 打包）——內嵌字型的 OFL 授權要求散布時附上此聲明。
 
 ## 授權
 
-MIT，見 [LICENSE](LICENSE)。第三方：Excalidraw（MIT）、xcap（Apache-2.0）、Tauri（MIT/Apache-2.0）、Lucide（ISC）。ffmpeg 為使用者自行安裝的獨立程式，依其 LGPL/GPL 授權。
+MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Excalidraw、React、Svelte、Lucide、Tauri、xcap、字型）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
