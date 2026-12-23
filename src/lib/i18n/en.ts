@@ -41,6 +41,11 @@ export const en: Messages = {
     close: "Close",
     capturing: "Capturing…",
     countdown: "Capturing in {n}s",
+    ffmpegNotReady: "ffmpeg not ready",
+    pendingCapture: "New capture ready, but you have unsaved annotation/trim work — not switched automatically.",
+    pendingRecording: "Recording finished, but you have unsaved annotation/trim work — not switched automatically.",
+    openNow: "Open new",
+    keepCurrent: "Keep current work",
   },
   editor: {
     empty: "No screenshot loaded yet. Take a capture, or open an image / scene from History.",
@@ -53,6 +58,10 @@ export const en: Messages = {
     copied: "Copied to clipboard",
     sceneSaved: "Scene saved: {path}",
     hint: "The screenshot is a locked background image. Annotate with boxes, arrows, pen and text; cover sensitive info with a solid rectangle. Export is cropped to the screenshot.",
+    sanitized: "Scene sanitized: removed {embeddables} embeddable(s), {links} link(s), {files} unsafe file(s).",
+    copyFailed: "Copy to clipboard failed: {error}",
+    notReady: "Editor is not ready yet",
+    discardConfirm: "Current annotations are unsaved and will be lost. Continue?",
   },
   trim: {
     empty: "No video loaded yet. Recordings open here automatically, or pick a video from History.",
@@ -70,6 +79,12 @@ export const en: Messages = {
     playSegment: "Preview segment",
     setStart: "Set as start",
     setEnd: "Set as end",
+    invalidRange: "Invalid range: end must be after start.",
+    invalidGifWidth: "Invalid GIF width.",
+    invalidGifFps: "Invalid GIF FPS.",
+    mkvUnsupported: "This format (e.g. MKV) cannot be previewed in the browser, but trim / GIF / frame grab still work.",
+    previewUnsupported: "Cannot preview this video (unsupported format), but trim / GIF / frame grab still work.",
+    discardConfirm: "Current trim points are not exported yet and will be lost. Continue?",
   },
   history: {
     empty: "Nothing here yet. Screenshots and recordings will appear here.",
@@ -80,6 +95,7 @@ export const en: Messages = {
     reveal: "Show in folder",
     delete: "Delete",
     confirmDelete: "Delete {name}?",
+    copyFailed: "Copy image failed: {error}",
   },
   settings: {
     title: "Settings",
@@ -106,6 +122,8 @@ export const en: Messages = {
     saved: "Settings saved",
     version: "Version",
     about: "ScreenCutA — open-source screenshot, annotation and recording tool (MIT). Annotation editor powered by Excalidraw (MIT); recording/trimming uses ffmpeg (installed by the user, see README licensing notes).",
+    saveFailed: "Failed to save settings: {error}",
+    changedDuringSave: "Settings changed while saving; the latest changes are not saved yet. Please save again.",
   },
   overlay: {
     hint: "Drag to select, release to finish; Esc to cancel",

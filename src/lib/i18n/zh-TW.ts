@@ -39,6 +39,11 @@ export const zhTW = {
     close: "關閉",
     capturing: "擷取中…",
     countdown: "將在 {n} 秒後擷取",
+    ffmpegNotReady: "ffmpeg 未就緒",
+    pendingCapture: "新截圖已完成，但你有未儲存的標註／剪輯，未自動切換。",
+    pendingRecording: "錄影已完成，但你有未儲存的標註／剪輯，未自動切換。",
+    openNow: "開啟新的",
+    keepCurrent: "繼續目前工作",
   },
   editor: {
     empty: "尚未載入截圖。先截一張圖，或從歷史紀錄開啟圖片／場景檔。",
@@ -51,6 +56,10 @@ export const zhTW = {
     copied: "已複製到剪貼簿",
     sceneSaved: "場景已儲存：{path}",
     hint: "截圖是鎖定的底圖；用方塊、箭頭、畫筆、文字標註，遮蔽敏感資訊可用實心方塊蓋住。匯出會裁切到截圖範圍。",
+    sanitized: "場景已淨化：移除 {embeddables} 個嵌入元素、{links} 個連結、{files} 個不安全檔案。",
+    copyFailed: "複製到剪貼簿失敗：{error}",
+    notReady: "編輯器尚未就緒",
+    discardConfirm: "目前標註尚未儲存，開啟新內容會遺失，確定繼續？",
   },
   trim: {
     empty: "尚未載入影片。錄製完成後會自動開啟，或從歷史紀錄選擇影片。",
@@ -68,6 +77,12 @@ export const zhTW = {
     playSegment: "預覽片段",
     setStart: "設為起點",
     setEnd: "設為終點",
+    invalidRange: "起訖時間不合法：終點必須大於起點。",
+    invalidGifWidth: "GIF 寬度不合法。",
+    invalidGifFps: "GIF FPS 不合法。",
+    mkvUnsupported: "此格式（MKV 等）瀏覽器無法預覽播放，但仍可裁切／匯出 GIF／擷取畫面。",
+    previewUnsupported: "無法預覽此影片（格式不支援），但仍可裁切／匯出 GIF／擷取畫面。",
+    discardConfirm: "目前剪輯點尚未匯出，開啟新影片會遺失，確定繼續？",
   },
   history: {
     empty: "還沒有紀錄。截圖與錄影會出現在這裡。",
@@ -78,6 +93,7 @@ export const zhTW = {
     reveal: "在資料夾中顯示",
     delete: "刪除",
     confirmDelete: "確定刪除 {name}？",
+    copyFailed: "複製圖片失敗：{error}",
   },
   settings: {
     title: "設定",
@@ -104,6 +120,8 @@ export const zhTW = {
     saved: "設定已儲存",
     version: "版本",
     about: "ScreenCutA — 開源截圖、標註與錄製工具（MIT）。標註編輯器由 Excalidraw（MIT）提供；錄製與剪輯使用 ffmpeg（使用者自行安裝，見 README 授權說明）。",
+    saveFailed: "設定儲存失敗：{error}",
+    changedDuringSave: "儲存期間設定又有變更，最新變更尚未儲存，請再按一次儲存。",
   },
   overlay: {
     hint: "拖曳選取範圍，放開完成；Esc 取消",

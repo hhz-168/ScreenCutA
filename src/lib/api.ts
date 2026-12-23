@@ -66,6 +66,10 @@ export interface HistoryItem {
   kind: "image" | "video" | "gif" | "scene";
   sizeBytes: number;
   modifiedMs: number;
+  /** 後端產生的縮圖路徑（可為 null，前端 fallback 原圖/佔位圖） */
+  thumbPath?: string | null;
+  /** 若後端未做 camelCase rename 時的欄位名（前端兩者都讀） */
+  thumb_path?: string | null;
 }
 
 export interface PendingRegion {
@@ -112,7 +116,8 @@ export const api = {
     invoke<string>("save_text_file", { content, suggestedName }),
   readFileBase64: (path: string) => invoke<string>("read_file_base64", { path }),
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
-  copyImageFile: (path: string) => invoke<void>("copy_image_file", { path }),
+  /** 直接以 base64 PNG 複製到剪貼簿，不落檔 */
+  copyImageBase64: (data: string) => invoke<void>("copy_image_base64", { data }),
   listHistory: () => invoke<HistoryItem[]>("list_history"),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
 };

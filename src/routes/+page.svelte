@@ -15,6 +15,7 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+  import { clampDelaySecs, shouldHandleEvent } from "$lib/util";
   import Editor from "$lib/components/Editor.svelte";
   import VideoTrim from "$lib/components/VideoTrim.svelte";
   import {
@@ -58,6 +59,15 @@
   let trimVideo = $state<string | null>(null);
   let trimKey = $state(0);
 
+  // keep-alive 未存狀態（Editor/VideoTrim 回報）與完成事件排隊
+  let editorDirty = $state(false);
+  let trimDirty = $state(false);
+  let pendingOpen = $state<{ kind: "editor" | "scene" | "trim"; path: string; message: string } | null>(null);
+  const seenEvents = new Map<string, number>();
+  let savingSettings = $state(false);
+  let settingsSaveSeq = 0;
+  let modalEl = $state<HTMLDivElement | undefined>(undefined);
+
   let recording = $state(false);
   let paused = $state(false);
   let elapsed = $state(0);
@@ -79,6 +89,7 @@
   function applySettings(s: Settings) {
     settings = s;
     locale.set(s.language);
+    document.documentElement.lang = s.language;
     const th =
       s.theme === "system"
         ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -88,34 +99,90 @@
     document.documentElement.dataset.theme = th;
   }
 
-  function openInEditor(path: string) {
+  type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string };
+
+  /**
+   * 開啟新內容前的未存保護：
+   * - 完成事件（截圖/錄影）有未存標註/剪輯時不強制打斷，排隊成 pendingOpen 橫幅讓使用者選；
+   * - 手動開啟（歷史/檔案對話框/擷取畫面）有未存內容時先 confirm。
+   * 回傳是否已開啟。
+   */
+  function guardOpen(kind: "editor" | "scene" | "trim", path: string, opts: OpenOpts): boolean {
+    if (opts.force) return true;
+    // 目標元件有未存內容（開啟會重掛載遺失）或完成事件會切離目前工作 view
+    const targetDirty = kind === "trim" ? trimDirty : editorDirty;
+    const currentWorkDirty =
+      (view === "editor" && editorDirty) || (view === "trim" && trimDirty);
+    if (!targetDirty && !(opts.fromCompletion && currentWorkDirty)) return true;
+    if (opts.fromCompletion) {
+      pendingOpen = { kind, path, message: opts.completionMessage ?? $t.home.pendingCapture };
+      showToast(opts.completionMessage ?? $t.home.pendingCapture);
+      return false;
+    }
+    const msg = kind === "trim" ? $t.trim.discardConfirm : $t.editor.discardConfirm;
+    return confirm(msg);
+  }
+
+  function openInEditor(path: string, opts: OpenOpts = {}): boolean {
+    if (!guardOpen("editor", path, opts)) return false;
     editorImage = path;
     editorScene = null;
     editorKey++;
     view = "editor";
+    return true;
   }
 
-  function openSceneInEditor(path: string) {
+  function openSceneInEditor(path: string, opts: OpenOpts = {}): boolean {
+    if (!guardOpen("scene", path, opts)) return false;
     editorScene = path;
     editorImage = null;
     editorKey++;
     view = "editor";
+    return true;
   }
 
-  function openInTrim(path: string) {
+  function openInTrim(path: string, opts: OpenOpts = {}): boolean {
+    if (!guardOpen("trim", path, opts)) return false;
     trimVideo = path;
     trimKey++;
     view = "trim";
+    return true;
+  }
+
+  function openPending() {
+    if (!pendingOpen) return;
+    const { kind, path } = pendingOpen;
+    pendingOpen = null;
+    if (kind === "editor") openInEditor(path, { force: true });
+    else if (kind === "scene") openSceneInEditor(path, { force: true });
+    else openInTrim(path, { force: true });
   }
 
   function handleCaptureDone(result: CaptureResult) {
+    // invoke 回傳與 capture-done 事件可能雙路徑觸發，同一路徑去重
+    if (!shouldHandleEvent(seenEvents, `capture:${result.path}`, Date.now())) return;
     const action = settings?.afterCapture ?? "editor";
     if (action === "editor" || action === "both") {
-      openInEditor(result.path);
+      openInEditor(result.path, {
+        fromCompletion: true,
+        completionMessage: $t.home.pendingCapture,
+      });
     } else {
+      // 不強制切 view 打斷標註/剪輯中工作（keep-alive 下切換雖不遺失，仍不打斷）
       showToast(result.path);
-      view = "home";
     }
+    refreshHistory();
+  }
+
+  function handleRecordingDone(path: string) {
+    if (!shouldHandleEvent(seenEvents, `recording:${path}`, Date.now())) return;
+    recording = false;
+    paused = false;
+    elapsed = 0;
+    openInTrim(path, {
+      fromCompletion: true,
+      completionMessage: $t.home.pendingRecording,
+    });
     refreshHistory();
   }
 
@@ -137,6 +204,7 @@
 
   onMount(() => {
     let cleanup: (() => void) | undefined;
+    let disposed = false;
     (async () => {
     try {
       applySettings(await api.getSettings());
@@ -154,6 +222,7 @@
     await refreshHistory();
     const launch = await api.getLaunchTarget().catch(() => null);
     if (launch?.kind === "image") openInEditor(launch.path);
+    else if (launch?.kind === "scene") openSceneInEditor(launch.path);
     else if (launch?.kind === "video") openInTrim(launch.path);
     const status = await api.recordingStatus().catch(() => null);
     if (status) {
@@ -164,29 +233,34 @@
 
     const unlisteners = await Promise.all([
       listen<CaptureResult>("capture-done", (e) => handleCaptureDone(e.payload)),
-      listen<{ path: string }>("recording-done", (e) => {
-        recording = false;
-        paused = false;
-        elapsed = 0;
-        openInTrim(e.payload.path);
-        refreshHistory();
-      }),
+      listen<{ path: string }>("recording-done", (e) => handleRecordingDone(e.payload.path)),
       listen<{ elapsedSecs: number; paused: boolean }>("recording-tick", (e) => {
         recording = true;
         elapsed = e.payload.elapsedSecs;
         paused = e.payload.paused;
       }),
       listen<string>("capture-error", (e) => showToast(e.payload, true)),
+      // 後端一般錯誤（快捷鍵/托盤/錄製失敗等）統一 toast 顯示，不再靜默
+      listen<string>("app-error", (e) => showToast(String(e.payload), true)),
     ]);
+    if (disposed) {
+      // 元件已銷毀才註冊完成：立即解除，避免監聽洩漏
+      unlisteners.forEach((u) => u());
+      return;
+    }
     cleanup = () => unlisteners.forEach((u) => u());
     })();
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+      if (toastTimer) clearTimeout(toastTimer);
+    };
   });
 
   async function doFullscreen() {
     busy = true;
     try {
-      const result = await api.captureFullscreen(selectedMonitor, delaySecs);
+      const result = await api.captureFullscreen(selectedMonitor, clampDelaySecs(delaySecs));
       handleCaptureDone(result);
     } catch (e) {
       showToast(String(e), true);
@@ -198,7 +272,7 @@
   async function doRegion() {
     busy = true;
     try {
-      await api.startRegionSelect("capture", delaySecs);
+      await api.startRegionSelect("capture", clampDelaySecs(delaySecs));
     } catch (e) {
       showToast(String(e), true);
     } finally {
@@ -221,7 +295,7 @@
     windows = null;
     busy = true;
     try {
-      const result = await api.captureWindow(w.id, delaySecs);
+      const result = await api.captureWindow(w.id, clampDelaySecs(delaySecs));
       handleCaptureDone(result);
     } catch (e) {
       showToast(String(e), true);
@@ -255,12 +329,17 @@
     }
   }
 
+  let togglingPause = false;
   async function togglePause() {
+    if (togglingPause) return;
+    togglingPause = true;
     try {
       const status = paused ? await api.resumeRecording() : await api.pauseRecording();
       paused = status.paused;
     } catch (e) {
       showToast(String(e), true);
+    } finally {
+      togglingPause = false;
     }
   }
 
@@ -268,11 +347,7 @@
     busy = true;
     try {
       const path = await api.stopRecording();
-      recording = false;
-      paused = false;
-      elapsed = 0;
-      openInTrim(path);
-      refreshHistory();
+      handleRecordingDone(path);
     } catch (e) {
       showToast(String(e), true);
     } finally {
@@ -293,23 +368,58 @@
   }
 
   async function saveSettings() {
-    if (!settings) return;
-    busy = true;
+    if (!settings || savingSettings) return;
+    savingSettings = true;
+    const seq = ++settingsSaveSeq;
+    const snapshot = JSON.stringify(settings);
     try {
-      const saved = await api.saveSettings(settings);
+      // save_settings 失敗回 Err（例如快捷鍵衝突），必須顯示給使用者
+      const saved = await api.saveSettings(JSON.parse(snapshot) as Settings);
+      if (seq !== settingsSaveSeq) return; // 已有更新的儲存，舊回應丟棄
+      if (JSON.stringify(settings) !== snapshot) {
+        // 儲存期間使用者又改了設定：不以舊回應覆蓋新編輯，提示再存一次
+        showToast($t.settings.changedDuringSave, true);
+        return;
+      }
       applySettings(saved);
       await refreshFfmpeg();
       showToast($t.settings.saved);
     } catch (e) {
-      showToast(String(e), true);
+      showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
     } finally {
-      busy = false;
+      if (seq === settingsSaveSeq) savingSettings = false;
     }
   }
 
   async function browseDir(field: "screenshotDir" | "videoDir") {
-    const selected = await openDialog({ directory: true, multiple: false });
-    if (typeof selected === "string" && settings) settings[field] = selected;
+    try {
+      const selected = await openDialog({ directory: true, multiple: false });
+      if (typeof selected === "string" && settings) settings[field] = selected;
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  }
+
+  function thumbSrc(item: HistoryItem): string {
+    return convertFileSrc(item.thumbPath ?? item.thumb_path ?? item.path);
+  }
+
+  function onThumbError(e: Event, item: HistoryItem) {
+    // 縮圖載入失敗 fallback 原圖（只試一次）
+    const img = e.currentTarget as HTMLImageElement;
+    const original = convertFileSrc(item.path);
+    if (img.src !== original) img.src = original;
+  }
+
+  async function copyHistoryImage(item: HistoryItem) {
+    try {
+      // 以 base64 複製，不產生新檔案
+      const data = await api.readFileBase64(item.path);
+      await api.copyImageBase64(data);
+      showToast($t.editor.copied);
+    } catch (e) {
+      showToast(fmt($t.history.copyFailed, { error: String(e) }), true);
+    }
   }
 
   async function deleteHistoryItem(item: HistoryItem) {
@@ -321,6 +431,11 @@
       showToast(String(e), true);
     }
   }
+
+  // 視窗挑選 modal 開啟時聚焦，Esc 關閉才有效
+  $effect(() => {
+    if (windows !== null && modalEl) modalEl.focus();
+  });
 
   const navItems: { id: View; icon: any; label: () => string }[] = [
     { id: "home", icon: Camera, label: () => $t.nav.home },
@@ -344,6 +459,8 @@
       {#each navItems as item}
         <button
           class={["nav-item", view === item.id && "active"]}
+          aria-label={item.label()}
+          aria-current={view === item.id ? "page" : undefined}
           onclick={() => {
             view = item.id;
             if (item.id === "history") refreshHistory();
@@ -356,7 +473,7 @@
     </nav>
     <div class="sidebar-foot muted small">
       {#if ffmpeg}
-        <span class={ffmpeg.found ? "ok" : ""}>{ffmpeg.found ? `● ${$t.home.ffmpegOk}` : "● ffmpeg ✕"}</span>
+        <span class={ffmpeg.found ? "ok" : ""}>{ffmpeg.found ? `● ${$t.home.ffmpegOk}` : `● ${$t.home.ffmpegNotReady}`}</span>
       {/if}
       {#if version}<div>v{version}</div>{/if}
     </div>
@@ -375,6 +492,16 @@
         <button class="danger" disabled={busy} onclick={stopRecording}>
           <Square size={15} />{$t.home.stop}
         </button>
+      </div>
+    {/if}
+
+    {#if pendingOpen}
+      <div class="banner warn pending-bar" role="status">
+        <CircleAlert size={18} />
+        <span>{pendingOpen.message}</span>
+        <span class="spacer"></span>
+        <button class="primary" onclick={openPending}>{$t.home.openNow}</button>
+        <button onclick={() => (pendingOpen = null)}>{$t.home.keepCurrent}</button>
       </div>
     {/if}
 
@@ -409,6 +536,8 @@
             <option value={3}>3 {$t.home.seconds}</option>
             <option value={5}>5 {$t.home.seconds}</option>
             <option value={10}>10 {$t.home.seconds}</option>
+            <option value={30}>30 {$t.home.seconds}</option>
+            <option value={60}>60 {$t.home.seconds}</option>
           </select>
         </label>
         {#if monitors.length > 1}
@@ -445,33 +574,46 @@
           <span class="muted small">{$t.home.recordDesc} · {settings?.recordFps ?? 24} FPS</span>
         </button>
       </div>
-    {:else if view === "editor"}
+    {/if}
+
+    <!-- keep-alive：切 view 只隱藏不卸載，未存標註/剪輯點不遺失 -->
+    <div class={["keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
       {#key editorKey}
         <Editor
           imagePath={editorImage}
           scenePath={editorScene}
           theme={effectiveTheme}
+          active={view === "editor"}
           onToast={showToast}
-          onOpenImage={openInEditor}
-          onOpenScene={openSceneInEditor}
+          onOpenImage={(path) => openInEditor(path)}
+          onOpenScene={(path) => openSceneInEditor(path)}
+          onDirtyChange={(d) => (editorDirty = d)}
         />
       {/key}
-    {:else if view === "trim"}
+    </div>
+    <div class={["keepalive trim-keepalive", view !== "trim" && "hidden"]} aria-hidden={view !== "trim"}>
       {#key trimKey}
         <VideoTrim
           videoPath={trimVideo}
+          active={view === "trim"}
           onToast={showToast}
-          onOpenVideo={openInTrim}
-          onGrabFrame={openInEditor}
+          onOpenVideo={(path) => openInTrim(path)}
+          onGrabFrame={(path) => openInEditor(path)}
+          onDirtyChange={(d) => (trimDirty = d)}
         />
       {/key}
-    {:else if view === "history"}
+    </div>
+
+    {#if view === "history"}
       <div class="page-head">
         <h1>{$t.nav.history}</h1>
         <span class="spacer"></span>
-        <button onclick={refreshHistory}><RefreshCw size={15} />{$t.home.refresh}</button>
+        <button onclick={refreshHistory} aria-label={$t.home.refresh}><RefreshCw size={15} />{$t.home.refresh}</button>
         {#if settings}
-          <button onclick={() => openPath(settings!.screenshotDir)}>
+          <button
+            aria-label={$t.history.openFolder}
+            onclick={() => openPath(settings!.screenshotDir).catch((e) => showToast(String(e), true))}
+          >
             <FolderOpen size={15} />{$t.history.openFolder}
           </button>
         {/if}
@@ -482,8 +624,8 @@
         <div class="history-grid">
           {#each history as item (item.path)}
             <div class="history-item card">
-              {#if item.kind === "image" || item.kind === "gif"}
-                <img src={convertFileSrc(item.path)} alt={item.name} loading="lazy" />
+              {#if item.kind === "image" || item.kind === "gif" || ((item.thumbPath ?? item.thumb_path) && item.kind === "video")}
+                <img src={thumbSrc(item)} alt={item.name} loading="lazy" onerror={(e) => onThumbError(e, item)} />
               {:else if item.kind === "video"}
                 <div class="thumb-placeholder"><Video size={36} /></div>
               {:else}
@@ -497,36 +639,35 @@
               </div>
               <div class="history-actions">
                 {#if item.kind === "image" || item.kind === "gif"}
-                  <button class="ghost" title={$t.history.edit} onclick={() => openInEditor(item.path)}>
+                  <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
                     <PenLine size={16} />
                   </button>
                   <button
                     class="ghost"
                     title={$t.history.copy}
-                    onclick={async () => {
-                      try {
-                        await api.copyImageFile(item.path);
-                        showToast($t.editor.copied);
-                      } catch (e) {
-                        showToast(String(e), true);
-                      }
-                    }}
+                    aria-label={$t.history.copy}
+                    onclick={() => copyHistoryImage(item)}
                   >
                     <ClipboardCopy size={16} />
                   </button>
                 {:else if item.kind === "video"}
-                  <button class="ghost" title={$t.history.trim} onclick={() => openInTrim(item.path)}>
+                  <button class="ghost" title={$t.history.trim} aria-label={$t.history.trim} onclick={() => openInTrim(item.path)}>
                     <Scissors size={16} />
                   </button>
                 {:else}
-                  <button class="ghost" title={$t.history.edit} onclick={() => openSceneInEditor(item.path)}>
+                  <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openSceneInEditor(item.path)}>
                     <PenLine size={16} />
                   </button>
                 {/if}
-                <button class="ghost" title={$t.history.reveal} onclick={() => revealItemInDir(item.path)}>
+                <button
+                  class="ghost"
+                  title={$t.history.reveal}
+                  aria-label={$t.history.reveal}
+                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}
+                >
                   <FolderOpen size={16} />
                 </button>
-                <button class="ghost" title={$t.history.delete} onclick={() => deleteHistoryItem(item)}>
+                <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteHistoryItem(item)}>
                   <Trash2 size={16} />
                 </button>
               </div>
@@ -607,7 +748,7 @@
           </p>
         {/if}
         <div>
-          <button class="primary" disabled={busy} onclick={saveSettings}>{$t.settings.save}</button>
+          <button class="primary" disabled={savingSettings} onclick={saveSettings} aria-label={$t.settings.save}>{$t.settings.save}</button>
         </div>
       </div>
       <div class="card" style="margin-top:16px">
@@ -619,8 +760,26 @@
 </div>
 
 {#if windows !== null}
-  <div class="modal-backdrop" role="presentation" onclick={() => (windows = null)}>
-    <div class="modal card" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={() => (windows = null)}
+    onkeydown={(e) => {
+      if (e.key === "Escape") windows = null;
+    }}
+  >
+    <div
+      class="modal card"
+      role="dialog"
+      aria-modal="true"
+      aria-label={$t.home.pickWindow}
+      tabindex="-1"
+      bind:this={modalEl}
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") windows = null;
+      }}
+    >
       <h2>{$t.home.pickWindow}</h2>
       {#if windows.length === 0}
         <p class="muted">{$t.home.noWindows}</p>
@@ -636,14 +795,20 @@
         </div>
       {/if}
       <div style="text-align:right;margin-top:14px">
-        <button onclick={() => (windows = null)}>{$t.home.close}</button>
+        <button onclick={() => (windows = null)} aria-label={$t.home.close}>{$t.home.close}</button>
       </div>
     </div>
   </div>
 {/if}
 
 {#if toast}
-  <div class={["toast", toast.error && "error"]}>{toast.msg}</div>
+  <div
+    class={["toast", toast.error && "error"]}
+    role={toast.error ? "alert" : "status"}
+    aria-live={toast.error ? "assertive" : "polite"}
+  >
+    {toast.msg}
+  </div>
 {/if}
 
 <style>
@@ -681,6 +846,10 @@
   .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding: 0 6px; }
   .sidebar-foot .ok { color: var(--ok); }
   .content { flex: 1; overflow-y: auto; padding: 26px 30px; min-width: 0; }
+  .keepalive { height: calc(100vh - 52px); min-height: 0; }
+  .keepalive.trim-keepalive { height: auto; }
+  .keepalive.hidden { display: none; }
+  .pending-bar { align-items: center; margin-bottom: 18px; }
   h1 { font-size: 20px; margin: 0 0 16px; }
   h2 { font-size: 16px; margin: 0 0 12px; }
   .action-grid {
