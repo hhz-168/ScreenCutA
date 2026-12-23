@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,20 +40,69 @@ impl Default for Settings {
 }
 
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("settings.json"))
 }
 
+/// 設定檔損壞時的警告（備份 .bak 後記錄，由 get_settings 取出並 emit app-error）。
+static LOAD_WARNING: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_load_warning() -> Option<String> {
+    LOAD_WARNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+fn set_load_warning(msg: String) {
+    *LOAD_WARNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+}
+
+/// 從指定檔案讀設定（純檔案邏輯，可測）。檔案不存在回預設值無警告；
+/// 內容損壞時把原檔備份為 `<name>.bak`（已存在則加時間戳）並回警告，
+/// 不靜默重置遺失使用者設定。不建立任何目錄。
+pub fn load_from_path(path: &Path) -> (Settings, Option<String>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (Settings::default(), None);
+    };
+    match serde_json::from_str::<Settings>(&content) {
+        Ok(settings) => (settings, None),
+        Err(e) => {
+            let bak = backup_corrupt(path);
+            let warning = match bak {
+                Some(bak_path) => format!(
+                    "設定檔損壞（{e}），已備份至 {} 並改用預設設定",
+                    bak_path.display()
+                ),
+                None => format!("設定檔損壞（{e}），改用預設設定"),
+            };
+            (Settings::default(), Some(warning))
+        }
+    }
+}
+
+fn backup_corrupt(path: &Path) -> Option<PathBuf> {
+    let mut bak = path.with_extension("json.bak");
+    if bak.exists() {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        bak = path.with_extension(format!("json.{stamp}.bak"));
+    }
+    std::fs::rename(path, &bak).ok().map(|_| bak)
+}
+
 /// 讀設定；目錄欄位為空時填入預設（Pictures/ScreenCutA、Videos/ScreenCutA）。
+/// 無建目錄副作用：目錄在實際儲存/授權 asset scope 時才建立。
 pub fn load(app: &AppHandle) -> Settings {
-    let mut settings = settings_file(app)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-        .unwrap_or_default();
+    let mut settings = match settings_file(app) {
+        Ok(path) => {
+            let (settings, warning) = load_from_path(&path);
+            if let Some(w) = warning {
+                set_load_warning(w);
+            }
+            settings
+        }
+        Err(_) => Settings::default(),
+    };
     if settings.screenshot_dir.trim().is_empty() {
         if let Ok(pics) = app.path().picture_dir() {
             settings.screenshot_dir = pics.join("ScreenCutA").to_string_lossy().into_owned();
@@ -63,22 +113,90 @@ pub fn load(app: &AppHandle) -> Settings {
             settings.video_dir = videos.join("ScreenCutA").to_string_lossy().into_owned();
         }
     }
-    for dir in [&settings.screenshot_dir, &settings.video_dir] {
-        if !dir.trim().is_empty() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-    }
     if settings.record_fps == 0 || settings.record_fps > 60 {
         settings.record_fps = 24;
     }
     settings
 }
 
-pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = settings_file(app)?;
+/// 原子寫入：先寫同目錄 temp 檔再 rename，避免中途斷電留下半截 JSON。
+pub fn save_to_path(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
+}
+
+pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    save_to_path(&settings_file(app)?, settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "screencuta-settings-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn corrupt_settings_backed_up() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (settings, warning) = load_from_path(&path);
+        assert_eq!(settings.record_fps, 24);
+        assert!(warning.is_some());
+        assert!(!path.exists(), "損壞檔應被移走");
+        assert!(dir.join("settings.json.bak").exists(), "應有 .bak 備份");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_settings_default_no_warning_no_side_effect() {
+        let dir = temp_dir("missing");
+        let path = dir.join("sub").join("settings.json");
+        let (_, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert!(!dir.join("sub").exists(), "load 不應建立目錄");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_roundtrip() {
+        let dir = temp_dir("save");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.record_fps = 30;
+        save_to_path(&path, &settings).unwrap();
+        // 再存一次（覆寫既有檔，Windows rename 語意）
+        settings.record_fps = 60;
+        save_to_path(&path, &settings).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.record_fps, 60);
+        // 不應留下 temp 檔
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

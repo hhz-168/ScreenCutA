@@ -1,14 +1,20 @@
 //! 螢幕錄製：xcap video_recorder 供幀（Win DXGI / mac ScreenCaptureKit /
 //! Linux X11+PipeWire），raw RGBA 經 stdin 餵 ffmpeg 編碼 MP4。
-//! 靜態畫面時後端可能不供幀，寫入執行緒以固定 fps 重複最後一幀維持時長；
-//! 暫停同理（重複最後一幀），恢復後接續。
+//!
+//! S1：ffmpeg 以 -nostats -loglevel error 啟動，stderr 由 drain 執行緒持續
+//! 讀取（只保留尾段），不會因管線塞滿死結；stop 有 timeout，逾時 kill。
+//! S2：先等第一幀，以其實際像素尺寸決定 ffmpeg 輸入尺寸（Retina /
+//! fractional scale 正確）；後端若忽略區域回整螢幕幀，則裁切到選取區域。
+//! 真暫停：暫停期間不寫幀，恢復後接續，影片時長與計時一致。
+//! 靜態畫面時後端可能不供幀，寫入執行緒以固定 fps 重複最後一幀維持時長。
 
 use serde::Serialize;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::capture;
@@ -24,50 +30,106 @@ pub struct RecordingStatus {
     pub output_path: Option<String>,
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct RecorderHandle {
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
     started_at: Instant,
-    paused_total: Arc<std::sync::Mutex<Duration>>,
-    pause_started: Arc<std::sync::Mutex<Option<Instant>>>,
+    paused_total: Arc<Mutex<Duration>>,
+    pause_started: Arc<Mutex<Option<Instant>>>,
     output_path: PathBuf,
-    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    child: Arc<Mutex<Option<Child>>>,
+    result_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RecorderHandle {
     pub fn status(&self) -> RecordingStatus {
         let paused = self.pause_flag.load(Ordering::SeqCst);
-        let mut paused_dur = *self.paused_total.lock().unwrap();
-        if let Some(since) = *self.pause_started.lock().unwrap() {
+        let mut paused_dur = *lock(&self.paused_total);
+        if let Some(since) = *lock(&self.pause_started) {
             paused_dur += since.elapsed();
         }
         RecordingStatus {
-            recording: true,
+            recording: !self.finished.load(Ordering::SeqCst),
             paused,
-            elapsed_secs: (self.started_at.elapsed() - paused_dur).as_secs_f64(),
+            elapsed_secs: util::active_elapsed_secs(
+                self.started_at.elapsed().as_secs_f64(),
+                paused_dur.as_secs_f64(),
+                0.0,
+            ),
             output_path: Some(self.output_path.to_string_lossy().into_owned()),
         }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let was = self.pause_flag.swap(paused, Ordering::SeqCst);
-        if paused && !was {
-            *self.pause_started.lock().unwrap() = Some(Instant::now());
-        } else if !paused && was {
-            if let Some(since) = self.pause_started.lock().unwrap().take() {
-                *self.paused_total.lock().unwrap() += since.elapsed();
-            }
-        }
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
     }
 
+    pub fn output_path(&self) -> &PathBuf {
+        &self.output_path
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        if self.is_finished() {
+            return Err(lock(&self.error)
+                .clone()
+                .unwrap_or_else(|| "錄製已結束".to_string()));
+        }
+        let was = self.pause_flag.swap(paused, Ordering::SeqCst);
+        if paused && !was {
+            *lock(&self.pause_started) = Some(Instant::now());
+        } else if !paused && was {
+            if let Some(since) = lock(&self.pause_started).take() {
+                *lock(&self.paused_total) += since.elapsed();
+            }
+        }
+        Ok(())
+    }
+
+    /// 停止並等 ffmpeg 封裝 MP4。寫入執行緒卡住時逾時 kill ffmpeg，
+    /// 不會無限等待（S1/S5）。
     pub fn stop(mut self) -> Result<PathBuf, String> {
         self.stop_flag.store(true, Ordering::SeqCst);
+        // 暫停中停止也要能收尾：解除暫停旗標讓寫入執行緒走完流程
+        self.pause_flag.store(false, Ordering::SeqCst);
+        let result = match self.result_rx.take() {
+            Some(rx) => match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(r) => r,
+                Err(_) => {
+                    // 執行緒卡住（例如 stdin write 阻塞）：kill ffmpeg 解開
+                    if let Some(child) = lock(&self.child).as_mut() {
+                        let _ = child.kill();
+                    }
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(r) => r,
+                        Err(_) => Err("停止錄製逾時，ffmpeg 已強制結束，檔案可能不完整".into()),
+                    }
+                }
+            },
+            None => Ok(()),
+        };
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| "錄製執行緒異常結束".to_string())??;
+            // 執行緒已送出結果就應該很快結束；卡住時 detach，不阻塞呼叫端
+            if self.finished.load(Ordering::SeqCst) {
+                let _ = thread.join();
+            }
         }
-        Ok(self.output_path)
+        result?;
+        Ok(self.output_path.clone())
+    }
+}
+
+impl Drop for RecorderHandle {
+    fn drop(&mut self) {
+        // S5：handle 被丟棄（狀態機異常路徑）時通知執行緒收尾，不留孤兒錄製
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.pause_flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -75,108 +137,188 @@ pub struct RecordTarget {
     pub monitor_id: Option<u32>,
     /// 實體像素區域（相對該螢幕左上角）；None = 全螢幕
     pub region: Option<util::PhysicalRect>,
+    /// 螢幕 scale factor（macOS 換算 CaptureRegion point 用）
+    pub scale_factor: f64,
 }
 
-/// 開始錄製。region 單位：xcap CaptureRegion 在 Windows 為實體像素、
-/// macOS 為 point；呼叫端已依平台換算（見 lib.rs finish_region_select）。
+/// 開始錄製。on_error 在 ffmpeg 中途死亡時呼叫一次（訊息字串）。
 pub fn start_recording(
     target: RecordTarget,
     fps: u32,
     video_dir: &str,
     ffmpeg_configured: &str,
     on_tick: impl Fn(f64, bool) + Send + 'static,
+    on_error: impl Fn(String) + Send + 'static,
 ) -> Result<RecorderHandle, String> {
+    let fps = fps.clamp(1, 60);
     let ffmpeg_path = ffmpeg::find_ffmpeg(ffmpeg_configured)
         .ok_or_else(|| "找不到 ffmpeg，請先執行 scripts/download-ffmpeg.ps1 或安裝系統 ffmpeg（見 README）".to_string())?;
     let encoder = ffmpeg::encoder_for(&ffmpeg_path);
     let monitor = capture::find_monitor(target.monitor_id)?;
     let monitor_w = monitor.width().unwrap_or(0);
     let monitor_h = monitor.height().unwrap_or(0);
+    let _scale = if target.scale_factor > 0.0 {
+        target.scale_factor
+    } else {
+        monitor.scale_factor().unwrap_or(1.0) as f64
+    };
+    // 整螢幕實體像素估計：macOS monitor 尺寸為 point 需乘 scale；
+    // Windows/Linux 為實體像素。
+    #[cfg(target_os = "macos")]
+    let (full_w, full_h) = (
+        (monitor_w as f64 * _scale).round() as u32,
+        (monitor_h as f64 * _scale).round() as u32,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (full_w, full_h) = (monitor_w, monitor_h);
 
-    let region = target
-        .region
-        .map(util::even_rect)
-        .unwrap_or(util::PhysicalRect {
-            x: 0,
-            y: 0,
-            width: monitor_w / 2 * 2,
-            height: monitor_h / 2 * 2,
-        });
-    if region.width < 16 || region.height < 16 {
-        return Err("錄製區域太小".into());
+    if let Some(region) = target.region {
+        if region.width < 16 || region.height < 16 {
+            return Err("錄製區域太小".into());
+        }
     }
 
     let mut options = xcap::VideoRecorderOptions::default()
         .fps(fps)
         .captures_cursor(true);
-    if target.region.is_some() {
-        options = options.region(xcap::CaptureRegion {
+    if let Some(region) = target.region {
+        // xcap CaptureRegion 單位：Windows/Linux 實體像素、macOS point
+        #[cfg(target_os = "macos")]
+        let xcap_region = xcap::CaptureRegion {
+            x: (region.x as f64 / _scale).round() as u32,
+            y: (region.y as f64 / _scale).round() as u32,
+            width: ((region.width as f64 / _scale).round() as u32).max(2),
+            height: ((region.height as f64 / _scale).round() as u32).max(2),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let xcap_region = xcap::CaptureRegion {
             x: region.x,
             y: region.y,
             width: region.width,
             height: region.height,
-        });
+        };
+        options = options.region(xcap_region);
     }
     let (recorder, frames) = monitor
         .video_recorder_with_options(options)
         .map_err(|e| format!("無法建立錄製器：{e}"))?;
 
     let output_path = capture::output_path(video_dir, "recording", "mp4")?;
+
+    // 先啟動擷取並等第一幀，以實際像素尺寸決定編碼尺寸（S2）
+    if let Err(e) = recorder.start() {
+        let _ = std::fs::remove_file(&output_path);
+        return Err(format!("無法開始錄製：{e}"));
+    }
+    let first_frame = match frames.recv_timeout(Duration::from_secs(5)) {
+        Ok(frame) if frame.width > 0 && frame.height > 0 => frame,
+        Ok(_) => {
+            let _ = recorder.stop();
+            let _ = std::fs::remove_file(&output_path);
+            return Err("錄製器回傳無效畫面".into());
+        }
+        Err(e) => {
+            let _ = recorder.stop();
+            let _ = std::fs::remove_file(&output_path);
+            return Err(format!("等待錄製畫面逾時：{e}"));
+        }
+    };
+    let layout = util::decide_record_layout(
+        first_frame.width,
+        first_frame.height,
+        target.region,
+        full_w,
+        full_h,
+    );
+    if layout.out_width < 16 || layout.out_height < 16 {
+        let _ = recorder.stop();
+        let _ = std::fs::remove_file(&output_path);
+        return Err("錄製區域太小".into());
+    }
+
     let args = util::record_args(
-        region.width,
-        region.height,
+        layout.out_width,
+        layout.out_height,
         fps,
         encoder,
         &output_path.to_string_lossy(),
     );
-    let mut child: Child = Command::new(&ffmpeg_path)
+    let mut child: Child = match Command::new(&ffmpeg_path)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("無法啟動 ffmpeg：{e}"))?;
-    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin 不可用")?;
-
-    recorder
-        .start()
-        .map_err(|e| format!("無法開始錄製：{e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = recorder.stop();
+            let _ = std::fs::remove_file(&output_path);
+            return Err(format!("無法啟動 ffmpeg：{e}"));
+        }
+    };
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = recorder.stop();
+            let _ = std::fs::remove_file(&output_path);
+            return Err("ffmpeg stdin 不可用".into());
+        }
+    };
+    // S1：stderr drain 執行緒，只保留尾段供錯誤訊息
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let mut guard = lock(&tail);
+                guard.push_back(line);
+                while guard.len() > 20 {
+                    guard.pop_front();
+                }
+            }
+        });
+    }
+    let child_shared: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
     let stop_thread = stop_flag.clone();
     let pause_thread = pause_flag.clone();
+    let finished_thread = finished.clone();
+    let error_thread = error_slot.clone();
+    let child_thread = child_shared.clone();
     let started_at = Instant::now();
-    let frame_bytes = (region.width as usize) * (region.height as usize) * 4;
 
-    let thread = std::thread::spawn(move || -> Result<(), String> {
+    let thread = std::thread::spawn(move || {
         let tick = Duration::from_secs_f64(1.0 / fps as f64);
-        let mut next_tick = Instant::now() + tick;
-        let mut last_frame: Vec<u8> = vec![0u8; frame_bytes];
-        let mut have_frame = false;
+        let mut last_frame = fit_frame(
+            &first_frame.raw,
+            first_frame.width,
+            first_frame.height,
+            layout,
+        );
+        let mut frames_written: u64 = 0;
+        let mut dropped: u64 = 0;
+        let mut write_error: Option<String> = None;
+        let mut next_tick = Instant::now();
         let mut last_tick_emit = Instant::now();
-        let mut paused_accum = Duration::ZERO;
-        let mut pause_since: Option<Instant> = None;
+        let mut was_paused = false;
 
         while !stop_thread.load(Ordering::SeqCst) {
-            // 取最新一幀（丟棄積壓的舊幀）
+            // 取最新一幀（丟棄積壓的舊幀；暫停期間也持續更新，恢復時是當前畫面）
             loop {
                 match frames.try_recv() {
                     Ok(frame) => {
-                        if frame.raw.len() == frame_bytes {
-                            last_frame = frame.raw;
-                            have_frame = true;
-                        } else if frame.width > 0 && frame.height > 0 {
-                            // 後端給的尺寸與預期不同（例如 macOS Retina）：
-                            // 裁切/補齊到目標尺寸的左上區域
-                            last_frame = fit_frame(
-                                &frame.raw,
-                                frame.width,
-                                frame.height,
-                                region.width,
-                                region.height,
-                            );
-                            have_frame = true;
+                        if frame.width > 0 && frame.height > 0 {
+                            last_frame = fit_frame(&frame.raw, frame.width, frame.height, layout);
                         }
                     }
                     Err(_) => break,
@@ -184,80 +326,182 @@ pub fn start_recording(
             }
 
             let paused = pause_thread.load(Ordering::SeqCst);
-            match (paused, pause_since) {
-                (true, None) => pause_since = Some(Instant::now()),
-                (false, Some(since)) => {
-                    paused_accum += since.elapsed();
-                    pause_since = None;
+            if paused {
+                // 真暫停：不寫幀。恢復時重置排程，不補寫暫停期間的幀。
+                was_paused = true;
+                std::thread::sleep(Duration::from_millis(30));
+                if last_tick_emit.elapsed() >= Duration::from_millis(500) {
+                    last_tick_emit = Instant::now();
+                    on_tick(frames_written as f64 / fps as f64, true);
                 }
-                _ => {}
+                continue;
+            }
+            if was_paused {
+                was_paused = false;
+                next_tick = Instant::now();
             }
 
-            if have_frame {
-                if stdin.write_all(&last_frame).is_err() {
+            // 依排程寫幀；落後時補寫重複幀維持時長（上限 1 秒份），
+            // 超過部分計為掉幀並記錄。
+            let now = Instant::now();
+            if now >= next_tick {
+                let due = ((now - next_tick).as_secs_f64() / tick.as_secs_f64()) as u64 + 1;
+                let write_count = due.min(fps as u64);
+                if due > write_count {
+                    dropped += due - write_count;
+                }
+                for _ in 0..write_count {
+                    if stdin.write_all(&last_frame).is_err() {
+                        write_error = Some("ffmpeg 已結束，錄製中斷".to_string());
+                        break;
+                    }
+                    frames_written += 1;
+                }
+                if write_error.is_some() {
                     break;
+                }
+                if due > fps as u64 {
+                    next_tick = Instant::now() + tick;
+                } else {
+                    next_tick += tick * (due as u32);
                 }
             }
 
             if last_tick_emit.elapsed() >= Duration::from_millis(500) {
                 last_tick_emit = Instant::now();
-                let mut paused_dur = paused_accum;
-                if let Some(since) = pause_since {
-                    paused_dur += since.elapsed();
-                }
-                on_tick((started_at.elapsed() - paused_dur).as_secs_f64(), paused);
+                on_tick(frames_written as f64 / fps as f64, false);
             }
 
             let now = Instant::now();
             if next_tick > now {
-                std::thread::sleep(next_tick - now);
-            }
-            next_tick += tick;
-            if next_tick < Instant::now() - tick {
-                next_tick = Instant::now() + tick;
+                std::thread::sleep((next_tick - now).min(Duration::from_millis(50)));
             }
         }
 
         let _ = recorder.stop();
         drop(stdin);
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("等待 ffmpeg 結束失敗：{e}"))?;
-        if output.status.success() {
+
+        // 等 ffmpeg 封裝；逾時 kill（S1）
+        let mut status_ok = false;
+        let mut status_text = String::new();
+        {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut guard = lock(&child_thread);
+                let Some(child) = guard.as_mut() else { break };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        status_ok = status.success();
+                        status_text = status.to_string();
+                        break;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            if let Ok(status) = child.wait() {
+                                status_text = status.to_string();
+                            }
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        status_text = e.to_string();
+                        break;
+                    }
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        if dropped > 0 {
+            eprintln!("[ScreenCutA] 錄製掉幀 {dropped} 幀（編碼跟不上）");
+        }
+        let result = if let Some(e) = write_error {
+            Err(e)
+        } else if status_ok {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+            // 給 drain 執行緒一點時間收尾段
+            std::thread::sleep(Duration::from_millis(100));
+            let tail: Vec<String> = lock(&stderr_tail).iter().cloned().collect();
             Err(format!(
-                "ffmpeg 編碼失敗（{}）：{}",
-                output.status,
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                "ffmpeg 編碼失敗（{status_text}）：{}",
+                tail.join("\n")
             ))
+        };
+        if let Err(e) = &result {
+            *lock(&error_thread) = Some(e.clone());
+            // 非使用者主動停止的失敗（ffmpeg 中途死亡）通知 UI
+            if !stop_thread.load(Ordering::SeqCst) {
+                on_error(e.clone());
+            }
         }
+        finished_thread.store(true, Ordering::SeqCst);
+        let _ = result_tx.send(result);
     });
 
     Ok(RecorderHandle {
         stop_flag,
         pause_flag,
+        finished,
+        error: error_slot,
         started_at,
-        paused_total: Arc::new(std::sync::Mutex::new(Duration::ZERO)),
-        pause_started: Arc::new(std::sync::Mutex::new(None)),
+        paused_total: Arc::new(Mutex::new(Duration::ZERO)),
+        pause_started: Arc::new(Mutex::new(None)),
         output_path,
+        child: child_shared,
+        result_rx: Some(result_rx),
         thread: Some(thread),
     })
 }
 
-/// 把來源幀裁切/補齊到目標尺寸（左上對齊）。
-fn fit_frame(raw: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+/// 把來源幀調整到輸出尺寸：有 crop 先裁切，尺寸不同時 nearest-neighbor
+/// 縮放（不再左上裁切大幀，S2）。
+fn fit_frame(raw: &[u8], src_w: u32, src_h: u32, layout: util::RecordLayout) -> Vec<u8> {
+    let (crop_x, crop_y, crop_w, crop_h) = match layout.crop {
+        Some(c) => (
+            c.x.min(src_w.saturating_sub(1)),
+            c.y.min(src_h.saturating_sub(1)),
+            c.width.min(src_w.saturating_sub(c.x.min(src_w.saturating_sub(1)))),
+            c.height.min(src_h.saturating_sub(c.y.min(src_h.saturating_sub(1)))),
+        ),
+        None => (0, 0, src_w, src_h),
+    };
+    let dst_w = layout.out_width;
+    let dst_h = layout.out_height;
+    // 快路徑：尺寸完全相同直接複製（全螢幕錄製常見情況）
+    if layout.crop.is_none() && src_w == dst_w && src_h == dst_h {
+        let need = (dst_w as usize) * (dst_h as usize) * 4;
+        if raw.len() >= need {
+            return raw[..need].to_vec();
+        }
+    }
+    if crop_w == dst_w && crop_h == dst_h {
+        let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        for row in 0..dst_h {
+            let src_off = (((crop_y + row) as usize) * (src_w as usize) + crop_x as usize) * 4;
+            let dst_off = (row as usize) * (dst_w as usize) * 4;
+            let len = (dst_w as usize) * 4;
+            if src_off + len <= raw.len() {
+                out[dst_off..dst_off + len].copy_from_slice(&raw[src_off..src_off + len]);
+            }
+        }
+        return out;
+    }
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let copy_w = src_w.min(dst_w) as usize;
-    let copy_h = src_h.min(dst_h) as usize;
-    for row in 0..copy_h {
-        let src_off = row * (src_w as usize) * 4;
-        let dst_off = row * (dst_w as usize) * 4;
-        let len = copy_w * 4;
-        if src_off + len <= raw.len() {
-            out[dst_off..dst_off + len].copy_from_slice(&raw[src_off..src_off + len]);
+    if crop_w == 0 || crop_h == 0 {
+        return out;
+    }
+    for dy in 0..dst_h {
+        let sy = crop_y + (dy as u64 * crop_h as u64 / dst_h as u64) as u32;
+        for dx in 0..dst_w {
+            let sx = crop_x + (dx as u64 * crop_w as u64 / dst_w as u64) as u32;
+            let src_off = ((sy as usize) * (src_w as usize) + sx as usize) * 4;
+            let dst_off = ((dy as usize) * (dst_w as usize) + dx as usize) * 4;
+            if src_off + 4 <= raw.len() {
+                out[dst_off..dst_off + 4].copy_from_slice(&raw[src_off..src_off + 4]);
+            }
         }
     }
     out
@@ -267,13 +511,31 @@ fn fit_frame(raw: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<
 mod tests {
     use super::*;
 
+    fn layout(w: u32, h: u32, crop: Option<util::PhysicalRect>) -> util::RecordLayout {
+        util::RecordLayout { out_width: w, out_height: h, crop }
+    }
+
     #[test]
-    fn fit_frame_crops_and_pads() {
-        // 2x2 -> 1x1
+    fn fit_frame_scales_down_not_crop() {
+        // 2x2 -> 1x1：縮放取樣（左上像素），不是裁切掉其餘內容的尺寸錯誤
         let raw: Vec<u8> = (0..16).collect();
-        assert_eq!(fit_frame(&raw, 2, 2, 1, 1), vec![0, 1, 2, 3]);
-        // 1x1 -> 2x1 補零
+        assert_eq!(fit_frame(&raw, 2, 2, layout(1, 1, None)), vec![0, 1, 2, 3]);
+        // 1x1 -> 2x1：放大複製，不補黑邊
         let raw = vec![9, 9, 9, 255];
-        assert_eq!(fit_frame(&raw, 1, 1, 2, 1), vec![9, 9, 9, 255, 0, 0, 0, 0]);
+        assert_eq!(
+            fit_frame(&raw, 1, 1, layout(2, 1, None)),
+            vec![9, 9, 9, 255, 9, 9, 9, 255]
+        );
+    }
+
+    #[test]
+    fn fit_frame_crops_region_from_full() {
+        // 4x1 全幀，裁 x=2,w=2
+        let raw: Vec<u8> = (0..16).collect();
+        let crop = util::PhysicalRect { x: 2, y: 0, width: 2, height: 1 };
+        assert_eq!(
+            fit_frame(&raw, 4, 1, layout(2, 1, Some(crop))),
+            vec![8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 }

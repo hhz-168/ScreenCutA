@@ -58,9 +58,12 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 pub fn find_monitor(id: Option<u32>) -> Result<xcap::Monitor, String> {
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     if let Some(id) = id {
-        if let Some(m) = monitors.iter().find(|m| m.id().unwrap_or(u32::MAX) == id) {
-            return Ok(m.clone());
-        }
+        // 指定 id 找不到就回錯誤，不默默 fallback 到主螢幕拍錯畫面
+        return monitors
+            .iter()
+            .find(|m| m.id().unwrap_or(u32::MAX) == id)
+            .cloned()
+            .ok_or_else(|| format!("找不到指定的螢幕（id={id}），請重新整理清單"));
     }
     monitors
         .iter()
@@ -70,14 +73,52 @@ pub fn find_monitor(id: Option<u32>) -> Result<xcap::Monitor, String> {
         .ok_or_else(|| "找不到螢幕".to_string())
 }
 
-/// 游標所在的螢幕（x, y 為邏輯座標）；失敗時回主螢幕。
-/// xcap 的 Monitor::from_point 吃實體座標，這裡用各螢幕的實體範圍比對，
-/// 呼叫端傳入的應為實體座標（Tauri cursor_position 為實體座標）。
-pub fn monitor_at_physical_point(x: i32, y: i32) -> Result<xcap::Monitor, String> {
-    if let Ok(m) = xcap::Monitor::from_point(x, y) {
-        return Ok(m);
+/// 螢幕範圍換算成實體像素座標：macOS xcap 給 point（需乘 scale），
+/// Windows/Linux 給實體像素。游標座標（Tauri cursor_position）為實體像素，
+/// 兩邊單位一致才能正確判斷游標在哪個螢幕（Retina 修正）。
+pub fn monitor_bounds_physical(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    is_macos: bool,
+) -> (i32, i32, i32, i32) {
+    if is_macos && scale > 0.0 {
+        (
+            (x as f64 * scale).round() as i32,
+            (y as f64 * scale).round() as i32,
+            (width as f64 * scale).round() as i32,
+            (height as f64 * scale).round() as i32,
+        )
+    } else {
+        (x, y, width as i32, height as i32)
     }
-    find_monitor(None)
+}
+
+pub fn point_in_bounds(px: i32, py: i32, bounds: (i32, i32, i32, i32)) -> bool {
+    let (x, y, w, h) = bounds;
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
+/// 游標所在的螢幕（x, y 為實體像素座標）；不在任何螢幕範圍內回錯誤，
+/// 由呼叫端決定 fallback。
+pub fn monitor_at_physical_point(x: i32, y: i32) -> Result<xcap::Monitor, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    for m in &monitors {
+        let bounds = monitor_bounds_physical(
+            m.x().unwrap_or(0),
+            m.y().unwrap_or(0),
+            m.width().unwrap_or(0),
+            m.height().unwrap_or(0),
+            m.scale_factor().unwrap_or(1.0) as f64,
+            cfg!(target_os = "macos"),
+        );
+        if point_in_bounds(x, y, bounds) {
+            return Ok(m.clone());
+        }
+    }
+    Err("游標不在任何螢幕範圍內".into())
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
@@ -166,4 +207,22 @@ pub fn capture_window(window_id: u32, delay_secs: u64, dir: &str) -> Result<Capt
     let mut result = save_image(&image, dir, "window")?;
     result.kind = "window".into();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_bounds_conversion() {
+        // mac Retina：point 1512x982 @2x => 實體 3024x1964
+        let b = monitor_bounds_physical(0, 0, 1512, 982, 2.0, true);
+        assert_eq!(b, (0, 0, 3024, 1964));
+        assert!(point_in_bounds(3000, 1900, b));
+        assert!(!point_in_bounds(3100, 100, b));
+        // Windows 150% DPI：xcap 已給實體像素，不再乘 scale
+        let b = monitor_bounds_physical(1920, 0, 2560, 1440, 1.5, false);
+        assert_eq!(b, (1920, 0, 2560, 1440));
+        assert!(point_in_bounds(2000, 100, b));
+    }
 }

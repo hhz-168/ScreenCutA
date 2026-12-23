@@ -49,6 +49,7 @@ pub fn logical_to_physical(
 }
 
 /// H.264 yuv420p 需要偶數寬高；把矩形縮到偶數（至少 2）。
+#[allow(dead_code)] // 保留給區域錄影偶數尺寸校正，測試覆蓋
 pub fn even_rect(mut rect: PhysicalRect) -> PhysicalRect {
     rect.width = (rect.width / 2 * 2).max(2);
     rect.height = (rect.height / 2 * 2).max(2);
@@ -74,9 +75,200 @@ pub fn sanitize_file_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim_matches(['.', ' ']).to_string();
     if cleaned.is_empty() {
-        "screencut".to_string()
+        return "screencut".to_string();
+    }
+    // Windows 保留裝置名（不分大小寫，含副檔名形式如 CON.txt）
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem[3..].chars().all(|c| ('1'..='9').contains(&c)));
+    let cleaned = if reserved { format!("_{cleaned}") } else { cleaned };
+    // 超長檔名截斷（保留副檔名），上限 200 字元
+    if cleaned.chars().count() > 200 {
+        let (stem_part, ext_part) = match cleaned.rfind('.') {
+            Some(i) if i > 0 && cleaned.len() - i <= 16 => (&cleaned[..i], &cleaned[i..]),
+            _ => (cleaned.as_str(), ""),
+        };
+        let keep = 200usize.saturating_sub(ext_part.chars().count());
+        let truncated: String = stem_part.chars().take(keep).collect();
+        format!("{truncated}{ext_part}").trim_matches(['.', ' ']).to_string()
     } else {
         cleaned
+    }
+}
+
+/// 副檔名（小寫、不含點）是否在白名單內。
+pub fn extension_allowed(path: &std::path::Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .map(|e| allowed.contains(&e.as_str()))
+        .unwrap_or(false)
+}
+
+/// ffmpeg 輸入路徑字串基本檢查：擋 URL/協定（http:、pipe:、lavfi: 等）
+/// 與以 `-` 開頭（會被當成選項）。Windows 磁碟機路徑 `C:\\...` 放行。
+pub fn ffmpeg_input_string_ok(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with('-') || s.contains("://") {
+        return false;
+    }
+    if let Some(colon) = s.find(':') {
+        let is_drive = colon == 1
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s[2..].starts_with(['\\', '/']);
+        if !is_drive {
+            return false;
+        }
+    }
+    true
+}
+
+/// 時間區間驗證：有限、非負、end > start、可選時長上限。
+pub fn validate_time_range(start: f64, end: f64, max_dur: Option<f64>) -> Result<(), String> {
+    if !start.is_finite() || !end.is_finite() {
+        return Err("時間必須是有效數字".into());
+    }
+    if start < 0.0 || end < 0.0 {
+        return Err("時間不能為負數".into());
+    }
+    if end <= start {
+        return Err("終點必須大於起點".into());
+    }
+    if let Some(max) = max_dur {
+        if end - start > max {
+            return Err(format!("長度超過上限 {max:.0} 秒"));
+        }
+    }
+    Ok(())
+}
+
+/// 單一時間點驗證（extract_frame 用）。
+pub fn validate_time_point(at: f64, duration: Option<f64>) -> Result<(), String> {
+    if !at.is_finite() {
+        return Err("時間必須是有效數字".into());
+    }
+    if at < 0.0 {
+        return Err("時間不能為負數".into());
+    }
+    if let Some(d) = duration {
+        if d > 0.0 && at >= d {
+            return Err(format!("擷取時間 {at:.1} 秒超出影片長度 {d:.1} 秒"));
+        }
+    }
+    Ok(())
+}
+
+/// 編碼器專屬品質參數：libx264 用 preset/crf；libopenh264 無 crf/preset，
+/// 用 -b:v；mpeg4 用 -q:v。未知編碼器不加品質參數。
+pub fn encoder_quality_args(encoder: &str, crf: u32) -> Vec<String> {
+    match encoder {
+        "libx264" => vec![
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            crf.to_string(),
+        ],
+        "libopenh264" => vec!["-b:v".into(), "8M".into()],
+        "mpeg4" => vec!["-q:v".into(), "3".into()],
+        _ => Vec::new(),
+    }
+}
+
+/// 錄製版面決定（S2）：以第一幀實際像素尺寸為準。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordLayout {
+    pub out_width: u32,
+    pub out_height: u32,
+    /// 後端回傳整螢幕幀而非區域幀時，需要裁切的實體像素矩形。
+    pub crop: Option<PhysicalRect>,
+}
+
+fn even_down(v: u32) -> u32 {
+    (v / 2 * 2).max(2)
+}
+
+/// frame = 第一幀實際像素；region = 使用者選的實體像素區域（None=全螢幕）；
+/// full = 整螢幕實體像素尺寸（估計值，用來判斷後端是否忽略了區域）。
+pub fn decide_record_layout(
+    frame_w: u32,
+    frame_h: u32,
+    region: Option<PhysicalRect>,
+    full_w: u32,
+    full_h: u32,
+) -> RecordLayout {
+    let Some(region) = region else {
+        return RecordLayout {
+            out_width: even_down(frame_w),
+            out_height: even_down(frame_h),
+            crop: None,
+        };
+    };
+    // 幀尺寸接近整螢幕、且明顯大於區域 => 後端忽略區域，需裁切。
+    let looks_full = full_w > 0
+        && full_h > 0
+        && frame_w.abs_diff(full_w) <= full_w / 20 + 2
+        && frame_h.abs_diff(full_h) <= full_h / 20 + 2
+        && (frame_w > region.width + region.width / 10
+            || frame_h > region.height + region.height / 10);
+    if looks_full {
+        // 區域座標依幀/整螢幕比例換算到幀的實體像素座標
+        let sx = frame_w as f64 / full_w as f64;
+        let sy = frame_h as f64 / full_h as f64;
+        let x = ((region.x as f64 * sx).round() as u32).min(frame_w.saturating_sub(2));
+        let y = ((region.y as f64 * sy).round() as u32).min(frame_h.saturating_sub(2));
+        let w = even_down(((region.width as f64 * sx).round() as u32).min(frame_w - x));
+        let h = even_down(((region.height as f64 * sy).round() as u32).min(frame_h - y));
+        RecordLayout {
+            out_width: w,
+            out_height: h,
+            crop: Some(PhysicalRect { x, y, width: w, height: h }),
+        }
+    } else {
+        // 幀即區域內容（可能已依 Retina/fractional scale 放大或縮小）：
+        // 直接以幀實際尺寸錄製，不左上裁切。
+        RecordLayout {
+            out_width: even_down(frame_w),
+            out_height: even_down(frame_h),
+            crop: None,
+        }
+    }
+}
+
+/// 去掉 Windows canonicalize 的 verbatim 前綴（\\?\C:\... -> C:\...），
+/// 避免 ffmpeg/前端拿到 \\?\ 路徑出問題。非 Windows 路徑原樣回傳。
+pub fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+/// 暫停計時純函式：有效錄製秒數 = 牆鐘 - 已暫停總和 - 目前暫停中時長。
+pub fn active_elapsed_secs(wall_secs: f64, paused_total_secs: f64, pause_ongoing_secs: f64) -> f64 {
+    (wall_secs - paused_total_secs - pause_ongoing_secs).max(0.0)
+}
+
+/// 錄製狀態機階段（S5 純邏輯）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderPhase {
+    Idle,
+    Starting,
+    Recording,
+    Stopping,
+}
+
+impl RecorderPhase {
+    pub fn can_start(self) -> bool {
+        matches!(self, RecorderPhase::Idle)
+    }
+    #[allow(dead_code)] // 狀態機查詢，測試覆蓋
+    pub fn is_busy(self) -> bool {
+        !matches!(self, RecorderPhase::Idle)
     }
 }
 
@@ -95,23 +287,33 @@ pub fn trim_args(
     encoder: &str,
 ) -> Vec<String> {
     let dur = (end - start).max(0.01);
+    // -n：輸出已存在就失敗，避免覆寫（含輸出被換成輸入的競態）。
+    // 音訊策略：有音軌就保留（0:a?），重新編碼轉 AAC、copy 模式直接複製。
     let mut args = vec![
-        "-y".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
         "-ss".into(),
         secs(start),
         "-i".into(),
         input.into(),
         "-t".into(),
         secs(dur),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a?".into(),
     ];
     if reencode {
         args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
             "-c:v".into(),
             encoder.into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-crf".into(),
-            "20".into(),
+        ]);
+        args.extend(encoder_quality_args(encoder, 20));
+        args.extend([
             "-pix_fmt".into(),
             "yuv420p".into(),
             "-c:a".into(),
@@ -134,13 +336,17 @@ pub fn gif_args(
     fps: u32,
 ) -> Vec<String> {
     let dur = (end - start).max(0.01);
-    let width = width.clamp(80, 1920);
+    let width = even_down(width.clamp(80, 1920));
     let fps = fps.clamp(1, 30);
+    // scale 高度 -2 保證偶數
     let filter = format!(
-        "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+        "[0:v:0]fps={fps},scale={width}:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
     );
     vec![
-        "-y".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
         "-ss".into(),
         secs(start),
         "-i".into(),
@@ -157,8 +363,12 @@ pub fn gif_args(
 
 /// 錄製編碼參數：raw RGBA 從 stdin 餵入。
 pub fn record_args(width: u32, height: u32, fps: u32, encoder: &str, output: &str) -> Vec<String> {
-    vec![
-        "-y".into(),
+    // S1：-nostats -loglevel error，避免 stderr 大量輸出塞滿管線造成死結。
+    let mut args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -169,19 +379,21 @@ pub fn record_args(width: u32, height: u32, fps: u32, encoder: &str, output: &st
         fps.to_string(),
         "-i".into(),
         "-".into(),
+        "-map".into(),
+        "0:v:0".into(),
         "-an".into(),
         "-c:v".into(),
         encoder.into(),
-        "-preset".into(),
-        "veryfast".into(),
-        "-crf".into(),
-        "21".into(),
+    ];
+    args.extend(encoder_quality_args(encoder, 21));
+    args.extend([
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-movflags".into(),
         "+faststart".into(),
         output.into(),
-    ]
+    ]);
+    args
 }
 
 /// 從 `ffmpeg -encoders` 輸出挑可用的 H.264 編碼器：
@@ -288,7 +500,7 @@ mod tests {
         let args = gif_args("in.mp4", "out.gif", 0.0, 2.0, 9999, 99);
         let filter = args.iter().find(|a| a.contains("palettegen")).unwrap();
         assert!(filter.contains("fps=30"));
-        assert!(filter.contains("scale=1920:-1"));
+        assert!(filter.contains("scale=1920:-2"));
     }
 
     #[test]
@@ -306,5 +518,114 @@ mod tests {
         let out2 = " V..... libopenh264          OpenH264\n";
         assert_eq!(pick_encoder(out2), "libopenh264");
         assert_eq!(pick_encoder(""), "mpeg4");
+    }
+
+    #[test]
+    fn record_args_no_stats_and_encoder_specific() {
+        let a = record_args(1920, 1080, 24, "libopenh264", "out.mp4");
+        assert!(a.windows(2).any(|w| w == ["-loglevel", "error"]));
+        assert!(a.contains(&"-nostats".to_string()));
+        assert!(a.windows(2).any(|w| w == ["-b:v", "8M"]));
+        assert!(!a.contains(&"-crf".to_string()));
+        assert!(!a.contains(&"-preset".to_string()));
+        let m = record_args(640, 480, 24, "mpeg4", "out.mp4");
+        assert!(m.windows(2).any(|w| w == ["-q:v", "3"]));
+        let x = record_args(640, 480, 24, "libx264", "out.mp4");
+        assert!(x.windows(2).any(|w| w == ["-crf", "21"]));
+    }
+
+    #[test]
+    fn trim_args_map_and_even_scale() {
+        let re = trim_args("in.mp4", "out.mp4", 0.0, 1.0, true, "libopenh264");
+        assert!(re.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(re.iter().any(|a| a.contains("trunc(iw/2)*2")));
+        assert!(!re.contains(&"-crf".to_string()));
+    }
+
+    #[test]
+    fn decide_layout_retina_fullscreen() {
+        // mac Retina：monitor point 1512x982，幀實際 3024x1964
+        let l = decide_record_layout(3024, 1964, None, 3024, 1964);
+        assert_eq!((l.out_width, l.out_height), (3024, 1964));
+        assert!(l.crop.is_none());
+    }
+
+    #[test]
+    fn decide_layout_region_frame_is_region() {
+        // 區域實體 800x600，Retina 幀 1600x1200（區域內容放大）=> 以幀為準
+        let r = PhysicalRect { x: 200, y: 100, width: 800, height: 600 };
+        let l = decide_record_layout(1600, 1200, Some(r), 3024, 1964);
+        assert_eq!((l.out_width, l.out_height), (1600, 1200));
+        assert!(l.crop.is_none());
+    }
+
+    #[test]
+    fn decide_layout_region_backend_gave_full_frame() {
+        let r = PhysicalRect { x: 200, y: 100, width: 800, height: 600 };
+        let l = decide_record_layout(3024, 1964, Some(r), 3024, 1964);
+        assert_eq!(l.crop, Some(r));
+        assert_eq!((l.out_width, l.out_height), (800, 600));
+    }
+
+    #[test]
+    fn sanitize_reserved_and_long() {
+        assert_eq!(sanitize_file_name("CON.png"), "_CON.png");
+        assert_eq!(sanitize_file_name("com1"), "_com1");
+        assert_eq!(sanitize_file_name("LPT9.txt"), "_LPT9.txt");
+        assert_eq!(sanitize_file_name("console.png"), "console.png");
+        let long = format!("{}.png", "a".repeat(300));
+        assert_eq!(sanitize_file_name(&long).chars().count(), 200);
+        assert!(sanitize_file_name(&long).ends_with(".png"));
+    }
+
+    #[test]
+    fn time_validation() {
+        assert!(validate_time_range(f64::NAN, 1.0, None).is_err());
+        assert!(validate_time_range(-1.0, 1.0, None).is_err());
+        assert!(validate_time_range(2.0, 2.0, None).is_err());
+        assert!(validate_time_range(0.0, 61.0, Some(60.0)).is_err());
+        assert!(validate_time_range(0.0, 60.0, Some(60.0)).is_ok());
+        assert!(validate_time_point(10.0, Some(5.0)).is_err());
+        assert!(validate_time_point(f64::INFINITY, None).is_err());
+    }
+
+    #[test]
+    fn ffmpeg_input_string_guard() {
+        assert!(ffmpeg_input_string_ok("C:\\videos\\a.mp4"));
+        assert!(ffmpeg_input_string_ok("/home/u/a.mp4"));
+        assert!(!ffmpeg_input_string_ok("https://example.com/a.mp4"));
+        assert!(!ffmpeg_input_string_ok("pipe:0"));
+        assert!(!ffmpeg_input_string_ok("-i"));
+        assert!(!ffmpeg_input_string_ok("lavfi:testsrc"));
+    }
+
+    #[test]
+    fn extension_whitelist() {
+        use std::path::Path;
+        assert!(extension_allowed(Path::new("a.PNG"), &["png"]));
+        assert!(!extension_allowed(Path::new("a.exe"), &["png"]));
+        assert!(!extension_allowed(Path::new("noext"), &["png"]));
+    }
+
+    #[test]
+    fn strip_verbatim() {
+        use std::path::PathBuf;
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\videos\a.mp4")),
+            PathBuf::from(r"C:\videos\a.mp4")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/home/u/a.mp4")),
+            PathBuf::from("/home/u/a.mp4")
+        );
+    }
+
+    #[test]
+    fn pause_and_phase_logic() {
+        assert_eq!(active_elapsed_secs(100.0, 30.0, 10.0), 60.0);
+        assert_eq!(active_elapsed_secs(10.0, 30.0, 0.0), 0.0);
+        assert!(RecorderPhase::Idle.can_start());
+        assert!(!RecorderPhase::Starting.can_start());
+        assert!(RecorderPhase::Stopping.is_busy());
     }
 }

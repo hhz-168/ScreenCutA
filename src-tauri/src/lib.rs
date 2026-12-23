@@ -6,6 +6,7 @@ mod util;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
-    WebviewWindowBuilder,
+    WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -34,10 +35,138 @@ struct PendingRegion {
     image_height: u32,
 }
 
-#[derive(Default)]
+/// 錄製狀態機（S5）：Starting/Stopping 佔位防止雙開與競態孤兒。
+enum RecorderSlot {
+    Idle,
+    Starting,
+    Recording(RecorderHandle),
+    Stopping,
+}
+
+impl RecorderSlot {
+    fn phase(&self) -> util::RecorderPhase {
+        match self {
+            RecorderSlot::Idle => util::RecorderPhase::Idle,
+            RecorderSlot::Starting => util::RecorderPhase::Starting,
+            RecorderSlot::Recording(_) => util::RecorderPhase::Recording,
+            RecorderSlot::Stopping => util::RecorderPhase::Stopping,
+        }
+    }
+}
+
 struct AppState {
     pending_region: Mutex<Option<PendingRegion>>,
-    recorder: Mutex<Option<RecorderHandle>>,
+    recorder: Mutex<RecorderSlot>,
+    /// 目前已註冊的快捷鍵（action, shortcut），供交易式換綁
+    hotkeys: Mutex<Vec<(String, Shortcut)>>,
+    tray_ok: AtomicBool,
+    /// 程式主動關閉 overlay 的次數（Destroyed 事件要忽略的數量）
+    overlay_suppress_cleanup: AtomicUsize,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            pending_region: Mutex::new(None),
+            recorder: Mutex::new(RecorderSlot::Idle),
+            hotkeys: Mutex::new(Vec::new()),
+            tray_ok: AtomicBool::new(false),
+            overlay_suppress_cleanup: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn require_main(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err("此操作只能由主視窗執行".into())
+    }
+}
+
+fn require_overlay(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "overlay" {
+        Ok(())
+    } else {
+        Err("此操作只能由區域選取視窗執行".into())
+    }
+}
+
+fn emit_app_error(app: &AppHandle, message: impl Into<String>) {
+    let _ = app.emit("app-error", message.into());
+}
+
+/// S3：asset protocol 靜態 scope 為空，執行期只授權儲存目錄與 app cache。
+fn grant_asset_scope(app: &AppHandle, settings: &Settings) {
+    let scope = app.asset_protocol_scope();
+    for dir in [&settings.screenshot_dir, &settings.video_dir] {
+        if !dir.trim().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = scope.allow_directory(dir, true);
+        }
+    }
+    if let Ok(cache) = app.path().app_cache_dir() {
+        let _ = std::fs::create_dir_all(&cache);
+        let _ = scope.allow_directory(&cache, true);
+    }
+}
+
+/// 使用者以 dialog 選的單一檔案：驗證通過後授權 asset protocol 讀取該檔。
+fn grant_asset_file(app: &AppHandle, path: &Path) {
+    let _ = app.asset_protocol_scope().allow_file(path);
+}
+
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm"];
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PIXELS: u64 = 64_000_000;
+
+/// 系統敏感目錄（即使副檔名合法也不讀）。
+fn is_sensitive_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let prefixes = [
+        "/etc/", "/usr/", "/bin/", "/sbin/", "/system/", "/private/etc/",
+        "c:/windows/", "c:/program files/", "c:/program files (x86)/",
+    ];
+    if prefixes.iter().any(|p| text.starts_with(p)) {
+        return true;
+    }
+    text.contains("/.ssh/") || text.contains("/.gnupg/") || text.contains("/.aws/")
+}
+
+/// 讀取類 command 的路徑驗證：canonicalize、必須是檔案、副檔名白名單、
+/// 大小上限、非敏感目錄。儲存目錄與使用者 dialog 選的檔案都可通過。
+fn validate_read_path(path: &str, allowed_exts: &[&str], max_bytes: u64) -> Result<PathBuf, String> {
+    if !util::ffmpeg_input_string_ok(path) {
+        return Err("不接受 URL 或協定形式的路徑".into());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| format!("檔案不存在：{path}"))?;
+    if !canonical.is_file() {
+        return Err("路徑不是檔案".into());
+    }
+    if is_sensitive_path(&canonical) {
+        return Err("不允許讀取系統目錄內的檔案".into());
+    }
+    if !util::extension_allowed(&canonical, allowed_exts) {
+        return Err(format!("不支援的檔案類型（允許：{}）", allowed_exts.join(", ")));
+    }
+    let len = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        return Err(format!("檔案太大（上限 {}MB）", max_bytes / 1024 / 1024));
+    }
+    Ok(util::strip_verbatim_prefix(canonical))
+}
+
+fn validate_delay(delay_secs: u64) -> Result<(), String> {
+    if delay_secs > 60 {
+        return Err("延遲秒數上限為 60 秒".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -58,6 +187,7 @@ struct HistoryItem {
     kind: String,
     size_bytes: u64,
     modified_ms: i64,
+    thumb_path: Option<String>,
 }
 
 fn show_main(app: &AppHandle) {
@@ -78,18 +208,35 @@ fn hide_main(app: &AppHandle) {
 fn maybe_copy_to_clipboard(app: &AppHandle, result: &CaptureResult) {
     let s = settings::load(app);
     if s.after_capture == "clipboard" || s.after_capture == "both" {
-        let _ = copy_image_file_inner(app, &result.path);
+        if let Err(e) = copy_image_file_inner(app, &result.path) {
+            emit_app_error(app, e);
+        }
     }
 }
 
-fn copy_image_file_inner(app: &AppHandle, path: &str) -> Result<(), String> {
-    let img = image::open(path).map_err(|e| format!("讀取圖片失敗：{e}"))?;
-    let rgba = img.to_rgba8();
+fn check_pixel_cap(width: u32, height: u32) -> Result<(), String> {
+    if width as u64 * height as u64 > MAX_PIXELS {
+        return Err("圖片像素過大，無法複製到剪貼簿".into());
+    }
+    Ok(())
+}
+
+fn write_rgba_to_clipboard(app: &AppHandle, rgba: image::RgbaImage) -> Result<(), String> {
+    check_pixel_cap(rgba.width(), rgba.height())?;
     let (w, h) = (rgba.width(), rgba.height());
     let tauri_image = tauri::image::Image::new_owned(rgba.into_raw(), w, h);
     app.clipboard()
         .write_image(&tauri_image)
         .map_err(|e| format!("複製到剪貼簿失敗：{e}"))
+}
+
+fn copy_image_file_inner(app: &AppHandle, path: &str) -> Result<(), String> {
+    let canonical = validate_read_path(path, IMAGE_EXTS, MAX_IMAGE_BYTES)?;
+    let (w, h) = image::image_dimensions(&canonical)
+        .map_err(|e| format!("讀取圖片失敗：{e}"))?;
+    check_pixel_cap(w, h)?;
+    let img = image::open(&canonical).map_err(|e| format!("讀取圖片失敗：{e}"))?;
+    write_rgba_to_clipboard(app, img.to_rgba8())
 }
 
 /// 隱藏主視窗後執行擷取，避免把自己拍進去；delay 先等再隱藏。
@@ -115,6 +262,7 @@ fn emit_capture_done(app: &AppHandle, result: &CaptureResult) {
 }
 
 fn do_fullscreen(app: &AppHandle, monitor_id: Option<u32>, delay_secs: u64) -> Result<CaptureResult, String> {
+    validate_delay(delay_secs)?;
     let dir = settings::load(app).screenshot_dir;
     let result = capture_with_hidden_main(app, delay_secs, || {
         capture::capture_fullscreen(monitor_id, 0, &dir)
@@ -124,6 +272,21 @@ fn do_fullscreen(app: &AppHandle, monitor_id: Option<u32>, delay_secs: u64) -> R
 }
 
 fn start_region_select_inner(app: &AppHandle, mode: &str, delay_secs: u64) -> Result<(), String> {
+    // 所有失敗路徑都要清理 pending/overlay 並恢復主視窗
+    let result = start_region_select_impl(app, mode, delay_secs);
+    if result.is_err() {
+        *lock(&app.state::<AppState>().pending_region) = None;
+        close_overlay(app);
+        show_main(app);
+    }
+    result
+}
+
+fn start_region_select_impl(app: &AppHandle, mode: &str, delay_secs: u64) -> Result<(), String> {
+    validate_delay(delay_secs)?;
+    if mode != "capture" && mode != "record" {
+        return Err("未知的區域選取模式".into());
+    }
     if delay_secs > 0 {
         std::thread::sleep(Duration::from_secs(delay_secs));
     }
@@ -173,11 +336,10 @@ fn start_region_select_inner(app: &AppHandle, mode: &str, delay_secs: u64) -> Re
         image_width: img_w,
         image_height: img_h,
     };
-    *app.state::<AppState>().pending_region.lock().unwrap() = Some(pending);
-
-    if let Some(old) = app.get_webview_window("overlay") {
-        let _ = old.close();
-    }
+    // 先關舊 overlay 再寫入 pending，避免舊視窗 Destroyed 事件清掉新 pending
+    close_overlay(app);
+    *lock(&app.state::<AppState>().pending_region) = Some(pending);
+    grant_asset_scope(app, &settings::load(app));
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay".into()))
         .title("ScreenCutA Region")
         .decorations(false)
@@ -197,6 +359,9 @@ fn start_region_select_inner(app: &AppHandle, mode: &str, delay_secs: u64) -> Re
 
 fn close_overlay(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
+        app.state::<AppState>()
+            .overlay_suppress_cleanup
+            .fetch_add(1, Ordering::SeqCst);
         let _ = overlay.close();
     }
 }
@@ -207,95 +372,138 @@ fn start_recording_inner(
 ) -> Result<RecordingStatus, String> {
     let state = app.state::<AppState>();
     {
-        let guard = state.recorder.lock().unwrap();
-        if guard.is_some() {
+        let mut slot = lock(&state.recorder);
+        if !slot.phase().can_start() {
             return Err("已經在錄製中".into());
         }
+        *slot = RecorderSlot::Starting;
     }
     let s = settings::load(app);
-    let app_clone = app.clone();
-    let handle = record::start_recording(
+    grant_asset_scope(app, &s);
+    let app_tick = app.clone();
+    let app_error = app.clone();
+    let result = record::start_recording(
         target,
         s.record_fps,
         &s.video_dir,
         &s.ffmpeg_path,
         move |elapsed, paused| {
-            let _ = app_clone.emit(
+            let _ = app_tick.emit(
                 "recording-tick",
                 serde_json::json!({ "elapsedSecs": elapsed, "paused": paused }),
             );
         },
-    )?;
-    let status = handle.status();
-    *state.recorder.lock().unwrap() = Some(handle);
-    Ok(status)
-}
-
-fn stop_recording_inner(app: &AppHandle) -> Result<String, String> {
-    let handle = app
-        .state::<AppState>()
-        .recorder
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "目前沒有在錄製".to_string())?;
-    let path = handle.stop()?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-fn toggle_recording(app: &AppHandle) {
-    let is_recording = app.state::<AppState>().recorder.lock().unwrap().is_some();
-    if is_recording {
-        match stop_recording_inner(app) {
-            Ok(path) => {
-                show_main(app);
-                let _ = app.emit("recording-done", serde_json::json!({ "path": path }));
-            }
-            Err(e) => {
-                let _ = app.emit("capture-error", e);
-            }
+        move |message| {
+            emit_app_error(&app_error, message);
+        },
+    );
+    match result {
+        Ok(handle) => {
+            let status = handle.status();
+            *lock(&state.recorder) = RecorderSlot::Recording(handle);
+            Ok(status)
         }
-    } else {
-        match start_recording_inner(
-            app,
-            RecordTarget {
-                monitor_id: None,
-                region: None,
-            },
-        ) {
-            Ok(_) => show_main(app),
-            Err(e) => {
-                show_main(app);
-                let _ = app.emit("capture-error", e);
-            }
+        Err(e) => {
+            *lock(&state.recorder) = RecorderSlot::Idle;
+            Err(e)
         }
     }
 }
 
-fn register_hotkeys(app: &AppHandle) {
-    let s = settings::load(app);
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-
-    let bindings: Vec<(String, &'static str)> = vec![
-        (s.hotkey_region.clone(), "region"),
-        (s.hotkey_fullscreen.clone(), "fullscreen"),
-        (s.hotkey_record.clone(), "record"),
-    ];
-    for (text, action) in bindings {
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let shortcut = match Shortcut::from_str(&text) {
-            Ok(sc) => sc,
-            Err(e) => {
-                eprintln!("[ScreenCutA] 快捷鍵格式錯誤 {text}: {e}");
-                continue;
+fn stop_recording_inner(app: &AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let handle = {
+        let mut slot = lock(&state.recorder);
+        match std::mem::replace(&mut *slot, RecorderSlot::Stopping) {
+            RecorderSlot::Recording(handle) => handle,
+            RecorderSlot::Idle => {
+                *slot = RecorderSlot::Idle;
+                return Err("目前沒有在錄製".into());
             }
-        };
-        let app_clone = app.clone();
-        let result = gs.on_shortcut(shortcut, move |_app, _shortcut, event| {
+            RecorderSlot::Starting => {
+                *slot = RecorderSlot::Starting;
+                return Err("錄製正在啟動，請稍候".into());
+            }
+            RecorderSlot::Stopping => {
+                *slot = RecorderSlot::Stopping;
+                return Err("錄製正在停止，請稍候".into());
+            }
+        }
+    };
+    let result = handle.stop();
+    *lock(&state.recorder) = RecorderSlot::Idle;
+    let path = result?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn toggle_recording(app: &AppHandle) {
+    let phase = lock(&app.state::<AppState>().recorder).phase();
+    match phase {
+        util::RecorderPhase::Recording => {
+            // ffmpeg 已死亡的殘留 handle：先清理再重新開始
+            let finished = {
+                let state = app.state::<AppState>();
+                let slot = lock(&state.recorder);
+                matches!(&*slot, RecorderSlot::Recording(h) if h.is_finished())
+            };
+            if finished {
+                let _ = stop_recording_inner(app);
+                match start_recording_inner(
+                    app,
+                    RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
+                ) {
+                    Ok(_) => show_main(app),
+                    Err(e) => {
+                        show_main(app);
+                        let _ = app.emit("capture-error", e);
+                    }
+                }
+                return;
+            }
+            match stop_recording_inner(app) {
+                Ok(path) => {
+                    show_main(app);
+                    let _ = app.emit("recording-done", serde_json::json!({ "path": path }));
+                }
+                Err(e) => {
+                    show_main(app);
+                    let _ = app.emit("capture-error", e);
+                }
+            }
+        }
+        util::RecorderPhase::Idle => {
+            match start_recording_inner(
+                app,
+                RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
+            ) {
+                Ok(_) => show_main(app),
+                Err(e) => {
+                    show_main(app);
+                    let _ = app.emit("capture-error", e);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 真正結束 app：先停止錄製收尾（封裝 MP4）再 exit（S5）。
+fn quit_app(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if lock(&app.state::<AppState>().recorder).phase() == util::RecorderPhase::Recording {
+            if let Err(e) = stop_recording_inner(&app) {
+                eprintln!("[ScreenCutA] 結束前停止錄製失敗：{e}");
+            }
+        }
+        app.exit(0);
+    });
+}
+
+fn hotkey_action_handler(app: &AppHandle, action: &'static str, shortcut: Shortcut) -> Result<(), String> {
+    let app_clone = app.clone();
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |_app, _shortcut, event| {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
@@ -303,7 +511,6 @@ fn register_hotkeys(app: &AppHandle) {
             std::thread::spawn(move || match action {
                 "region" => {
                     if let Err(e) = start_region_select_inner(&app, "capture", 0) {
-                        show_main(&app);
                         let _ = app.emit("capture-error", e);
                     }
                 }
@@ -316,11 +523,95 @@ fn register_hotkeys(app: &AppHandle) {
                 "record" => toggle_recording(&app),
                 _ => {}
             });
-        });
-        if let Err(e) = result {
-            eprintln!("[ScreenCutA] 註冊快捷鍵失敗 {text}: {e}");
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn action_static(action: &str) -> &'static str {
+    match action {
+        "region" => "region",
+        "fullscreen" => "fullscreen",
+        _ => "record",
+    }
+}
+
+/// 交易式註冊快捷鍵：先註冊新的，全部成功才移除舊的；
+/// 任一失敗就 rollback（移除已註冊的新綁定、恢復被佔用的舊綁定），
+/// 舊綁定保留可用，並回傳錯誤（呼叫端 emit app-error / 回 Err）。
+fn register_hotkeys(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let wanted: Vec<(&'static str, String)> = vec![
+        ("region", settings.hotkey_region.trim().to_string()),
+        ("fullscreen", settings.hotkey_fullscreen.trim().to_string()),
+        ("record", settings.hotkey_record.trim().to_string()),
+    ];
+    // 解析 + 重複綁定驗證
+    let mut parsed: Vec<(&'static str, Shortcut)> = Vec::new();
+    for (action, text) in &wanted {
+        if text.is_empty() {
+            continue;
+        }
+        let shortcut = Shortcut::from_str(text)
+            .map_err(|e| format!("快捷鍵格式錯誤「{text}」：{e}"))?;
+        if parsed.iter().any(|(_, sc)| *sc == shortcut) {
+            return Err(format!("快捷鍵「{text}」被重複綁定"));
+        }
+        parsed.push((action, shortcut));
+    }
+
+    let state = app.state::<AppState>();
+    let current: Vec<(String, Shortcut)> = lock(&state.hotkeys).clone();
+    let gs = app.global_shortcut();
+
+    let mut staged: Vec<(&'static str, Shortcut)> = Vec::new();
+    let mut displaced: Vec<(String, Shortcut)> = Vec::new();
+    let mut failure: Option<String> = None;
+
+    for (action, shortcut) in &parsed {
+        // 同 action 同快捷鍵：已註冊，跳過
+        if current.iter().any(|(a, sc)| a.as_str() == *action && sc == shortcut) {
+            continue;
+        }
+        // 新快捷鍵被其他 action 的舊綁定佔用：先解除（失敗時恢復）
+        for (old_action, old_sc) in &current {
+            if old_sc == shortcut && old_action.as_str() != *action {
+                let _ = gs.unregister(*old_sc);
+                displaced.push((old_action.clone(), *old_sc));
+            }
+        }
+        match hotkey_action_handler(app, action, *shortcut) {
+            Ok(()) => staged.push((action, *shortcut)),
+            Err(e) => {
+                failure = Some(format!("註冊快捷鍵失敗（{action}）：{e}，已保留原綁定"));
+                break;
+            }
         }
     }
+
+    if let Some(message) = failure {
+        // rollback：移除新註冊、恢復被解除的舊綁定
+        for (_, sc) in &staged {
+            let _ = gs.unregister(*sc);
+        }
+        for (old_action, old_sc) in &displaced {
+            let _ = hotkey_action_handler(app, action_static(old_action), *old_sc);
+        }
+        emit_app_error(app, message.clone());
+        return Err(message);
+    }
+
+    // 全部成功：移除不再使用的舊綁定
+    for (old_action, old_sc) in &current {
+        let still_used = parsed.iter().any(|(a, sc)| *a == old_action.as_str() && sc == old_sc);
+        let displaced_now = displaced.iter().any(|(a, sc)| a == old_action && sc == old_sc);
+        if !still_used && !displaced_now {
+            let _ = gs.unregister(*old_sc);
+        }
+    }
+    *lock(&state.hotkeys) = parsed
+        .into_iter()
+        .map(|(a, sc)| (a.to_string(), sc))
+        .collect();
+    Ok(())
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -357,7 +648,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     std::thread::spawn(move || toggle_recording(&app));
                 }
                 "tray-show" => show_main(&app),
-                "tray-quit" => app.exit(0),
+                "tray-quit" => quit_app(&app),
                 _ => {}
             }
         });
@@ -373,60 +664,106 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 /// 開發/驗證用：環境變數 SCREEN_CUTA_OPEN_IMAGE / SCREEN_CUTA_OPEN_VIDEO
 /// 讓 app 啟動時直接開啟編輯器/剪輯頁（例如自動化截圖檢查）。
 #[tauri::command]
-fn get_launch_target() -> Option<serde_json::Value> {
-    if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_IMAGE") {
-        if !path.is_empty() {
-            let auto_export = std::env::var("SCREEN_CUTA_AUTO_EXPORT").map(|v| v == "1").unwrap_or(false);
-            return Some(serde_json::json!({ "kind": "image", "path": path, "autoExport": auto_export }));
+fn get_launch_target(window: WebviewWindow) -> Result<Option<serde_json::Value>, String> {
+    require_main(&window)?;
+    // env 後門只在 debug build 存在，release 移除
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_IMAGE") {
+            if !path.is_empty() {
+                let auto_export = std::env::var("SCREEN_CUTA_AUTO_EXPORT")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                return Ok(Some(serde_json::json!({ "kind": "image", "path": path, "autoExport": auto_export })));
+            }
+        }
+        if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_SCENE") {
+            if !path.is_empty() {
+                let auto_export = std::env::var("SCREEN_CUTA_AUTO_EXPORT")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                return Ok(Some(serde_json::json!({ "kind": "scene", "path": path, "autoExport": auto_export })));
+            }
+        }
+        if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_VIDEO") {
+            if !path.is_empty() {
+                return Ok(Some(serde_json::json!({ "kind": "video", "path": path })));
+            }
         }
     }
-    if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_VIDEO") {
-        if !path.is_empty() {
-            return Some(serde_json::json!({ "kind": "video", "path": path }));
-        }
-    }
-    None
+    Ok(None)
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle) -> Settings {
-    settings::load(&app)
+async fn get_settings(app: AppHandle, window: WebviewWindow) -> Result<Settings, String> {
+    require_main(&window)?;
+    let settings = tauri::async_runtime::spawn_blocking(move || settings::load(&app))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(warning) = settings::take_load_warning() {
+        // app handle 已移入 spawn_blocking，改用 window emit
+        let _ = window.emit("app-error", warning);
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
-    // 先驗證快捷鍵格式，避免存入無法註冊的值
-    for text in [
-        &settings.hotkey_region,
-        &settings.hotkey_fullscreen,
-        &settings.hotkey_record,
-    ] {
-        let text = text.trim();
-        if !text.is_empty() {
-            Shortcut::from_str(text).map_err(|e| format!("快捷鍵格式錯誤「{text}」：{e}"))?;
+fn save_settings(
+    app: AppHandle,
+    window: WebviewWindow,
+    settings: Settings,
+) -> Result<Settings, String> {
+    require_main(&window)?;
+    // 驗證：ffmpeg 路徑、fps、儲存目錄
+    ffmpeg::validate_configured_ffmpeg(&settings.ffmpeg_path)?;
+    if settings.record_fps == 0 || settings.record_fps > 60 {
+        return Err("錄製 FPS 必須在 1 到 60 之間".into());
+    }
+    for dir in [&settings.screenshot_dir, &settings.video_dir] {
+        if dir.trim().is_empty() {
+            return Err("儲存目錄不可為空".into());
+        }
+        if Path::new(dir).is_file() {
+            return Err(format!("儲存目錄路徑是檔案：{dir}"));
         }
     }
-    settings::save(&app, &settings)?;
-    register_hotkeys(&app);
+    // 先交易式註冊新快捷鍵（失敗保留舊綁定且不存檔），成功才持久化；
+    // 存檔失敗則 rollback 回舊設定綁定。
+    let previous = settings::load(&app);
+    register_hotkeys(&app, &settings)?;
+    if let Err(e) = settings::save(&app, &settings) {
+        let _ = register_hotkeys(&app, &previous);
+        return Err(e);
+    }
+    grant_asset_scope(&app, &settings);
     Ok(settings::load(&app))
 }
 
 #[tauri::command]
-fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
-    capture::list_monitors()
+async fn list_monitors(window: WebviewWindow) -> Result<Vec<MonitorInfo>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(capture::list_monitors)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_windows() -> Result<Vec<WindowInfo>, String> {
-    capture::list_windows()
+async fn list_windows(window: WebviewWindow) -> Result<Vec<WindowInfo>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(capture::list_windows)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn capture_fullscreen(
     app: AppHandle,
+    window: WebviewWindow,
     monitor_id: Option<u32>,
     delay_secs: u64,
 ) -> Result<CaptureResult, String> {
+    require_main(&window)?;
+    validate_delay(delay_secs)?;
     tauri::async_runtime::spawn_blocking(move || do_fullscreen(&app, monitor_id, delay_secs))
         .await
         .map_err(|e| e.to_string())?
@@ -435,9 +772,12 @@ async fn capture_fullscreen(
 #[tauri::command]
 async fn capture_window(
     app: AppHandle,
+    window: WebviewWindow,
     window_id: u32,
     delay_secs: u64,
 ) -> Result<CaptureResult, String> {
+    require_main(&window)?;
+    validate_delay(delay_secs)?;
     tauri::async_runtime::spawn_blocking(move || {
         let dir = settings::load(&app).screenshot_dir;
         let result = capture_with_hidden_main(&app, delay_secs, || {
@@ -451,21 +791,26 @@ async fn capture_window(
 }
 
 #[tauri::command]
-async fn start_region_select(app: AppHandle, mode: String, delay_secs: u64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = start_region_select_inner(&app, &mode, delay_secs);
-        if result.is_err() {
-            show_main(&app);
-        }
-        result
-    })
+async fn start_region_select(
+    app: AppHandle,
+    window: WebviewWindow,
+    mode: String,
+    delay_secs: u64,
+) -> Result<(), String> {
+    require_main(&window)?;
+    validate_delay(delay_secs)?;
+    tauri::async_runtime::spawn_blocking(move || start_region_select_inner(&app, &mode, delay_secs))
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_pending_region(state: State<AppState>) -> Option<PendingRegionInfo> {
-    state.pending_region.lock().unwrap().as_ref().map(|p| {
+fn get_pending_region(
+    window: WebviewWindow,
+    state: State<AppState>,
+) -> Result<Option<PendingRegionInfo>, String> {
+    require_overlay(&window)?;
+    Ok(lock(&state.pending_region).as_ref().map(|p| {
         PendingRegionInfo {
             image_path: p.image_path.clone(),
             mode: p.mode.clone(),
@@ -473,7 +818,7 @@ fn get_pending_region(state: State<AppState>) -> Option<PendingRegionInfo> {
             monitor_height: p.image_height,
             scale_factor: p.scale_factor,
         }
-    })
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -485,13 +830,19 @@ struct RectInput {
 }
 
 #[tauri::command]
-async fn finish_region_select(app: AppHandle, rect: RectInput) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let pending = app
-            .state::<AppState>()
-            .pending_region
-            .lock()
-            .unwrap()
+async fn finish_region_select(
+    app: AppHandle,
+    window: WebviewWindow,
+    rect: RectInput,
+) -> Result<(), String> {
+    require_overlay(&window)?;
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.width.is_finite() || !rect.height.is_finite() {
+        show_main(&app);
+        return Err("選取範圍無效".into());
+    }
+    let app_for_error = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let pending = lock(&app.state::<AppState>().pending_region)
             .take()
             .ok_or_else(|| "沒有進行中的區域選取".to_string())?;
         close_overlay(&app);
@@ -510,22 +861,15 @@ async fn finish_region_select(app: AppHandle, rect: RectInput) -> Result<(), Str
         .ok_or_else(|| "選取範圍無效".to_string())?;
 
         if pending.mode == "record" {
-            // xcap CaptureRegion 單位：Windows 實體像素、macOS point、Linux 像素
-            #[cfg(target_os = "macos")]
-            let region = util::PhysicalRect {
-                x: rect.x.max(0.0) as u32,
-                y: rect.y.max(0.0) as u32,
-                width: rect.width as u32,
-                height: rect.height as u32,
-            };
-            #[cfg(not(target_os = "macos"))]
-            let region = physical;
+            // 一律傳實體像素區域；macOS point 換算在 record.rs 依 scale 處理，
+            // 編碼尺寸以第一幀實際像素為準（S2）。
             show_main(&app);
             let status = start_recording_inner(
                 &app,
                 RecordTarget {
                     monitor_id: Some(pending.monitor_id),
-                    region: Some(region),
+                    region: Some(physical),
+                    scale_factor: pending.scale_factor,
                 },
             )?;
             let _ = app.emit(
@@ -553,27 +897,37 @@ async fn finish_region_select(app: AppHandle, rect: RectInput) -> Result<(), Str
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if result.is_err() {
+        close_overlay(&app_for_error);
+        show_main(&app_for_error);
+    }
+    result
 }
 
 #[tauri::command]
-fn cancel_region_select(app: AppHandle) {
-    *app.state::<AppState>().pending_region.lock().unwrap() = None;
+fn cancel_region_select(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_overlay(&window)?;
+    *lock(&app.state::<AppState>().pending_region) = None;
     close_overlay(&app);
     show_main(&app);
+    Ok(())
 }
 
 #[tauri::command]
 async fn start_recording(
     app: AppHandle,
+    window: WebviewWindow,
     monitor_id: Option<u32>,
 ) -> Result<RecordingStatus, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         start_recording_inner(
             &app,
             RecordTarget {
                 monitor_id,
                 region: None,
+                scale_factor: 0.0,
             },
         )
     })
@@ -582,44 +936,71 @@ async fn start_recording(
 }
 
 #[tauri::command]
-fn pause_recording(state: State<AppState>) -> Result<RecordingStatus, String> {
-    let guard = state.recorder.lock().unwrap();
-    let handle = guard.as_ref().ok_or("目前沒有在錄製")?;
-    handle.set_paused(true);
-    Ok(handle.status())
+fn pause_recording(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
+    require_main(&window)?;
+    let slot = lock(&state.recorder);
+    match &*slot {
+        RecorderSlot::Recording(handle) => {
+            handle.set_paused(true)?;
+            Ok(handle.status())
+        }
+        _ => Err("目前沒有在錄製".into()),
+    }
 }
 
 #[tauri::command]
-fn resume_recording(state: State<AppState>) -> Result<RecordingStatus, String> {
-    let guard = state.recorder.lock().unwrap();
-    let handle = guard.as_ref().ok_or("目前沒有在錄製")?;
-    handle.set_paused(false);
-    Ok(handle.status())
+fn resume_recording(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
+    require_main(&window)?;
+    let slot = lock(&state.recorder);
+    match &*slot {
+        RecorderSlot::Recording(handle) => {
+            handle.set_paused(false)?;
+            Ok(handle.status())
+        }
+        _ => Err("目前沒有在錄製".into()),
+    }
 }
 
 #[tauri::command]
-async fn stop_recording(app: AppHandle) -> Result<String, String> {
+async fn stop_recording(app: AppHandle, window: WebviewWindow) -> Result<String, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || stop_recording_inner(&app))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn recording_status(state: State<AppState>) -> RecordingStatus {
-    match state.recorder.lock().unwrap().as_ref() {
-        Some(handle) => handle.status(),
-        None => RecordingStatus {
+fn recording_status(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
+    require_main(&window)?;
+    let slot = lock(&state.recorder);
+    Ok(match &*slot {
+        RecorderSlot::Recording(handle) => handle.status(),
+        RecorderSlot::Starting => RecordingStatus {
+            recording: true,
+            paused: false,
+            elapsed_secs: 0.0,
+            output_path: None,
+        },
+        _ => RecordingStatus {
             recording: false,
             paused: false,
             elapsed_secs: 0.0,
             output_path: None,
         },
-    }
+    })
 }
 
 #[tauri::command]
-fn ffmpeg_status(app: AppHandle) -> ffmpeg::FfmpegStatus {
-    ffmpeg::status(&settings::load(&app).ffmpeg_path)
+async fn ffmpeg_status(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<ffmpeg::FfmpegStatus, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg::status(&settings::load(&app).ffmpeg_path)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 fn require_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
@@ -628,10 +1009,17 @@ fn require_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-async fn probe_video(app: AppHandle, path: String) -> Result<ffmpeg::VideoInfo, String> {
+async fn probe_video(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<ffmpeg::VideoInfo, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
+        grant_asset_file(&app, &input);
         let ffmpeg_path = require_ffmpeg(&app)?;
-        ffmpeg::probe(&ffmpeg_path, &path)
+        ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -656,20 +1044,35 @@ fn derived_output(input: &str, suffix: &str, ext: &str) -> PathBuf {
 #[tauri::command]
 async fn trim_video(
     app: AppHandle,
+    window: WebviewWindow,
     path: String,
     start_secs: f64,
     end_secs: f64,
     reencode: bool,
 ) -> Result<String, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if end_secs <= start_secs {
-            return Err("終點必須大於起點".into());
-        }
+        util::validate_time_range(start_secs, end_secs, None)?;
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
         let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        if info.duration_secs > 0.0 && start_secs >= info.duration_secs {
+            return Err(format!(
+                "起點 {start_secs:.1} 秒超出影片長度 {:.1} 秒",
+                info.duration_secs
+            ));
+        }
+        let end_secs = if info.duration_secs > 0.0 {
+            end_secs.min(info.duration_secs)
+        } else {
+            end_secs
+        };
+        util::validate_time_range(start_secs, end_secs, None)?;
         let encoder = ffmpeg::encoder_for(&ffmpeg_path);
-        let output = derived_output(&path, "trim", "mp4");
+        let output = derived_output(&input.to_string_lossy(), "trim", "mp4");
+        ffmpeg::ensure_output_differs(&input, &output)?;
         let args = util::trim_args(
-            &path,
+            &input.to_string_lossy(),
             &output.to_string_lossy(),
             start_secs,
             end_secs,
@@ -677,6 +1080,7 @@ async fn trim_video(
             encoder,
         );
         ffmpeg::run(&ffmpeg_path, &args)?;
+        grant_asset_file(&app, &output);
         Ok(output.to_string_lossy().into_owned())
     })
     .await
@@ -686,20 +1090,30 @@ async fn trim_video(
 #[tauri::command]
 async fn export_gif(
     app: AppHandle,
+    window: WebviewWindow,
     path: String,
     start_secs: f64,
     end_secs: f64,
     width: u32,
     fps: u32,
 ) -> Result<String, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if end_secs <= start_secs {
-            return Err("終點必須大於起點".into());
-        }
+        // GIF 時長上限 60 秒
+        util::validate_time_range(start_secs, end_secs, Some(60.0))?;
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
         let ffmpeg_path = require_ffmpeg(&app)?;
-        let output = derived_output(&path, "clip", "gif");
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        if info.duration_secs > 0.0 && start_secs >= info.duration_secs {
+            return Err(format!(
+                "起點 {start_secs:.1} 秒超出影片長度 {:.1} 秒",
+                info.duration_secs
+            ));
+        }
+        let output = derived_output(&input.to_string_lossy(), "clip", "gif");
+        ffmpeg::ensure_output_differs(&input, &output)?;
         let args = util::gif_args(
-            &path,
+            &input.to_string_lossy(),
             &output.to_string_lossy(),
             start_secs,
             end_secs,
@@ -707,6 +1121,7 @@ async fn export_gif(
             fps,
         );
         ffmpeg::run(&ffmpeg_path, &args)?;
+        grant_asset_file(&app, &output);
         Ok(output.to_string_lossy().into_owned())
     })
     .await
@@ -716,25 +1131,39 @@ async fn export_gif(
 #[tauri::command]
 async fn extract_frame(
     app: AppHandle,
+    window: WebviewWindow,
     path: String,
     at_secs: f64,
 ) -> Result<CaptureResult, String> {
+    require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
+        util::validate_time_point(at_secs, None)?;
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
         let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        util::validate_time_point(at_secs, Some(info.duration_secs))?;
         let dir = settings::load(&app).screenshot_dir;
         let output = capture::output_path(&dir, "frame", "png")?;
+        ffmpeg::ensure_output_differs(&input, &output)?;
         let args = vec![
-            "-y".to_string(),
+            "-nostats".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-n".to_string(),
             "-ss".to_string(),
-            format!("{:.3}", at_secs.max(0.0)),
+            format!("{at_secs:.3}"),
             "-i".to_string(),
-            path,
+            input.to_string_lossy().into_owned(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
             "-frames:v".to_string(),
             "1".to_string(),
             output.to_string_lossy().into_owned(),
         ];
         ffmpeg::run(&ffmpeg_path, &args)?;
-        let img = image::open(&output).map_err(|e| e.to_string())?;
+        let img = image::open(&output)
+            .map_err(|_| "擷取單格失敗，該時間點可能沒有畫面".to_string())?;
+        grant_asset_file(&app, &output);
         Ok(CaptureResult {
             path: output.to_string_lossy().into_owned(),
             width: img.width(),
@@ -770,115 +1199,342 @@ fn unique_in_dir(dir: &str, file_name: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn save_image_bytes(app: AppHandle, base64_data: String, suggested_name: String) -> Result<String, String> {
-    // 前端參數名為 base64（JS 物件 key），Tauri 會轉 camelCase 對應
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&base64_data)
-        .map_err(|e| format!("圖片資料解碼失敗：{e}"))?;
-    let dir = settings::load(&app).screenshot_dir;
-    let name = util::sanitize_file_name(&suggested_name);
-    let path = unique_in_dir(&dir, &name)?;
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-fn save_text_file(app: AppHandle, content: String, suggested_name: String) -> Result<String, String> {
-    let dir = settings::load(&app).screenshot_dir;
-    let name = util::sanitize_file_name(&suggested_name);
-    let path = unique_in_dir(&dir, &name)?;
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-fn read_file_base64(path: String) -> Result<String, String> {
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    if metadata.len() > 64 * 1024 * 1024 {
-        return Err("檔案太大（上限 64MB）".into());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-#[tauri::command]
-fn read_text_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn copy_image_file(app: AppHandle, path: String) -> Result<(), String> {
-    copy_image_file_inner(&app, &path)
-}
-
-#[tauri::command]
-fn list_history(app: AppHandle) -> Vec<HistoryItem> {
-    let s = settings::load(&app);
-    let mut items = Vec::new();
-    for dir in [&s.screenshot_dir, &s.video_dir] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let kind = match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" => "image",
-                "gif" => "gif",
-                "mp4" | "mov" | "mkv" | "webm" => "video",
-                "excalidraw" => "scene",
-                _ => continue,
-            };
-            let metadata = entry.metadata().ok();
-            let modified_ms = metadata
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            items.push(HistoryItem {
-                path: path.to_string_lossy().into_owned(),
-                name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                kind: kind.to_string(),
-                size_bytes: metadata.map(|m| m.len()).unwrap_or(0),
-                modified_ms,
-            });
+async fn save_image_bytes(
+    app: AppHandle,
+    window: WebviewWindow,
+    base64_data: String,
+    suggested_name: String,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if base64_data.len() as u64 > MAX_IMAGE_BYTES * 4 / 3 + 1024 {
+            return Err("圖片資料太大（上限 64MB）".into());
         }
-    }
-    items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-    items.truncate(120);
-    items
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&base64_data)
+            .map_err(|e| format!("圖片資料解碼失敗：{e}"))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err("圖片資料太大（上限 64MB）".into());
+        }
+        // 驗證真的是圖片且像素不過大
+        let img = image::load_from_memory(&bytes)
+            .map_err(|_| "圖片資料格式不正確".to_string())?;
+        check_pixel_cap(img.width(), img.height())?;
+        let dir = settings::load(&app).screenshot_dir;
+        let name = util::sanitize_file_name(&suggested_name);
+        if !util::extension_allowed(Path::new(&name), &["png", "jpg", "jpeg", "webp"]) {
+            return Err("圖片檔名副檔名不支援（png/jpg/jpeg/webp）".into());
+        }
+        let path = unique_in_dir(&dir, &name)?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        grant_asset_file(&app, &path);
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn delete_file(app: AppHandle, path: String) -> Result<(), String> {
-    // 只允許刪除截圖/錄影目錄內的檔案，避免誤刪系統檔
-    let s = settings::load(&app);
-    let target = Path::new(&path);
-    let allowed = [&s.screenshot_dir, &s.video_dir].iter().any(|dir| {
-        target
-            .parent()
-            .map(|p| p == Path::new(dir.as_str()))
-            .unwrap_or(false)
-    });
-    if !allowed {
-        return Err("只能刪除 ScreenCutA 儲存目錄內的檔案".into());
+async fn save_text_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    content: String,
+    suggested_name: String,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() as u64 > MAX_TEXT_BYTES {
+            return Err("文字內容太大（上限 16MB）".into());
+        }
+        let dir = settings::load(&app).screenshot_dir;
+        let name = util::sanitize_file_name(&suggested_name);
+        if !util::extension_allowed(Path::new(&name), &["excalidraw", "json", "txt"]) {
+            return Err("文字檔名副檔名不支援（excalidraw/json/txt）".into());
+        }
+        let path = unique_in_dir(&dir, &name)?;
+        std::fs::write(&path, content).map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_file_base64(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = validate_read_path(&path, IMAGE_EXTS, MAX_IMAGE_BYTES)?;
+        grant_asset_file(&app, &canonical);
+        let bytes = std::fs::read(&canonical).map_err(|e| e.to_string())?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_text_file(window: WebviewWindow, path: String) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = validate_read_path(
+            &path,
+            &["excalidraw", "json", "txt"],
+            MAX_TEXT_BYTES,
+        )?;
+        std::fs::read_to_string(&canonical).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_image_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<(), String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || copy_image_file_inner(&app, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 前端傳 base64 PNG 直接寫剪貼簿，不落檔。
+#[tauri::command]
+async fn copy_image_base64(
+    app: AppHandle,
+    window: WebviewWindow,
+    data: String,
+) -> Result<(), String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if data.len() as u64 > MAX_IMAGE_BYTES * 4 / 3 + 1024 {
+            return Err("圖片資料太大（上限 64MB）".into());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&data)
+            .map_err(|e| format!("圖片資料解碼失敗：{e}"))?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|_| "圖片資料格式不正確".to_string())?;
+        write_rgba_to_clipboard(&app, img.to_rgba8())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn thumb_cache_key(path: &Path, modified_ms: i64, size_bytes: u64) -> String {
+    // FNV-1a：路徑+修改時間+大小，檔案變更後縮圖自動失效
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let seed = format!("{}|{modified_ms}|{size_bytes}", path.to_string_lossy());
+    for b in seed.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    std::fs::remove_file(target).map_err(|e| e.to_string())
+    format!("{hash:016x}")
+}
+
+/// 產生/取得歷史縮圖（app cache/thumbs）。失敗回 None，前端 fallback 原圖。
+fn ensure_thumbnail(
+    app: &AppHandle,
+    path: &Path,
+    kind: &str,
+    modified_ms: i64,
+    size_bytes: u64,
+    ffmpeg_configured: &str,
+) -> Option<String> {
+    let cache_dir = app.path().app_cache_dir().ok()?.join("thumbs");
+    std::fs::create_dir_all(&cache_dir).ok()?;
+    let thumb = cache_dir.join(format!(
+        "{}.jpg",
+        thumb_cache_key(path, modified_ms, size_bytes)
+    ));
+    if thumb.is_file() {
+        return Some(thumb.to_string_lossy().into_owned());
+    }
+    let ok = match kind {
+        "image" | "gif" => image::open(path)
+            .map(|img| {
+                img.thumbnail(320, 320)
+                    .to_rgb8()
+                    .save(&thumb)
+                    .is_ok()
+            })
+            .unwrap_or(false),
+        "video" => match ffmpeg::find_ffmpeg(ffmpeg_configured) {
+            Some(ffmpeg_path) => {
+                // 先試 0.5 秒，太短的影片 fallback 0 秒
+                let mut done = false;
+                for at in ["0.500", "0.000"] {
+                let args = vec![
+                    "-nostats".to_string(),
+                    "-loglevel".to_string(),
+                    "error".to_string(),
+                    "-n".to_string(),
+                    "-ss".to_string(),
+                    at.to_string(),
+                    "-i".to_string(),
+                    path.to_string_lossy().into_owned(),
+                    "-map".to_string(),
+                    "0:v:0".to_string(),
+                    "-frames:v".to_string(),
+                    "1".to_string(),
+                    "-vf".to_string(),
+                    "scale=320:-2".to_string(),
+                    thumb.to_string_lossy().into_owned(),
+                ];
+                if ffmpeg::run(&ffmpeg_path, &args).is_ok() && thumb.is_file() {
+                    done = true;
+                    break;
+                }
+                }
+                done
+            }
+            None => false,
+        },
+        _ => false,
+    };
+    if ok {
+        Some(thumb.to_string_lossy().into_owned())
+    } else {
+        let _ = std::fs::remove_file(&thumb);
+        None
+    }
+}
+
+#[tauri::command]
+async fn list_history(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<HistoryItem>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = settings::load(&app);
+        grant_asset_scope(&app, &s);
+        // 錄製中的檔案不進歷史清單
+        let recording_path: Option<PathBuf> = {
+            let state = app.state::<AppState>();
+            let slot = lock(&state.recorder);
+            match &*slot {
+                RecorderSlot::Recording(h) => Some(h.output_path().clone()),
+                _ => None,
+            }
+        };
+        let mut items = Vec::new();
+        for dir in [&s.screenshot_dir, &s.video_dir] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if recording_path.as_ref() == Some(&path) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let kind = match ext.as_str() {
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" => "image",
+                    "gif" => "gif",
+                    "mp4" | "mov" | "mkv" | "webm" => "video",
+                    "excalidraw" => "scene",
+                    _ => continue,
+                };
+                let metadata = entry.metadata().ok();
+                let modified_ms = metadata
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+                items.push(HistoryItem {
+                    path: path.to_string_lossy().into_owned(),
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    kind: kind.to_string(),
+                    size_bytes,
+                    modified_ms,
+                    thumb_path: None,
+                });
+            }
+        }
+        items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+        items.truncate(120);
+        // 只為顯示範圍內的項目產生縮圖快取
+        for item in &mut items {
+            item.thumb_path = ensure_thumbnail(
+                &app,
+                Path::new(&item.path),
+                &item.kind,
+                item.modified_ms,
+                item.size_bytes,
+                &s.ffmpeg_path,
+            );
+        }
+        items
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<(), String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = settings::load(&app);
+        // canonicalize 比對：擋 ../ 與 symlink 指向目錄外
+        let target = std::fs::canonicalize(&path)
+            .map_err(|_| format!("檔案不存在：{path}"))?;
+        if !target.is_file() {
+            return Err("只能刪除檔案".into());
+        }
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("不刪除符號連結".into());
+        }
+        if !util::extension_allowed(
+            &target,
+            &["png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "mov", "mkv", "webm", "excalidraw"],
+        ) {
+            return Err("此檔案類型不允許刪除".into());
+        }
+        let allowed = [&s.screenshot_dir, &s.video_dir].iter().any(|dir| {
+            std::fs::canonicalize(dir)
+                .map(|root| target.parent() == Some(root.as_path()))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err("只能刪除 ScreenCutA 儲存目錄內的檔案".into());
+        }
+        std::fs::remove_file(&target).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // single-instance 必須最先註冊；第二個實例只喚醒既有視窗
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -886,19 +1542,56 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            if let Err(e) = setup_tray(&handle) {
-                eprintln!("[ScreenCutA] 系統托盤建立失敗：{e}");
+            let settings = settings::load(&handle);
+            grant_asset_scope(&handle, &settings);
+            match setup_tray(&handle) {
+                Ok(()) => {
+                    handle
+                        .state::<AppState>()
+                        .tray_ok
+                        .store(true, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    eprintln!("[ScreenCutA] 系統托盤建立失敗：{e}");
+                    emit_app_error(&handle, format!("系統托盤建立失敗：{e}"));
+                }
             }
-            register_hotkeys(&handle);
+            if let Err(e) = register_hotkeys(&handle, &settings) {
+                eprintln!("[ScreenCutA] 快捷鍵註冊失敗：{e}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 主視窗關閉時縮到托盤（托盤選單可真正結束）
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            let app = window.app_handle();
+            match window.label() {
+                "main" => {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if app.state::<AppState>().tray_ok.load(Ordering::SeqCst) {
+                            // 有托盤：縮到托盤（托盤選單可真正結束）
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else {
+                            // 無托盤：正常關閉，但先停止錄製收尾再結束
+                            api.prevent_close();
+                            quit_app(app);
+                        }
+                    }
                 }
+                "overlay" => {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        let state = app.state::<AppState>();
+                        let suppress = state.overlay_suppress_cleanup.load(Ordering::SeqCst);
+                        if suppress > 0 {
+                            state
+                                .overlay_suppress_cleanup
+                                .store(suppress - 1, Ordering::SeqCst);
+                        } else if lock(&state.pending_region).take().is_some() {
+                            // overlay 被外部關閉（Alt+F4 等）：清理並恢復主視窗
+                            show_main(app);
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -928,6 +1621,7 @@ pub fn run() {
             read_file_base64,
             read_text_file,
             copy_image_file,
+            copy_image_base64,
             list_history,
             delete_file,
         ])
@@ -938,7 +1632,8 @@ pub fn run() {
 /// CLI 自我測試（不開 GUI）：`screencuta --self-test <輸出目錄>`
 /// 依序做全螢幕截圖、3 秒錄影、trim、GIF、擷取單格，輸出 JSON 結果。
 /// 供開發驗證與未來 CI 使用；產出檔案由呼叫端自行清理。
-pub fn cli_self_test(out_dir: &str) -> i32 {
+#[cfg(debug_assertions)]
+pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
     let run = || -> Result<serde_json::Value, String> {
         std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let shot = capture::capture_fullscreen(None, 0, out_dir)?;
@@ -947,13 +1642,25 @@ pub fn cli_self_test(out_dir: &str) -> i32 {
         let encoder = ffmpeg::encoder_for(&ffmpeg_path);
 
         let handle = record::start_recording(
-            RecordTarget { monitor_id: None, region: None },
+            RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
             24,
             out_dir,
             "",
             |_, _| {},
+            |_| {},
         )?;
-        std::thread::sleep(Duration::from_secs(3));
+        let wall_start = std::time::Instant::now();
+        if pause_secs > 0 && record_secs >= 2 {
+            // 真暫停驗證：錄一半、暫停、再錄一半，影片時長應約等於 record_secs
+            std::thread::sleep(Duration::from_secs(record_secs / 2));
+            handle.set_paused(true)?;
+            std::thread::sleep(Duration::from_secs(pause_secs));
+            handle.set_paused(false)?;
+            std::thread::sleep(Duration::from_secs(record_secs - record_secs / 2));
+        } else {
+            std::thread::sleep(Duration::from_secs(record_secs));
+        }
+        let wall_secs = wall_start.elapsed().as_secs_f64();
         let video_path = handle.stop()?.to_string_lossy().into_owned();
         let info = ffmpeg::probe(&ffmpeg_path, &video_path)?;
 
@@ -974,11 +1681,16 @@ pub fn cli_self_test(out_dir: &str) -> i32 {
         ffmpeg::run(
             &ffmpeg_path,
             &vec![
-                "-y".into(),
+                "-nostats".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-n".into(),
                 "-ss".into(),
                 "1.000".into(),
                 "-i".into(),
                 video_path.clone(),
+                "-map".into(),
+                "0:v:0".into(),
                 "-frames:v".into(),
                 "1".into(),
                 frame_out.to_string_lossy().into_owned(),
@@ -993,6 +1705,9 @@ pub fn cli_self_test(out_dir: &str) -> i32 {
             "gif": { "path": gif_out.to_string_lossy(), "sizeBytes": size(&gif_out.to_string_lossy()) },
             "frame": { "path": frame_out.to_string_lossy(), "sizeBytes": size(&frame_out.to_string_lossy()) },
             "encoder": encoder,
+            "recordSecs": record_secs,
+            "pauseSecs": pause_secs,
+            "wallSecs": wall_secs,
         }))
     };
     match run() {
@@ -1004,5 +1719,47 @@ pub fn cli_self_test(out_dir: &str) -> i32 {
             eprintln!("self-test failed: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_path_guard() {
+        assert!(is_sensitive_path(Path::new("/etc/passwd.png")));
+        assert!(is_sensitive_path(Path::new("C:\\Windows\\x.png")));
+        assert!(is_sensitive_path(Path::new("/home/u/.ssh/id.png")));
+        assert!(!is_sensitive_path(Path::new("/home/u/Pictures/a.png")));
+    }
+
+    #[test]
+    fn validate_read_path_whitelist_and_size() {
+        let dir = std::env::temp_dir().join(format!("screencuta-lib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("a.png");
+        std::fs::write(&img, b"12345").unwrap();
+        assert!(validate_read_path(&img.to_string_lossy(), IMAGE_EXTS, 1024).is_ok());
+        assert!(validate_read_path(&img.to_string_lossy(), IMAGE_EXTS, 4).is_err());
+        assert!(validate_read_path(&img.to_string_lossy(), &["excalidraw"], 1024).is_err());
+        assert!(validate_read_path("https://example.com/a.png", IMAGE_EXTS, 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delay_cap_and_pixel_cap() {
+        assert!(validate_delay(60).is_ok());
+        assert!(validate_delay(61).is_err());
+        assert!(check_pixel_cap(8000, 8000).is_ok());
+        assert!(check_pixel_cap(10000, 10000).is_err());
+    }
+
+    #[test]
+    fn recorder_slot_phases() {
+        assert_eq!(RecorderSlot::Idle.phase(), util::RecorderPhase::Idle);
+        assert_eq!(RecorderSlot::Starting.phase(), util::RecorderPhase::Starting);
+        assert_eq!(RecorderSlot::Stopping.phase(), util::RecorderPhase::Stopping);
+        assert!(!RecorderSlot::Starting.phase().can_start());
     }
 }
