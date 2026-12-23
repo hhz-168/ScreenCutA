@@ -22,6 +22,12 @@ interface BaseAnnotation {
   color: string;
   strokeWidth: number;
   opacity: number;
+  /** 圖層自訂名稱（選填；未設定時圖層面板以 annotationSummary 顯示）。 */
+  name?: string;
+  /** 是否顯示；隱藏的標註不匯出。舊專案檔缺此欄位時視為 true。 */
+  visible: boolean;
+  /** 是否鎖定（不可選取/移動，由 UI 強制）。舊專案檔缺此欄位時視為 false。 */
+  locked: boolean;
 }
 
 export interface BoxAnnotation extends BaseAnnotation {
@@ -42,6 +48,12 @@ export interface TextAnnotation extends BaseAnnotation {
   x: number; y: number; width: number; height: number;
   text: string;
   fontSize: number;
+  /** outline = 白色描邊文字；torn = 手撕紙片底。舊專案檔缺此欄位時視為 outline。 */
+  style: "outline" | "torn";
+  /** 手撕紙片顏色（#rrggbb）。 */
+  paperColor: string;
+  /** 手撕紙鋸齒種子（deterministic，同 seed 同形狀）。 */
+  seed: number;
 }
 export interface StepAnnotation extends BaseAnnotation {
   kind: "step";
@@ -227,6 +239,177 @@ export function estimateTextSize(text: string, fontSize: number): { width: numbe
   return { width: Math.ceil(width + 8), height: Math.ceil(lines.length * fontSize * 1.25 + 6) };
 }
 
+/**
+ * 圖層排序：陣列尾端 = 最上層。
+ * up = 往上層移一位、down = 往下層移一位、front = 移到尾端、back = 移到開頭。
+ * 找不到 id 時回原陣列副本（不 mutate 輸入）。
+ */
+export function moveLayerOrder(
+  items: readonly Annotation[],
+  id: string,
+  dir: "front" | "back" | "up" | "down",
+): Annotation[] {
+  const result = [...items];
+  const index = result.findIndex((a) => a.id === id);
+  if (index < 0) return result;
+  const [item] = result.splice(index, 1);
+  switch (dir) {
+    case "front":
+      result.push(item);
+      break;
+    case "back":
+      result.unshift(item);
+      break;
+    case "up":
+      result.splice(Math.min(index + 1, result.length), 0, item);
+      break;
+    case "down":
+      result.splice(Math.max(index - 1, 0), 0, item);
+      break;
+  }
+  return result;
+}
+
+/**
+ * 圖層面板拖曳排序：把 fromId 移到 toId 的陣列位置之前（placeAfter=false）
+ * 或之後（placeAfter=true）。找不到任一 id 或兩者相同時回原陣列副本。
+ */
+export function reorderAnnotations(
+  items: readonly Annotation[],
+  fromId: string,
+  toId: string,
+  placeAfter: boolean,
+): Annotation[] {
+  const result = [...items];
+  if (fromId === toId) return result;
+  const fromIndex = result.findIndex((a) => a.id === fromId);
+  if (fromIndex < 0 || !result.some((a) => a.id === toId)) return result;
+  const [item] = result.splice(fromIndex, 1);
+  const toIndex = result.findIndex((a) => a.id === toId);
+  result.splice(placeAfter ? toIndex + 1 : toIndex, 0, item);
+  return result;
+}
+
+/** 只保留可見標註（visible 缺省視為可見）。 */
+export function visibleAnnotations(items: readonly Annotation[]): Annotation[] {
+  return items.filter((a) => a.visible !== false);
+}
+
+/** 圖層面板的預設顯示名稱：text 取首行前 24 字、step 為 `#value`、其他為 kind。 */
+export function annotationSummary(a: Annotation): string {
+  switch (a.kind) {
+    case "text":
+      return a.text.split("\n")[0].slice(0, 24);
+    case "step":
+      return `#${a.value}`;
+    default:
+      return a.kind;
+  }
+}
+
+/** mulberry32 PRNG：同 seed 同序列，供手撕紙鋸齒 deterministic 產生。 */
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * 手撕紙片的鋸齒閉合路徑（SVG path d）。
+ * 種子固定 deterministic（同 seed 同結果）；所有點都在 bounds 內，
+ * 鋸齒深度約 min(9, min(w,h)*0.08)。
+ */
+export function tornPaperPath(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  seed: number,
+): string {
+  const w = Math.max(0, width);
+  const h = Math.max(0, height);
+  const depth = Math.min(9, Math.min(w, h) * 0.08);
+  const rand = mulberry32(Math.round(seed) || 0);
+  const inset = () => depth * (0.25 + rand() * 0.75);
+  const segmentsX = Math.max(2, Math.min(32, Math.round(w / 22)));
+  const segmentsY = Math.max(2, Math.min(32, Math.round(h / 22)));
+  const points: Point[] = [];
+  // 上邊：左 → 右
+  for (let i = 0; i <= segmentsX; i++) {
+    const px = i === 0 ? x + inset() : i === segmentsX ? x + w - inset() : x + (w * i) / segmentsX;
+    points.push({ x: px, y: y + inset() });
+  }
+  // 右邊：上 → 下（不重複右上角）
+  for (let i = 1; i <= segmentsY; i++) {
+    const py = i === segmentsY ? y + h - inset() : y + (h * i) / segmentsY;
+    points.push({ x: x + w - inset(), y: py });
+  }
+  // 下邊：右 → 左（不重複右下角）
+  for (let i = 1; i <= segmentsX; i++) {
+    const px = i === segmentsX ? x + inset() : x + w - (w * i) / segmentsX;
+    points.push({ x: px, y: y + h - inset() });
+  }
+  // 左邊：下 → 上（不重複左下角與左上角）
+  for (let i = 1; i < segmentsY; i++) {
+    points.push({ x: x + inset(), y: y + h - (h * i) / segmentsY });
+  }
+  const d = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${num(p.x)} ${num(p.y)}`)
+    .join(" ");
+  return `${d} Z`;
+}
+
+/**
+ * 依 estimateTextSize 相同的字寬估計換行（CJK = fontSize、其他 = 0.58*fontSize）。
+ * 保留顯式換行；優先在空白處斷行，超長單字硬切；空字串回 [""]。
+ */
+export function wrapTextLines(text: string, fontSize: number, maxWidth: number): string[] {
+  if (text === "") return [""];
+  const limit = Math.max(1, maxWidth);
+  const charWidth = (ch: string) => (ch.charCodeAt(0) > 255 ? fontSize : fontSize * 0.58);
+  const lines: string[] = [];
+  for (const segment of text.split("\n")) {
+    if (segment === "") {
+      lines.push("");
+      continue;
+    }
+    let rest = [...segment];
+    while (rest.length > 0) {
+      // 能放進 maxWidth 的最長前綴（至少 1 字，超長單字由此硬切）
+      let fit = 0;
+      let width = 0;
+      while (fit < rest.length && (fit === 0 || width + charWidth(rest[fit]) <= limit)) {
+        width += charWidth(rest[fit]);
+        fit += 1;
+      }
+      if (fit >= rest.length) {
+        lines.push(rest.join(""));
+        break;
+      }
+      if (rest[fit] === " ") {
+        lines.push(rest.slice(0, fit).join(""));
+        rest = rest.slice(fit + 1);
+        continue;
+      }
+      const lastSpace = rest.slice(0, fit).lastIndexOf(" ");
+      if (lastSpace > 0) {
+        lines.push(rest.slice(0, lastSpace).join(""));
+        rest = rest.slice(lastSpace + 1);
+        while (rest[0] === " ") rest = rest.slice(1);
+      } else {
+        lines.push(rest.slice(0, fit).join(""));
+        rest = rest.slice(fit);
+      }
+    }
+  }
+  return lines.length ? lines : [""];
+}
+
 /** 馬賽克縮小後尺寸：每 blockSize px 一格，至少 1 格。 */
 export function mosaicGrid(width: number, height: number, blockSize: number): { cols: number; rows: number } {
   const block = Math.max(2, Math.round(blockSize) || 12);
@@ -272,8 +455,8 @@ function finite(v: unknown, fallback = 0): number {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? clampNumber(n, -100000, 100000, fallback) : fallback;
 }
-function validColor(v: unknown): string {
-  return typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : "#e11d48";
+function validColor(v: unknown, fallback = "#e11d48"): string {
+  return typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
 }
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 
@@ -285,6 +468,9 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
     color: validColor(r.color),
     strokeWidth: clampNumber(r.strokeWidth, 1, 64, 4),
     opacity: clampNumber(r.opacity, 0.05, 1, 1),
+    name: typeof r.name === "string" ? r.name.slice(0, 80) : undefined,
+    visible: r.visible !== false,
+    locked: r.locked === true,
   };
   switch (r.kind) {
     case "rect": case "ellipse":
@@ -312,7 +498,10 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
       const size = estimateTextSize(text, fontSize);
       return { ...base, kind: "text", x: finite(r.x), y: finite(r.y),
         width: clampNumber(r.width, 10, MAX_IMAGE_DIMENSION, size.width),
-        height: clampNumber(r.height, 10, MAX_IMAGE_DIMENSION, size.height), text, fontSize };
+        height: clampNumber(r.height, 10, MAX_IMAGE_DIMENSION, size.height), text, fontSize,
+        style: r.style === "torn" ? "torn" : "outline",
+        paperColor: validColor(r.paperColor, "#fef3c7"),
+        seed: Math.round(clampNumber(r.seed, 0, 2 ** 31, 0)) };
     }
     case "step": {
       const radius = clampNumber(r.radius, 8, 512, 18);
@@ -362,6 +551,50 @@ export function parseProject(text: string): ProjectFile {
   return { format: "screencuta-project", version: 1, width, height, baseImage: r.baseImage, annotations };
 }
 
+/**
+ * Sidecar 標註檔：與截圖同目錄的伴隨檔（shot.png.screencut.json），
+ * 只存標註與底圖尺寸，不內嵌底圖。
+ */
+export interface SidecarFile {
+  format: "screencuta-sidecar";
+  version: 1;
+  width: number;
+  height: number;
+  annotations: Annotation[];
+}
+
+export function serializeSidecar(s: Omit<SidecarFile, "format" | "version">): string {
+  return JSON.stringify({
+    format: "screencuta-sidecar",
+    version: 1,
+    width: s.width,
+    height: s.height,
+    annotations: s.annotations,
+  });
+}
+
+export function parseSidecar(text: string): SidecarFile {
+  if (text.length > 96_000_000) throw new Error("標註檔太大");
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error("標註檔不是有效的 JSON"); }
+  if (!raw || typeof raw !== "object") throw new Error("標註檔格式不正確");
+  const r = raw as Record<string, unknown>;
+  if (r.format !== "screencuta-sidecar" || r.version !== 1) {
+    throw new Error("不是 ScreenCutA 標註檔（sidecar）");
+  }
+  const width = typeof r.width === "number" ? Math.round(r.width) : 0;
+  const height = typeof r.height === "number" ? Math.round(r.height) : 0;
+  if (width < 1 || height < 1 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) throw new Error("標註檔圖片尺寸不合法");
+  if (!Array.isArray(r.annotations) || r.annotations.length > MAX_ANNOTATIONS) {
+    throw new Error("標註檔標註數量不合法");
+  }
+  const budget = { left: MAX_TOTAL_POINTS };
+  const annotations = r.annotations
+    .map((a) => sanitizeAnnotation(a, budget))
+    .filter((a): a is Annotation => a !== null);
+  return { format: "screencuta-sidecar", version: 1, width, height, annotations };
+}
+
 function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -395,6 +628,16 @@ function annotationSvg(a: Annotation): string {
       return `<path d="${d}" fill="none" stroke="${a.color}" stroke-width="${num(a.strokeWidth)}" stroke-linecap="round" stroke-linejoin="round" ${common}/>`;
     }
     case "text": {
+      if (a.style === "torn") {
+        const paperColor = validColor(a.paperColor, "#fef3c7");
+        const seed = Number.isFinite(a.seed) ? a.seed : 0;
+        const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed);
+        const paper = tornPaperPath(a.x, a.y, a.width, a.height, seed);
+        const lines = wrapTextLines(a.text, a.fontSize, Math.max(10, a.width - 28));
+        const tspans = lines.map((line, i) =>
+          `<tspan x="${num(a.x + 14)}" dy="${i === 0 ? num(a.fontSize + 10) : num(a.fontSize * 1.25)}">${esc(line) || " "}</tspan>`).join("");
+        return `<g ${common}><path d="${shadow}" fill="rgba(0,0,0,0.25)"/><path d="${paper}" fill="${paperColor}"/><text x="${num(a.x + 14)}" y="${num(a.y)}" font-family="'Segoe UI','Microsoft JhengHei','PingFang TC','Noto Sans TC',sans-serif" font-size="${num(a.fontSize)}" font-weight="700" fill="${a.color}">${tspans}</text></g>`;
+      }
       const lines = a.text.split("\n");
       const tspans = lines.map((line, i) =>
         `<tspan x="${num(a.x + 4)}" dy="${i === 0 ? num(a.fontSize) : num(a.fontSize * 1.25)}">${esc(line) || " "}</tspan>`).join("");
@@ -409,8 +652,8 @@ function annotationSvg(a: Annotation): string {
   }
 }
 
-/** 匯出用完整 SVG：viewBox 恰為截圖像素，超出底圖的標註由 viewport 裁切。 */
+/** 匯出用完整 SVG：viewBox 恰為截圖像素，超出底圖的標註由 viewport 裁切；隱藏標註不匯出。 */
 export function buildExportSvg(p: ProjectFile): string {
-  const body = p.annotations.map(annotationSvg).join("");
+  const body = visibleAnnotations(p.annotations).map(annotationSvg).join("");
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${p.width}" height="${p.height}" viewBox="0 0 ${p.width} ${p.height}"><rect width="${p.width}" height="${p.height}" fill="#ffffff"/><image x="0" y="0" width="${p.width}" height="${p.height}" preserveAspectRatio="none" href="${p.baseImage}"/>${body}</svg>`;
 }

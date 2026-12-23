@@ -37,6 +37,8 @@
     RefreshCw,
     CircleAlert,
     Timer,
+    X,
+    Images,
   } from "@lucide/svelte";
 
   type View = "home" | "editor" | "trim" | "history" | "settings";
@@ -53,9 +55,12 @@
   let toast = $state<{ msg: string; error: boolean } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  let editorImage = $state<string | null>(null);
+  // MinorTool 分頁作法：截圖縮圖分頁（新截圖插最前）、每分頁獨立編輯狀態
+  let tabs = $state<HistoryItem[]>([]);
+  let activeTabPath = $state<string | null>(null);
+  let openedTabs = $state<string[]>([]);
   let editorScene = $state<string | null>(null);
-  let editorKey = $state(0);
+  let sceneKey = $state(0);
   let trimVideo = $state<string | null>(null);
   let trimKey = $state(0);
 
@@ -99,44 +104,113 @@
     document.documentElement.dataset.theme = th;
   }
 
-  type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string };
+  type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string; select?: boolean };
+
+  function tabItemFor(path: string): HistoryItem {
+    return {
+      path,
+      name: path.split(/[\\/]/).pop() ?? path,
+      kind: "image",
+      sizeBytes: 0,
+      modifiedMs: Date.now(),
+      thumbPath: null,
+    };
+  }
+
+  /** MinorTool AddTab：同檔去重移到最前，新分頁插最前。 */
+  function upsertTab(path: string, item?: HistoryItem) {
+    const existing = tabs.find((t) => t.path === path);
+    tabs = [item ?? existing ?? tabItemFor(path), ...tabs.filter((t) => t.path !== path)];
+  }
+
+  function selectTab(path: string) {
+    editorScene = null;
+    activeTabPath = path;
+    if (!openedTabs.includes(path)) {
+      openedTabs = [...openedTabs, path];
+      // 開過的分頁保留編輯狀態；超過 10 個卸載最舊的非作用中分頁（標註已 autosave sidecar）
+      while (openedTabs.length > 10) {
+        const drop = openedTabs.find((p) => p !== path);
+        if (!drop) break;
+        openedTabs = openedTabs.filter((p) => p !== drop);
+      }
+    }
+    view = "editor";
+  }
+
+  async function loadTabs() {
+    try {
+      const fresh = await api.listScreenshotTabs();
+      const freshPaths = new Set(fresh.map((t) => t.path));
+      // 合併：新檔插最前、既有順序保留、已刪檔移除（開啟中的外部圖片保留）
+      const kept = tabs.filter(
+        (t) => freshPaths.has(t.path) || openedTabs.includes(t.path) || t.path === activeTabPath,
+      );
+      const keptPaths = new Set(kept.map((t) => t.path));
+      const added = fresh.filter((t) => !keptPaths.has(t.path));
+      const freshByPath = new Map(fresh.map((t) => [t.path, t]));
+      tabs = [...added, ...kept.map((t) => freshByPath.get(t.path) ?? t)];
+      if (!activeTabPath && tabs.length) activeTabPath = tabs[0].path;
+    } catch {
+      /* 分頁載入失敗不擋其他功能 */
+    }
+  }
+
+  function removeTabLocal(path: string) {
+    tabs = tabs.filter((t) => t.path !== path);
+    openedTabs = openedTabs.filter((p) => p !== path);
+    if (activeTabPath === path) {
+      activeTabPath = tabs[0]?.path ?? null;
+      if (activeTabPath && view === "editor" && !editorScene) selectTab(activeTabPath);
+    }
+  }
+
+  async function deleteTab(item: HistoryItem) {
+    if (!confirm(fmt($t.history.confirmDelete, { name: item.name }))) return;
+    try {
+      await api.deleteFile(item.path); // 後端一併刪 sidecar 標註
+      removeTabLocal(item.path);
+      await refreshHistory();
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  }
 
   /**
-   * 開啟新內容前的未存保護：
-   * - 完成事件（截圖/錄影）有未存標註/剪輯時不強制打斷，排隊成 pendingOpen 橫幅讓使用者選；
-   * - 手動開啟（歷史/檔案對話框/擷取畫面）有未存內容時先 confirm。
-   * 回傳是否已開啟。
+   * 開啟新內容前的未存保護：分頁標註 autosave 不遺失；
+   * 完成事件在剪輯未存時排隊，專案檔未存時手動開啟先 confirm。
    */
   function guardOpen(kind: "editor" | "scene" | "trim", path: string, opts: OpenOpts): boolean {
     if (opts.force) return true;
-    // 目標元件有未存內容（開啟會重掛載遺失）或完成事件會切離目前工作 view
-    const targetDirty = kind === "trim" ? trimDirty : editorDirty;
-    const currentWorkDirty =
-      (view === "editor" && editorDirty) || (view === "trim" && trimDirty);
-    if (!targetDirty && !(opts.fromCompletion && currentWorkDirty)) return true;
-    if (opts.fromCompletion) {
+    if (opts.fromCompletion && view === "trim" && trimDirty) {
       pendingOpen = { kind, path, message: opts.completionMessage ?? $t.home.pendingCapture };
       showToast(opts.completionMessage ?? $t.home.pendingCapture);
       return false;
     }
-    const msg = kind === "trim" ? $t.trim.discardConfirm : $t.editor.discardConfirm;
-    return confirm(msg);
+    if (kind === "scene" && editorScene && editorDirty) {
+      return confirm($t.editor.discardConfirm);
+    }
+    if (kind === "trim" && trimDirty && trimVideo !== path) {
+      if (opts.fromCompletion) return true;
+      return confirm($t.trim.discardConfirm);
+    }
+    return true;
   }
 
   function openInEditor(path: string, opts: OpenOpts = {}): boolean {
-    if (!guardOpen("editor", path, opts)) return false;
-    editorImage = path;
-    editorScene = null;
-    editorKey++;
-    view = "editor";
+    if (!guardOpen("editor", path, opts)) {
+      upsertTab(path); // 不切換也先建分頁，之後可從分頁列開啟
+      return false;
+    }
+    upsertTab(path);
+    if (opts.select !== false) selectTab(path);
     return true;
   }
 
   function openSceneInEditor(path: string, opts: OpenOpts = {}): boolean {
     if (!guardOpen("scene", path, opts)) return false;
     editorScene = path;
-    editorImage = null;
-    editorKey++;
+    sceneKey++;
     view = "editor";
     return true;
   }
@@ -168,10 +242,12 @@
         completionMessage: $t.home.pendingCapture,
       });
     } else {
-      // 不強制切 view 打斷標註/剪輯中工作（keep-alive 下切換雖不遺失，仍不打斷）
+      // 新截圖仍建分頁插最前，但不切換打斷目前工作
+      upsertTab(result.path);
       showToast(result.path);
     }
     refreshHistory();
+    void loadTabs();
   }
 
   function handleRecordingDone(path: string) {
@@ -220,6 +296,7 @@
     }
     await refreshFfmpeg();
     await refreshHistory();
+    await loadTabs();
     const launch = await api.getLaunchTarget().catch(() => null);
     if (launch?.kind === "image") openInEditor(launch.path);
     else if (launch?.kind === "scene") openSceneInEditor(launch.path);
@@ -426,6 +503,7 @@
     if (!confirm(fmt($t.history.confirmDelete, { name: item.name }))) return;
     try {
       await api.deleteFile(item.path);
+      removeTabLocal(item.path);
       await refreshHistory();
     } catch (e) {
       showToast(String(e), true);
@@ -463,7 +541,12 @@
           aria-current={view === item.id ? "page" : undefined}
           onclick={() => {
             view = item.id;
-            if (item.id === "history") refreshHistory();
+            if (item.id === "history") { refreshHistory(); void loadTabs(); }
+            if (item.id === "editor") {
+              void loadTabs();
+              if (!editorScene && activeTabPath) selectTab(activeTabPath);
+              else if (!editorScene && tabs.length) selectTab(tabs[0].path);
+            }
           }}
         >
           <item.icon size={18} />
@@ -576,20 +659,73 @@
       </div>
     {/if}
 
-    <!-- keep-alive：切 view 只隱藏不卸載，未存標註/剪輯點不遺失 -->
-    <div class={["keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
-      {#key editorKey}
-        <Editor
-          imagePath={editorImage}
-          scenePath={editorScene}
-          theme={effectiveTheme}
-          active={view === "editor"}
-          onToast={showToast}
-          onOpenImage={(path) => openInEditor(path)}
-          onOpenScene={(path) => openSceneInEditor(path)}
-          onDirtyChange={(d) => (editorDirty = d)}
-        />
-      {/key}
+    <!-- MinorTool 分頁：縮圖分頁列＋每分頁獨立 Editor（開啟過的保留狀態） -->
+    <div class={["keepalive editor-keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
+      <div class="tab-strip" role="tablist" aria-label={$t.history.screenshots}>
+        {#each tabs as item (item.path)}
+          <div
+            class={["tab-item", !editorScene && activeTabPath === item.path && "active"]}
+            role="tab"
+            tabindex="0"
+            aria-selected={!editorScene && activeTabPath === item.path}
+            title="{item.name} · {new Date(item.modifiedMs).toLocaleString()}"
+            onclick={() => selectTab(item.path)}
+            onkeydown={(e) => { if (e.key === "Enter") selectTab(item.path); }}
+          >
+            <img src={thumbSrc(item)} alt="" loading="lazy" onerror={(e) => onThumbError(e, item)} />
+            <span class="tab-name">{item.name}</span>
+            <button
+              class="tab-close"
+              title={$t.editor.tabDelete}
+              aria-label={$t.editor.tabDelete}
+              onclick={(e) => { e.stopPropagation(); void deleteTab(item); }}
+            ><X size={13} /></button>
+          </div>
+        {/each}
+        {#if tabs.length === 0}
+          <span class="muted small tab-empty">{$t.editor.tabsEmpty}</span>
+        {/if}
+      </div>
+      {#if editorScene}
+        <div class="tab-editor">
+          {#key sceneKey}
+            <Editor
+              scenePath={editorScene}
+              theme={effectiveTheme}
+              active={view === "editor"}
+              onToast={showToast}
+              onOpenImage={(path) => openInEditor(path)}
+              onOpenScene={(path) => openSceneInEditor(path)}
+              onDirtyChange={(d) => (editorDirty = d)}
+            />
+          {/key}
+        </div>
+      {:else if activeTabPath}
+        {#each openedTabs as path (path)}
+          <div class={["tab-editor", path !== activeTabPath && "hidden"]}>
+            <Editor
+              imagePath={path}
+              theme={effectiveTheme}
+              active={view === "editor" && path === activeTabPath}
+              onToast={showToast}
+              onOpenImage={(p) => openInEditor(p)}
+              onOpenScene={(p) => openSceneInEditor(p)}
+              onDirtyChange={() => {}}
+            />
+          </div>
+        {/each}
+      {:else}
+        <div class="tab-editor">
+          <Editor
+            theme={effectiveTheme}
+            active={view === "editor"}
+            onToast={showToast}
+            onOpenImage={(p) => openInEditor(p)}
+            onOpenScene={(p) => openSceneInEditor(p)}
+            onDirtyChange={() => {}}
+          />
+        </div>
+      {/if}
     </div>
     <div class={["keepalive trim-keepalive", view !== "trim" && "hidden"]} aria-hidden={view !== "trim"}>
       {#key trimKey}
@@ -608,7 +744,7 @@
       <div class="page-head">
         <h1>{$t.nav.history}</h1>
         <span class="spacer"></span>
-        <button onclick={refreshHistory} aria-label={$t.home.refresh}><RefreshCw size={15} />{$t.home.refresh}</button>
+        <button onclick={() => { refreshHistory(); void loadTabs(); }} aria-label={$t.home.refresh}><RefreshCw size={15} />{$t.home.refresh}</button>
         {#if settings}
           <button
             aria-label={$t.history.openFolder}
@@ -618,13 +754,53 @@
           </button>
         {/if}
       </div>
-      {#if history.length === 0}
+
+      <div class="page-head" style="margin-top:18px">
+        <h2 style="margin:0">{$t.history.screenshots}</h2>
+        <span class="spacer"></span>
+        <button class="primary" onclick={() => { view = "editor"; if (tabs.length) selectTab(activeTabPath ?? tabs[0].path); }}>
+          <Images size={15} />{$t.history.openTabs}
+        </button>
+      </div>
+      {#if tabs.length === 0}
+        <div class="empty card"><p class="muted">{$t.editor.tabsEmpty}</p></div>
+      {:else}
+        <div class="history-grid">
+          {#each tabs.slice(0, 8) as item (item.path)}
+            <div class="history-item card">
+              <img src={thumbSrc(item)} alt={item.name} loading="lazy" onerror={(e) => onThumbError(e, item)} />
+              <div class="history-meta">
+                <div class="history-name" title={item.path}>{item.name}</div>
+                <div class="muted small">{new Date(item.modifiedMs).toLocaleString()} · {fmtSize(item.sizeBytes)}</div>
+              </div>
+              <div class="history-actions">
+                <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
+                  <PenLine size={16} />
+                </button>
+                <button class="ghost" title={$t.history.copy} aria-label={$t.history.copy} onclick={() => copyHistoryImage(item)}>
+                  <ClipboardCopy size={16} />
+                </button>
+                <button class="ghost" title={$t.history.reveal} aria-label={$t.history.reveal}
+                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}>
+                  <FolderOpen size={16} />
+                </button>
+                <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteTab(item)}>
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <h2 style="margin:26px 0 0">{$t.history.videosAndProjects}</h2>
+      {#if history.filter((i) => i.kind === "video" || i.kind === "gif" || i.kind === "scene").length === 0}
         <div class="empty card"><p class="muted">{$t.history.empty}</p></div>
       {:else}
         <div class="history-grid">
-          {#each history as item (item.path)}
+          {#each history.filter((i) => i.kind === "video" || i.kind === "gif" || i.kind === "scene") as item (item.path)}
             <div class="history-item card">
-              {#if item.kind === "image" || item.kind === "gif" || ((item.thumbPath ?? item.thumb_path) && item.kind === "video")}
+              {#if item.kind === "gif" || ((item.thumbPath ?? item.thumb_path) && item.kind === "video")}
                 <img src={thumbSrc(item)} alt={item.name} loading="lazy" onerror={(e) => onThumbError(e, item)} />
               {:else if item.kind === "video"}
                 <div class="thumb-placeholder"><Video size={36} /></div>
@@ -638,16 +814,11 @@
                 </div>
               </div>
               <div class="history-actions">
-                {#if item.kind === "image" || item.kind === "gif"}
+                {#if item.kind === "gif"}
                   <button class="ghost" title={$t.history.edit} aria-label={$t.history.edit} onclick={() => openInEditor(item.path)}>
                     <PenLine size={16} />
                   </button>
-                  <button
-                    class="ghost"
-                    title={$t.history.copy}
-                    aria-label={$t.history.copy}
-                    onclick={() => copyHistoryImage(item)}
-                  >
+                  <button class="ghost" title={$t.history.copy} aria-label={$t.history.copy} onclick={() => copyHistoryImage(item)}>
                     <ClipboardCopy size={16} />
                   </button>
                 {:else if item.kind === "video"}
@@ -659,12 +830,8 @@
                     <PenLine size={16} />
                   </button>
                 {/if}
-                <button
-                  class="ghost"
-                  title={$t.history.reveal}
-                  aria-label={$t.history.reveal}
-                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}
-                >
+                <button class="ghost" title={$t.history.reveal} aria-label={$t.history.reveal}
+                  onclick={() => revealItemInDir(item.path).catch((e) => showToast(String(e), true))}>
                   <FolderOpen size={16} />
                 </button>
                 <button class="ghost" title={$t.history.delete} aria-label={$t.history.delete} onclick={() => deleteHistoryItem(item)}>
@@ -849,6 +1016,36 @@
   .keepalive { height: calc(100vh - 52px); min-height: 0; }
   .keepalive.trim-keepalive { height: auto; }
   .keepalive.hidden { display: none; }
+  .editor-keepalive { display: flex; flex-direction: column; gap: 10px; }
+  .editor-keepalive.hidden { display: none; }
+  .tab-strip {
+    display: flex; gap: 6px; overflow-x: auto; padding: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    flex-shrink: 0; scrollbar-width: thin;
+  }
+  .tab-item {
+    display: flex; align-items: center; gap: 7px; flex-shrink: 0;
+    padding: 4px 6px 4px 4px; border-radius: 9px; cursor: pointer;
+    border: 1px solid transparent; max-width: 220px; user-select: none;
+  }
+  .tab-item:hover { background: var(--surface-2); }
+  .tab-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .tab-item img {
+    width: 54px; height: 34px; object-fit: cover; border-radius: 6px;
+    background: var(--surface-2); flex-shrink: 0;
+  }
+  .tab-name {
+    font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 110px;
+  }
+  .tab-close {
+    border: none; background: transparent; padding: 3px; border-radius: 5px;
+    color: var(--muted); display: inline-flex; flex-shrink: 0;
+  }
+  .tab-close:hover { background: var(--surface-2); color: var(--danger); }
+  .tab-empty { padding: 8px 10px; }
+  .tab-editor { flex: 1; min-height: 0; }
+  .tab-editor.hidden { display: none; }
   .pending-bar { align-items: center; margin-bottom: 18px; }
   h1 { font-size: 20px; margin: 0 0 16px; }
   h2 { font-size: 16px; margin: 0 0 12px; }

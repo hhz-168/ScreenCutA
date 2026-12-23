@@ -120,4 +120,7 @@ export const api = {
   copyImageBase64: (data: string) => invoke<void>("copy_image_base64", { data }),
   listHistory: () => invoke<HistoryItem[]>("list_history"),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),
+  listScreenshotTabs: () => invoke<HistoryItem[]>("list_screenshot_tabs"),
+  readSidecar: (path: string) => invoke<string | null>("read_sidecar", { path }),
+  writeSidecar: (path: string, content: string) => invoke<void>("write_sidecar", { path, content }),
 };

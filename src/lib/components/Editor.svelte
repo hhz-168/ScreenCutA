@@ -4,19 +4,22 @@
   import { api } from "$lib/api";
   import {
     History, boundsOf, buildExportSvg, cloneAnnotations, estimateTextSize, mosaicGrid,
-    newId, nextStepValue, parseProject, resizeAnnotation, resizeBounds, serializeProject,
-    simplifyPoints, translateAnnotation, arrowHeadPoints,
+    newId, nextStepValue, parseProject, parseSidecar, resizeAnnotation, resizeBounds,
+    serializeProject, serializeSidecar, simplifyPoints, tornPaperPath, translateAnnotation,
+    arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
     type Annotation, type Bounds, type Handle, type Point, type ProjectFile, type Tool,
+    type TextAnnotation,
   } from "$lib/editor-model";
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
-    Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize,
+    Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize, Layers, Eye, EyeOff,
+    Lock, LockOpen, GripVertical, Trash2, StickyNote,
   } from "@lucide/svelte";
 
-  // imagePath：要標註的截圖；scenePath：.screencut.json 專案檔（二擇一，父層切 key 重掛載）
-  // active：keep-alive 下是否顯示中；onDirtyChange：未存標註回報父層
+  // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
+  // active：keep-alive/分頁下是否顯示中；onDirtyChange：未存狀態回報父層。
   let {
     imagePath = null,
     scenePath = null,
@@ -37,9 +40,11 @@
   } = $props();
 
   const COLORS = ["#e11d48", "#f59e0b", "#16a34a", "#2563eb", "#7c3aed", "#000000", "#ffffff", "#6b7280"];
+  const PAPER_COLORS = ["#fef3c7", "#ffffff", "#fce7f3", "#dbeafe", "#dcfce7", "#ffedd5"];
   const HANDLES: Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 
   let viewport: HTMLDivElement | undefined = $state();
+  let wrapEl: HTMLDivElement | undefined = $state();
   let loaded = $state(false);
   let loadError = $state("");
   let busy = $state(false);
@@ -50,39 +55,53 @@
   let baseImageEl: HTMLImageElement | null = null;
 
   let annotations = $state<Annotation[]>([]);
-  let selectedId = $state<string | null>(null);
+  let selectedIds = $state<string[]>([]);
   let tool = $state<Tool>("rect");
   let scale = $state(1);
   let pan = $state<Point>({ x: 0, y: 0 });
   let fitMode = true;
+  let layersOpen = $state(true);
+  let dragLayerId: string | null = null;
 
   // 工具預設（屬性列修改時同步記住）
   let defColor = $state("#e11d48");
   let defStroke = $state(4);
   let defFontSize = $state(28);
   let defOpacity = $state(1);
+  let defTextStyle = $state<"outline" | "torn">("outline");
+  let defPaperColor = $state("#fef3c7");
 
   const history = new History();
   let canUndo = $state(false);
   let canRedo = $state(false);
   let baselineSig = "[]";
+  let sidecarSig = "[]";
+  let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let autosaveDisabled = false;
   let dirty = false;
   let cancelled = false;
   let timers: ReturnType<typeof setTimeout>[] = [];
-  let clipboard: Annotation | null = null;
+  let clipboard: Annotation[] = [];
   let spaceDown = false;
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
+  let ctxMenu = $state<{ x: number; y: number; targetId: string | null } | null>(null);
 
   type Drag =
     | { type: "draw"; id: string; start: Point; tool: Tool }
-    | { type: "move"; id: string; start: Point; orig: Annotation; pushed: boolean }
+    | { type: "move"; ids: string[]; start: Point; origs: Annotation[]; pushed: boolean }
     | { type: "resize"; id: string; handle: Handle; start: Point; orig: Annotation; origBounds: Bounds; pushed: boolean }
     | { type: "pan"; startClient: Point; origPan: Point };
   let drag: Drag | null = null;
 
-  const selected = $derived(annotations.find((a) => a.id === selectedId) ?? null);
-  const selectedBounds = $derived(selected ? boundsOf(selected) : null);
+  const selectedList = $derived(annotations.filter((a) => selectedIds.includes(a.id)));
+  const selected = $derived(
+    annotations.find((a) => a.id === selectedIds[selectedIds.length - 1]) ?? null,
+  );
+  const selectedBounds = $derived(
+    selectedIds.length === 1 && selected ? boundsOf(selected) : null,
+  );
+  const layerRows = $derived([...annotations].reverse());
   const tools: Array<{ id: Tool; icon: any; label: () => string }> = [
     { id: "select", icon: MousePointer2, label: () => $t.editor.toolSelect },
     { id: "rect", icon: Square, label: () => $t.editor.toolRect },
@@ -107,10 +126,46 @@
     dirty = next;
     onDirtyChange?.(next);
   }
-  function refreshDirty() { setDirty(JSON.stringify(annotations) !== baselineSig); }
-  function markSaved() { baselineSig = JSON.stringify(annotations); setDirty(false); }
+  function refreshDirty() {
+    const sig = JSON.stringify(annotations);
+    if (imagePath && !scenePath) {
+      setDirty(sig !== sidecarSig);
+      scheduleAutosave(sig);
+    } else {
+      setDirty(sig !== baselineSig);
+    }
+  }
+  function markSaved() {
+    baselineSig = JSON.stringify(annotations);
+    if (!imagePath || scenePath) setDirty(false);
+    else refreshDirty();
+  }
+  function scheduleAutosave(sig: string) {
+    if (!imagePath || scenePath || !loaded || autosaveDisabled) return;
+    if (sig === sidecarSig) return;
+    if (autosaveTimer) clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(() => { void saveSidecarNow(); }, 1000);
+  }
+  async function saveSidecarNow() {
+    if (!imagePath || scenePath || autosaveDisabled) return;
+    const sig = JSON.stringify(annotations);
+    if (sig === sidecarSig) return;
+    try {
+      await api.writeSidecar(imagePath, serializeSidecar({
+        width: imgW, height: imgH, annotations: cloneAnnotations(annotations),
+      }));
+      sidecarSig = sig;
+      setDirty(JSON.stringify(annotations) !== sidecarSig);
+    } catch {
+      // 截圖目錄外的圖片（dialog 開啟）不自動存，之後不再嘗試
+      autosaveDisabled = true;
+    }
+  }
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
+  }
+  function setSelection(ids: string[]) {
+    selectedIds = ids.filter((id) => annotations.some((a) => a.id === id));
   }
   function fileNameOf(path: string): string {
     const name = path.split(/[\\/]/).pop() ?? "screencut";
@@ -152,17 +207,35 @@
         if (cancelled) return;
         imgW = img.naturalWidth; imgH = img.naturalHeight;
         annotations = [];
+        // MinorTool 作法：開啟分頁自動還原 sidecar 標註狀態
+        try {
+          const sidecarText = await api.readSidecar(imagePath);
+          if (!cancelled && sidecarText) {
+            const sidecar = parseSidecar(sidecarText);
+            if (sidecar.width === imgW && sidecar.height === imgH) {
+              annotations = sidecar.annotations;
+            }
+          }
+        } catch { /* sidecar 損壞不擋開啟圖片 */ }
       }
       baseImageEl = await loadHtmlImage(baseDataUrl);
       if (cancelled) return;
-      // 馬賽克缺 dataUrl（舊/外部專案）時依底圖重生
       annotations = annotations.map((a) => a.kind === "mosaic" && !a.dataUrl ? { ...a, dataUrl: makeMosaic(a) } : a);
       baselineSig = JSON.stringify(annotations);
+      sidecarSig = baselineSig;
       loaded = true;
       await tick();
       fit();
       const launch = await api.getLaunchTarget().catch(() => null);
       if (!cancelled && (launch as any)?.autoExport) later(() => doExportPng(), 600);
+      if (!cancelled && (launch as any)?.verifyCtx) {
+        // debug 驗證勾子：開啟文字物件的右鍵選單供截圖檢查
+        const target = annotations.find((a) => a.kind === "text") ?? annotations[0];
+        if (target) {
+          setSelection([target.id]);
+          ctxMenu = { x: 430, y: 210, targetId: target.id };
+        }
+      }
     } catch (e) {
       if (cancelled) return;
       loadError = String(e);
@@ -215,22 +288,26 @@
       const key = e.key.toLowerCase();
       if (mod && key === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
       else if (mod && (key === "y" || (key === "z" && e.shiftKey))) { e.preventDefault(); redo(); }
-      else if (mod && key === "c" && selected) { e.preventDefault(); clipboard = cloneAnnotations([selected])[0]; }
-      else if (mod && key === "v" && clipboard) { e.preventDefault(); pasteClipboard(); }
-      else if (mod && key === "d" && selected) { e.preventDefault(); duplicateSelected(); }
-      else if ((e.key === "Delete" || e.key === "Backspace") && selected) { e.preventDefault(); deleteSelected(); }
-      else if (e.key.startsWith("Arrow") && selected) {
+      else if (mod && key === "a") { e.preventDefault(); setSelection(annotations.map((a) => a.id)); }
+      else if (mod && key === "c" && selectedList.length) { e.preventDefault(); copySelected(); }
+      else if (mod && key === "v" && clipboard.length) { e.preventDefault(); pasteClipboard(); }
+      else if (mod && key === "d" && selectedList.length) { e.preventDefault(); duplicateSelected(); }
+      else if ((e.key === "Delete" || e.key === "Backspace") && selectedList.length) { e.preventDefault(); deleteSelected(); }
+      else if (e.key.startsWith("Arrow") && selectedList.length) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const movable = selectedList.filter((a) => !a.locked);
+        if (!movable.length) return;
         pushHistory();
-        replaceAnnotation(translateAnnotation(selected, dx, dy));
+        const ids = new Set(movable.map((a) => a.id));
+        annotations = annotations.map((a) => ids.has(a.id) ? translateAnnotation(a, dx, dy) : a);
         refreshDirty();
       } else if (!mod) {
         const map: Record<string, Tool> = { v: "select", r: e.shiftKey ? "rectFill" : "rect", o: e.shiftKey ? "ellipseFill" : "ellipse", t: "text", a: "arrow", s: "step", p: "pen", m: "mosaic" };
         if (map[key]) tool = map[key];
-        if (e.key === "Escape") { selectedId = null; tool = "select"; }
+        if (e.key === "Escape") { ctxMenu = null; setSelection([]); tool = "select"; }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => { if (e.code === "Space") spaceDown = false; };
@@ -241,21 +318,30 @@
         zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12);
       }
     };
+    const onWindowPointerDown = (e: PointerEvent) => {
+      if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
     const ro = new ResizeObserver(() => { if (active && loaded && fitMode) fit(); });
     if (viewport) ro.observe(viewport);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
       ro.disconnect();
     };
   });
   onDestroy(() => {
     cancelled = true;
     for (const id of timers) clearTimeout(id);
+    if (autosaveTimer) {
+      clearTimeout(autosaveTimer);
+      void saveSidecarNow();
+    }
     setDirty(false);
   });
 
@@ -289,8 +375,21 @@
     return a.kind === "mosaic" ? { ...a, dataUrl: makeMosaic(a) } : a;
   }
 
+  function textSizeFor(a: TextAnnotation, value: string): { width: number; height: number } {
+    if (a.style === "torn") {
+      const est = estimateTextSize(value || "文字", a.fontSize);
+      const width = Math.min(560, Math.max(200, a.width, est.width + 36));
+      const lines = wrapTextLines(value || " ", a.fontSize, width - 28);
+      return { width, height: Math.max(56, lines.length * a.fontSize * 1.3 + 28) };
+    }
+    return estimateTextSize(value || "文字", a.fontSize);
+  }
+
   function createAnnotation(at: Point): Annotation {
-    const base = { id: newId(), color: defColor, strokeWidth: defStroke, opacity: defOpacity };
+    const base = {
+      id: newId(), color: defColor, strokeWidth: defStroke, opacity: defOpacity,
+      visible: true, locked: false,
+    };
     switch (tool) {
       case "rect": return { ...base, kind: "rect", x: at.x, y: at.y, width: 1, height: 1, filled: false };
       case "rectFill": return { ...base, kind: "rect", x: at.x, y: at.y, width: 1, height: 1, filled: true };
@@ -300,8 +399,13 @@
       case "pen": return { ...base, kind: "pen", points: [at] };
       case "mosaic": return { ...base, kind: "mosaic", x: at.x, y: at.y, width: 1, height: 1, blockSize: 12, dataUrl: "" };
       case "text": {
-        const size = estimateTextSize("文字", defFontSize);
-        return { ...base, kind: "text", x: at.x, y: at.y, width: size.width, height: size.height, text: "", fontSize: defFontSize };
+        const draft: TextAnnotation = {
+          ...base, kind: "text", x: at.x, y: at.y, width: 240, height: 64,
+          text: "", fontSize: defFontSize, style: defTextStyle,
+          paperColor: defPaperColor, seed: Math.floor(Math.random() * 2 ** 31),
+        };
+        const size = textSizeFor(draft, "文字");
+        return { ...draft, width: size.width, height: size.height };
       }
       case "step": {
         const radius = Math.max(14, defFontSize * 0.65);
@@ -311,8 +415,14 @@
     }
   }
 
+  function hitAnnotation(e: { target: EventTarget | null }): Annotation | null {
+    const hitEl = (e.target as Element)?.closest?.("[data-annotation-id]") as HTMLElement | null;
+    return hitEl ? annotations.find((a) => a.id === hitEl.dataset.annotationId) ?? null : null;
+  }
+
   function onPointerDown(e: PointerEvent) {
     if (!loaded || busy) return;
+    if (e.button === 2) return; // 右鍵交給 contextmenu
     if (editing) commitText();
     viewport?.setPointerCapture(e.pointerId);
     if (e.button === 1 || spaceDown) {
@@ -323,7 +433,7 @@
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
     const point = clampToImage(toImagePoint(e));
-    if (handleEl && selected) {
+    if (handleEl && selected && selectedIds.length === 1 && !selected.locked) {
       drag = {
         type: "resize", id: selected.id, handle: handleEl.dataset.handle as Handle,
         start: point, orig: cloneAnnotations([selected])[0], origBounds: boundsOf(selected), pushed: false,
@@ -331,13 +441,24 @@
       return;
     }
     if (tool === "select") {
-      const hitEl = target.closest?.("[data-annotation-id]") as HTMLElement | null;
-      const hit = hitEl ? annotations.find((a) => a.id === hitEl.dataset.annotationId) : null;
+      const hit = hitAnnotation(e);
       if (hit) {
-        selectedId = hit.id;
-        drag = { type: "move", id: hit.id, start: point, orig: cloneAnnotations([hit])[0], pushed: false };
+        if (e.shiftKey) {
+          setSelection(selectedIds.includes(hit.id)
+            ? selectedIds.filter((id) => id !== hit.id)
+            : [...selectedIds, hit.id]);
+          drag = null;
+          return;
+        }
+        if (!selectedIds.includes(hit.id)) setSelection([hit.id]);
+        const movable = annotations.filter((a) => selectedIds.includes(a.id) && !a.locked);
+        // setSelection 剛更新時 selectedIds 仍是舊值，用 hit 判斷
+        const group = selectedIds.includes(hit.id) ? movable : (hit.locked ? [] : [hit]);
+        drag = group.length
+          ? { type: "move", ids: group.map((a) => a.id), start: point, origs: cloneAnnotations(group), pushed: false }
+          : null;
       } else {
-        selectedId = null;
+        setSelection([]);
         drag = { type: "pan", startClient: { x: e.clientX, y: e.clientY }, origPan: { ...pan } };
       }
       return;
@@ -346,7 +467,7 @@
     pushHistory();
     const created = createAnnotation(point);
     annotations = [...annotations, created];
-    selectedId = created.id;
+    setSelection([created.id]);
     if (created.kind === "text") {
       editing = { id: created.id, value: "", original: "" };
       tool = "select";
@@ -370,9 +491,9 @@
       return;
     }
     const point = clampToImage(toImagePoint(e));
-    const current = annotations.find((a) => a.id === (drag as any).id);
-    if (!current) return;
     if (drag.type === "draw") {
+      const current = annotations.find((a) => a.id === (drag as any).id);
+      if (!current) return;
       const s = drag.start;
       let next: Annotation = current;
       if (current.kind === "rect" || current.kind === "ellipse" || current.kind === "mosaic") {
@@ -391,7 +512,13 @@
       const dx = point.x - drag.start.x;
       const dy = point.y - drag.start.y;
       if (!drag.pushed && Math.hypot(dx, dy) > 0.5) { pushHistory(); drag.pushed = true; }
-      if (drag.pushed) replaceAnnotation(translateAnnotation(drag.orig, dx, dy));
+      if (drag.pushed) {
+        const origById = new Map(drag.origs.map((a) => [a.id, a]));
+        annotations = annotations.map((a) => {
+          const orig = origById.get(a.id);
+          return orig ? translateAnnotation(orig, dx, dy) : a;
+        });
+      }
     } else if (drag.type === "resize") {
       const dx = point.x - drag.start.x;
       const dy = point.y - drag.start.y;
@@ -407,9 +534,9 @@
     const finished = drag;
     drag = null;
     if (finished.type === "pan") return;
-    const current = annotations.find((a) => a.id === finished.id);
-    if (!current) return;
     if (finished.type === "draw") {
+      const current = annotations.find((a) => a.id === finished.id);
+      if (!current) return;
       const b = boundsOf(current);
       const tooSmall =
         ((current.kind === "rect" || current.kind === "ellipse" || current.kind === "mosaic") && (b.width < 5 || b.height < 5)) ||
@@ -417,30 +544,45 @@
         (current.kind === "pen" && current.points.length < 2);
       if (tooSmall) {
         annotations = annotations.filter((a) => a.id !== current.id);
-        selectedId = null;
+        setSelection([]);
       } else {
         let next = current;
         if (next.kind === "pen") next = { ...next, points: simplifyPoints(next.points) };
         next = refreshMosaic(next);
         replaceAnnotation(next);
-        selectedId = next.id;
+        setSelection([next.id]);
         tool = "select";
       }
-    } else if (finished.pushed) {
-      replaceAnnotation(refreshMosaic(current));
+    } else if (finished.type === "move" && finished.pushed) {
+      const ids = new Set(finished.ids);
+      annotations = annotations.map((a) => ids.has(a.id) ? refreshMosaic(a) : a);
+    } else if (finished.type === "resize" && finished.pushed) {
+      const current = annotations.find((a) => a.id === finished.id);
+      if (current) replaceAnnotation(refreshMosaic(current));
     }
     refreshDirty();
   }
 
+  function beginTextEdit(hit: TextAnnotation) {
+    if (hit.locked) return;
+    pushHistory();
+    setSelection([hit.id]);
+    tool = "select";
+    editing = { id: hit.id, value: hit.text, original: hit.text };
+  }
   function onDblClick(e: MouseEvent) {
-    const hitEl = (e.target as Element).closest?.("[data-annotation-id]") as HTMLElement | null;
-    const hit = hitEl ? annotations.find((a) => a.id === hitEl.dataset.annotationId) : null;
-    if (hit?.kind === "text") {
-      selectedId = hit.id;
-      editing = { id: hit.id, value: hit.text, original: hit.text };
+    const hit = hitAnnotation(e);
+    if (hit?.kind === "text") beginTextEdit(hit);
+  }
+  function syncEditingText(value: string) {
+    if (!editing) return;
+    editing = { ...editing, value };
+    const current = annotations.find((a) => a.id === editing!.id);
+    if (current?.kind === "text") {
+      const size = textSizeFor(current, value);
+      replaceAnnotation({ ...current, text: value, width: size.width, height: size.height });
     }
   }
-
   function commitText() {
     if (!editing) return;
     const { id, value } = editing;
@@ -449,9 +591,9 @@
     if (!current || current.kind !== "text") return;
     if (!value.trim()) {
       annotations = annotations.filter((a) => a.id !== id);
-      if (selectedId === id) selectedId = null;
+      setSelection(selectedIds.filter((s) => s !== id));
     } else {
-      const size = estimateTextSize(value, current.fontSize);
+      const size = textSizeFor(current, value);
       replaceAnnotation({ ...current, text: value, width: size.width, height: size.height });
     }
     refreshDirty();
@@ -460,18 +602,22 @@
     if (!editing) return;
     const { id, original } = editing;
     editing = null;
+    const current = annotations.find((a) => a.id === id);
     if (!original.trim()) {
       annotations = annotations.filter((a) => a.id !== id);
-      if (selectedId === id) selectedId = null;
-      refreshDirty();
+      setSelection(selectedIds.filter((s) => s !== id));
+    } else if (current?.kind === "text") {
+      const size = textSizeFor(current, original);
+      replaceAnnotation({ ...current, text: original, width: size.width, height: size.height });
     }
+    refreshDirty();
   }
 
   function undo() {
     const prev = history.undo(annotations);
     if (!prev) return;
     annotations = prev;
-    if (selectedId && !annotations.some((a) => a.id === selectedId)) selectedId = null;
+    setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
   }
@@ -479,46 +625,88 @@
     const next = history.redo(annotations);
     if (!next) return;
     annotations = next;
-    if (selectedId && !annotations.some((a) => a.id === selectedId)) selectedId = null;
+    setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
   }
   function deleteSelected() {
-    if (!selected) return;
+    const deletable = selectedList.filter((a) => !a.locked);
+    if (!deletable.length) return;
     pushHistory();
-    annotations = annotations.filter((a) => a.id !== selected.id);
-    selectedId = null;
+    const ids = new Set(deletable.map((a) => a.id));
+    annotations = annotations.filter((a) => !ids.has(a.id));
+    setSelection(selectedIds.filter((id) => !ids.has(id)));
     refreshDirty();
   }
-  function duplicateSelected() {
-    if (!selected) return;
-    pushHistory();
-    const copy = translateAnnotation(cloneAnnotations([selected])[0], 16, 16);
-    copy.id = newId();
-    annotations = [...annotations, refreshMosaic(copy)];
-    selectedId = copy.id;
-    refreshDirty();
+  function copySelected() {
+    if (selectedList.length) clipboard = cloneAnnotations(selectedList);
   }
   function pasteClipboard() {
-    if (!clipboard) return;
+    if (!clipboard.length) return;
     pushHistory();
-    const copy = translateAnnotation(cloneAnnotations([clipboard])[0], 16, 16);
-    copy.id = newId();
-    annotations = [...annotations, refreshMosaic(copy)];
-    selectedId = copy.id;
+    const copies = clipboard.map((a) => {
+      const copy = translateAnnotation(cloneAnnotations([a])[0], 16, 16);
+      copy.id = newId();
+      copy.locked = false;
+      return refreshMosaic(copy);
+    });
+    annotations = [...annotations, ...copies];
+    setSelection(copies.map((a) => a.id));
     tool = "select";
     refreshDirty();
   }
-  function moveLayer(toFront: boolean) {
-    if (!selected) return;
+  function duplicateSelected() {
+    if (!selectedList.length) return;
+    clipboard = cloneAnnotations(selectedList);
+    pasteClipboard();
+  }
+  function moveLayerDir(dir: "front" | "back" | "up" | "down") {
+    if (!selectedList.length) return;
     pushHistory();
-    const rest = annotations.filter((a) => a.id !== selected.id);
-    annotations = toFront ? [...rest, selected] : [selected, ...rest];
+    const sel = new Set(selectedIds);
+    if (dir === "front") {
+      annotations = [...annotations.filter((a) => !sel.has(a.id)), ...annotations.filter((a) => sel.has(a.id))];
+    } else if (dir === "back") {
+      annotations = [...annotations.filter((a) => sel.has(a.id)), ...annotations.filter((a) => !sel.has(a.id))];
+    } else if (dir === "up") {
+      const arr = [...annotations];
+      for (let i = arr.length - 2; i >= 0; i--) {
+        if (sel.has(arr[i].id) && !sel.has(arr[i + 1].id)) [arr[i], arr[i + 1]] = [arr[i + 1], arr[i]];
+      }
+      annotations = arr;
+    } else {
+      const arr = [...annotations];
+      for (let i = 1; i < arr.length; i++) {
+        if (sel.has(arr[i].id) && !sel.has(arr[i - 1].id)) [arr[i], arr[i - 1]] = [arr[i - 1], arr[i]];
+      }
+      annotations = arr;
+    }
+    refreshDirty();
+  }
+  function toggleVisible(a: Annotation) {
+    pushHistory();
+    replaceAnnotation({ ...a, visible: a.visible === false ? true : false } as Annotation);
+    refreshDirty();
+  }
+  function toggleLocked(a: Annotation) {
+    pushHistory();
+    replaceAnnotation({ ...a, locked: !a.locked } as Annotation);
+    refreshDirty();
+  }
+  function toggleSelectedFlag(flag: "visible" | "locked") {
+    if (!selectedList.length) return;
+    pushHistory();
+    const target = flag === "visible"
+      ? selectedList.some((a) => a.visible === false)
+      : selectedList.some((a) => !a.locked);
+    const ids = new Set(selectedIds);
+    annotations = annotations.map((a) =>
+      ids.has(a.id) ? ({ ...a, [flag]: target } as Annotation) : a);
     refreshDirty();
   }
 
   function beginPropEdit() {
-    if (selected && !propEditCaptured) { pushHistory(); propEditCaptured = true; }
+    if (selectedList.length && !propEditCaptured) { pushHistory(); propEditCaptured = true; }
   }
   function endPropEdit() { propEditCaptured = false; refreshDirty(); }
   function applyProp(patch: Partial<Annotation>) {
@@ -526,20 +714,137 @@
     if (patch.strokeWidth) defStroke = patch.strokeWidth as number;
     if (patch.opacity !== undefined) defOpacity = patch.opacity as number;
     if ((patch as any).fontSize) defFontSize = (patch as any).fontSize;
-    if (!selected) return;
-    let next = { ...selected, ...patch } as Annotation;
-    if (next.kind === "text" && (patch as any).fontSize) {
-      const size = estimateTextSize(next.text || "文字", next.fontSize);
-      next = { ...next, width: size.width, height: size.height };
-    }
-    if (next.kind === "step" && (patch as any).fontSize) {
-      next = { ...next, radius: Math.max(12, next.fontSize / 1.05) };
-    }
-    replaceAnnotation(next);
+    const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
+    if (!ids.size) return;
+    annotations = annotations.map((a) => {
+      if (!ids.has(a.id)) return a;
+      let next = { ...a, ...patch } as Annotation;
+      if (next.kind === "text" && (patch as any).fontSize) {
+        const size = textSizeFor(next, next.text || "文字");
+        next = { ...next, width: size.width, height: size.height };
+      }
+      if (next.kind === "step" && (patch as any).fontSize) {
+        next = { ...next, radius: Math.max(12, next.fontSize / 1.05) };
+      }
+      return next;
+    });
   }
   function pickColor(color: string) {
     defColor = color;
-    if (selected) { pushHistory(); replaceAnnotation({ ...selected, color } as Annotation); refreshDirty(); }
+    const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
+    if (ids.size) {
+      pushHistory();
+      annotations = annotations.map((a) => ids.has(a.id) ? ({ ...a, color } as Annotation) : a);
+      refreshDirty();
+    }
+  }
+  function applyTextStyle(style: "outline" | "torn") {
+    defTextStyle = style;
+    const texts = selectedList.filter((a): a is TextAnnotation => a.kind === "text" && !a.locked);
+    if (!texts.length) return;
+    pushHistory();
+    const ids = new Set(texts.map((a) => a.id));
+    annotations = annotations.map((a) => {
+      if (!ids.has(a.id) || a.kind !== "text") return a;
+      const next = { ...a, style, paperColor: a.paperColor || defPaperColor };
+      const size = textSizeFor(next, next.text || "文字");
+      return { ...next, width: size.width, height: size.height };
+    });
+    refreshDirty();
+  }
+  function pickPaperColor(color: string) {
+    defPaperColor = color;
+    const ids = new Set(selectedList.filter((a) => a.kind === "text" && !a.locked).map((a) => a.id));
+    if (!ids.size) return;
+    pushHistory();
+    annotations = annotations.map((a) =>
+      ids.has(a.id) && a.kind === "text" ? { ...a, paperColor: color } : a);
+    refreshDirty();
+  }
+
+  // ---- 右鍵選單 ----
+  interface CtxItem { label: string; shortcut?: string; disabled?: boolean; danger?: boolean; action: () => void }
+  function onContextMenu(e: MouseEvent) {
+    if (!loaded) return;
+    e.preventDefault();
+    if (editing) commitText();
+    const hit = hitAnnotation(e);
+    if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id]);
+    const wrapRect = wrapEl?.getBoundingClientRect();
+    const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
+    const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
+    ctxMenu = {
+      x: Math.max(0, Math.min(x, (wrapRect?.width ?? 800) - 230)),
+      y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
+      targetId: hit?.id ?? null,
+    };
+  }
+  function ctxItems(): Array<CtxItem | "sep"> {
+    const target = ctxMenu?.targetId
+      ? annotations.find((a) => a.id === ctxMenu!.targetId) ?? null
+      : null;
+    const hasSel = selectedList.length > 0;
+    const anyUnlocked = selectedList.some((a) => !a.locked);
+    const allLocked = hasSel && selectedList.every((a) => a.locked);
+    const anyHidden = selectedList.some((a) => a.visible === false);
+    const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
+    if (!target) {
+      return [
+        { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !clipboard.length, action: close(pasteClipboard) },
+        { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => setSelection(annotations.map((a) => a.id))) },
+        "sep",
+        { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
+        { label: $t.editor.redo, shortcut: "Ctrl+Y", disabled: !canRedo, action: close(redo) },
+        "sep",
+        { label: $t.editor.exportPng, disabled: busy, action: close(() => void doExportPng()) },
+        { label: $t.editor.copyPng, disabled: busy, action: close(() => void doCopyPng()) },
+        { label: $t.editor.saveScene, disabled: busy, action: close(() => void doSaveScene()) },
+      ];
+    }
+    const items: Array<CtxItem | "sep"> = [];
+    if (target.kind === "text") {
+      items.push({ label: $t.editor.editText, disabled: target.locked, action: close(() => beginTextEdit(target)) });
+      items.push("sep");
+    }
+    items.push(
+      { label: $t.editor.copyObject, shortcut: "Ctrl+C", disabled: !hasSel, action: close(copySelected) },
+      { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !clipboard.length, action: close(pasteClipboard) },
+      { label: $t.editor.duplicate, shortcut: "Ctrl+D", disabled: !hasSel, action: close(duplicateSelected) },
+      "sep",
+      { label: $t.editor.bringFront, disabled: !hasSel, action: close(() => moveLayerDir("front")) },
+      { label: $t.editor.moveUp, disabled: !hasSel, action: close(() => moveLayerDir("up")) },
+      { label: $t.editor.moveDown, disabled: !hasSel, action: close(() => moveLayerDir("down")) },
+      { label: $t.editor.sendBack, disabled: !hasSel, action: close(() => moveLayerDir("back")) },
+      "sep",
+      { label: allLocked ? $t.editor.unlockLayer : $t.editor.lockLayer, disabled: !hasSel, action: close(() => toggleSelectedFlag("locked")) },
+      { label: anyHidden ? $t.editor.showLayer : $t.editor.hideLayer, disabled: !hasSel, action: close(() => toggleSelectedFlag("visible")) },
+      "sep",
+      { label: $t.editor.delete, shortcut: "Delete", disabled: !anyUnlocked, danger: true, action: close(deleteSelected) },
+    );
+    return items;
+  }
+
+  // ---- 圖層面板 ----
+  function layerLabel(a: Annotation): string {
+    if (a.name) return a.name;
+    const kindLabel = {
+      rect: $t.editor.kindRect, ellipse: $t.editor.kindEllipse, arrow: $t.editor.kindArrow,
+      pen: $t.editor.kindPen, text: $t.editor.kindText, step: $t.editor.kindStep,
+      mosaic: $t.editor.kindMosaic,
+    }[a.kind];
+    const summary = annotationSummary(a);
+    return summary && summary !== a.kind ? `${kindLabel} · ${summary}` : kindLabel;
+  }
+  function onLayerDrop(e: DragEvent, target: Annotation) {
+    e.preventDefault();
+    if (!dragLayerId || dragLayerId === target.id) return;
+    const row = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const upperHalf = e.clientY - row.top < row.height / 2;
+    pushHistory();
+    // 面板由上而下＝前到後：放到列上半＝目標之前（陣列之後），下半＝陣列之前
+    annotations = reorderAnnotations(annotations, dragLayerId, target.id, upperHalf);
+    dragLayerId = null;
+    refreshDirty();
   }
 
   function currentProject(): ProjectFile {
@@ -624,9 +929,15 @@
     nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize",
     n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize",
   };
+  const showTextStyle = $derived(
+    tool === "text" || selectedList.some((a) => a.kind === "text"),
+  );
+  const currentTextStyle = $derived(
+    selected?.kind === "text" ? selected.style : defTextStyle,
+  );
 </script>
 
-<div class="editor-wrap">
+<div class="editor-wrap" bind:this={wrapEl}>
   <div class="toolbar">
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>
     <button onclick={pickScene} aria-label={$t.editor.openScene}><FolderOpen size={16} />{$t.editor.openScene}</button>
@@ -635,6 +946,8 @@
     <button class="icon" disabled={!loaded} onclick={fit} title={$t.editor.zoomFit} aria-label={$t.editor.zoomFit}><Maximize size={16} /></button>
     <button disabled={!loaded} onclick={zoom100}>{$t.editor.zoom100}</button>
     <span class="muted small">{Math.round(scale * 100)}%</span>
+    <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
+      title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     <span class="spacer"></span>
     <button class="primary" disabled={!loaded || busy} onclick={doExportPng} aria-label={$t.editor.exportPng}>
       <Download size={16} />{$t.editor.exportPng}
@@ -649,7 +962,7 @@
 
   {#if !imagePath && !scenePath}
     <div class="empty card">
-      <p>{$t.editor.empty}</p>
+      <p>{$t.editor.tabsEmpty}</p>
       <p class="muted small">{$t.editor.hint}</p>
     </div>
   {:else if loadError}
@@ -682,6 +995,7 @@
         onpointerup={onPointerUp}
         onpointercancel={onPointerUp}
         ondblclick={onDblClick}
+        oncontextmenu={onContextMenu}
       >
         {#if loaded}
           <div
@@ -691,7 +1005,9 @@
             <svg width={imgW} height={imgH} viewBox="0 0 {imgW} {imgH}" aria-hidden="true">
               <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl} />
               {#each annotations as a (a.id)}
-                <g data-annotation-id={a.id} opacity={a.opacity} style="pointer-events:{tool === 'select' ? 'auto' : 'none'};cursor:move">
+                <g data-annotation-id={a.id}
+                  opacity={a.visible === false ? a.opacity * 0.18 : a.opacity}
+                  style="pointer-events:{tool === 'select' && a.visible !== false ? 'auto' : 'none'};cursor:{a.locked ? 'not-allowed' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
@@ -707,6 +1023,16 @@
                       fill="none" stroke="transparent" stroke-width={Math.max(14, a.strokeWidth * 3)} stroke-linecap="round" stroke-linejoin="round" />
                     <path d={a.points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x} ${p.y}`).join(" ")}
                       fill="none" stroke={a.color} stroke-width={a.strokeWidth} stroke-linecap="round" stroke-linejoin="round" />
+                  {:else if a.kind === "text" && a.style === "torn"}
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)}
+                      transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} fill={a.paperColor} />
+                    <text x={a.x + 14} y={a.y + 10} font-size={a.fontSize} font-weight="700" fill={a.color}
+                      style="font-family:'Segoe UI','Microsoft JhengHei','PingFang TC','Noto Sans TC',sans-serif">
+                      {#each wrapTextLines(a.text, a.fontSize, a.width - 28) as line, i}
+                        <tspan x={a.x + 14} dy={i === 0 ? a.fontSize : a.fontSize * 1.3}>{line || " "}</tspan>
+                      {/each}
+                    </text>
                   {:else if a.kind === "text"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height} fill="transparent" />
                     <text x={a.x + 4} y={a.y} font-size={a.fontSize} font-weight="700" fill={a.color} stroke="#ffffff"
@@ -729,10 +1055,13 @@
                   {/if}
                 </g>
               {/each}
-              {#if selectedBounds && !editing}
-                <rect x={selectedBounds.x} y={selectedBounds.y} width={selectedBounds.width} height={selectedBounds.height}
+              {#each selectedList as a (a.id)}
+                {const b = $derived(boundsOf(a))}
+                <rect x={b.x} y={b.y} width={b.width} height={b.height}
                   fill="none" stroke="#2563eb" stroke-width={1.5 / scale} stroke-dasharray="{6 / scale} {4 / scale}"
                   style="pointer-events:none" />
+              {/each}
+              {#if selectedBounds && selected && !selected.locked && !editing}
                 {#each HANDLES as handle (handle)}
                   {const pos = $derived(handlePos(selectedBounds, handle))}
                   <rect data-handle={handle} x={pos.x - 5 / scale} y={pos.y - 5 / scale}
@@ -750,8 +1079,9 @@
                 class="text-editor"
                 autofocus
                 placeholder={$t.editor.textPlaceholder}
-                bind:value={editing.value}
-                style="left:{pan.x + target.x * scale}px;top:{pan.y + target.y * scale}px;width:{Math.max(160, target.width * scale)}px;font-size:{target.fontSize * scale}px;color:{target.color}"
+                value={editing.value}
+                style="left:{pan.x + target.x * scale}px;top:{pan.y + target.y * scale}px;width:{Math.max(180, target.width * scale)}px;font-size:{target.fontSize * scale}px;color:{target.color}"
+                oninput={(e) => syncEditingText(e.currentTarget.value)}
                 onkeydown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitText(); }
                   if (e.key === "Escape") { e.preventDefault(); cancelText(); }
@@ -759,11 +1089,61 @@
                 }}
                 onblur={commitText}
                 onpointerdown={(e) => e.stopPropagation()}
+                oncontextmenu={(e) => e.stopPropagation()}
               ></textarea>
             {/if}
           {/if}
         {/if}
       </div>
+
+      {#if layersOpen}
+        <div class="layer-panel" aria-label={$t.editor.layers}>
+          <div class="layer-head"><Layers size={14} />{$t.editor.layers}</div>
+          <div class="layer-list">
+            {#each layerRows as a (a.id)}
+              <div
+                class={["layer-row", selectedIds.includes(a.id) && "selected", a.visible === false && "hidden-layer"]}
+                role="button"
+                tabindex="0"
+                draggable="true"
+                title={layerLabel(a)}
+                onclick={(e) => {
+                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                    setSelection(selectedIds.includes(a.id)
+                      ? selectedIds.filter((id) => id !== a.id)
+                      : [...selectedIds, a.id]);
+                  } else setSelection([a.id]);
+                  tool = "select";
+                }}
+                ondblclick={() => { if (a.kind === "text") beginTextEdit(a); }}
+                onkeydown={(e) => { if (e.key === "Enter") setSelection([a.id]); }}
+                ondragstart={(e) => { dragLayerId = a.id; e.dataTransfer?.setData("text/plain", a.id); }}
+                ondragover={(e) => e.preventDefault()}
+                ondrop={(e) => onLayerDrop(e, a)}
+              >
+                <GripVertical size={13} class="grip" />
+                <span class="layer-name">{layerLabel(a)}</span>
+                <button class="layer-btn" title={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
+                  aria-label={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
+                  onclick={(e) => { e.stopPropagation(); toggleVisible(a); }}>
+                  {#if a.visible === false}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+                </button>
+                <button class="layer-btn" title={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                  aria-label={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                  onclick={(e) => { e.stopPropagation(); toggleLocked(a); }}>
+                  {#if a.locked}<Lock size={14} />{:else}<LockOpen size={14} />{/if}
+                </button>
+              </div>
+            {/each}
+            <div class="layer-row base-row" title={$t.editor.baseLayer}>
+              <GripVertical size={13} class="grip invisible" />
+              <span class="layer-name">{$t.editor.baseLayer}</span>
+              <span class="layer-btn static"><Eye size={14} /></span>
+              <span class="layer-btn static"><Lock size={14} /></span>
+            </div>
+          </div>
+        </div>
+      {/if}
     </div>
 
     <div class="prop-bar">
@@ -792,20 +1172,55 @@
           onfocus={beginPropEdit} onpointerdown={beginPropEdit}
           oninput={(e) => applyProp({ opacity: Number(e.currentTarget.value) })} onchange={endPropEdit} />
       </label>
+      {#if showTextStyle}
+        <span class="segmented" role="group" aria-label={$t.editor.textStyle}>
+          <button class={[currentTextStyle === "outline" && "active"]} onclick={() => applyTextStyle("outline")}>
+            <Type size={14} />{$t.editor.styleOutline}
+          </button>
+          <button class={[currentTextStyle === "torn" && "active"]} onclick={() => applyTextStyle("torn")}>
+            <StickyNote size={14} />{$t.editor.styleTorn}
+          </button>
+        </span>
+        {#if currentTextStyle === "torn"}
+          <span class="muted small">{$t.editor.paperColor}</span>
+          {#each PAPER_COLORS as color (color)}
+            <button class={["swatch paper", (selected?.kind === "text" ? selected.paperColor : defPaperColor) === color && "active"]}
+              style="background:{color}" title={color} aria-label={color} onclick={() => pickPaperColor(color)}></button>
+          {/each}
+        {/if}
+      {/if}
       <span class="spacer"></span>
-      <button class="icon" disabled={!selected} onclick={duplicateSelected} title={$t.editor.duplicate} aria-label={$t.editor.duplicate}><Copy size={16} /></button>
-      <button class="icon" disabled={!selected} onclick={() => moveLayer(true)} title={$t.editor.bringFront} aria-label={$t.editor.bringFront}><BringToFront size={16} /></button>
-      <button class="icon" disabled={!selected} onclick={() => moveLayer(false)} title={$t.editor.sendBack} aria-label={$t.editor.sendBack}><SendToBack size={16} /></button>
-      <button class="icon danger-ghost" disabled={!selected} onclick={deleteSelected} title={$t.editor.delete} aria-label={$t.editor.delete}>✕</button>
+      <button class="icon" disabled={!selectedList.length} onclick={duplicateSelected} title={$t.editor.duplicate} aria-label={$t.editor.duplicate}><Copy size={16} /></button>
+      <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("front")} title={$t.editor.bringFront} aria-label={$t.editor.bringFront}><BringToFront size={16} /></button>
+      <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("back")} title={$t.editor.sendBack} aria-label={$t.editor.sendBack}><SendToBack size={16} /></button>
+      <button class="icon danger-ghost" disabled={!selectedList.some((a) => !a.locked)} onclick={deleteSelected} title={$t.editor.delete} aria-label={$t.editor.delete}><Trash2 size={16} /></button>
     </div>
     <p class="muted small hint">{$t.editor.hint}</p>
+  {/if}
+
+  {#if ctxMenu}
+    <div class="ctx-menu" role="menu" tabindex="-1" style="left:{ctxMenu.x}px;top:{ctxMenu.y}px"
+      onpointerdown={(e) => e.stopPropagation()} oncontextmenu={(e) => e.preventDefault()}>
+      {#each ctxItems() as item, i (i)}
+        {#if item === "sep"}
+          <div class="ctx-sep"></div>
+        {:else}
+          <button class={["ctx-item", item.danger && "danger"]} role="menuitem"
+            disabled={item.disabled} onclick={item.action}>
+            <span>{item.label}</span>
+            {#if item.shortcut}<kbd>{item.shortcut}</kbd>{/if}
+          </button>
+        {/if}
+      {/each}
+    </div>
   {/if}
 </div>
 
 <style>
-  .editor-wrap { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+  .editor-wrap { position: relative; display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .toolbar .icon, .prop-bar .icon { padding: 7px 9px; }
+  .toolbar .active-toggle { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
   .spacer { flex: 1; }
   .editor-body { display: flex; gap: 10px; flex: 1; min-height: 420px; }
   .tool-rail {
@@ -830,10 +1245,37 @@
   .stage svg { display: block; background: #fff; }
   .text-editor {
     position: absolute; z-index: 5; min-height: 1.4em; resize: both;
-    font-weight: 700; line-height: 1.25; background: rgba(255,255,255,0.85);
+    font-weight: 700; line-height: 1.25; background: rgba(255,255,255,0.88);
     border: 2px solid #2563eb; border-radius: 6px; padding: 2px 6px;
     font-family: "Segoe UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
   }
+  .layer-panel {
+    width: 208px; flex-shrink: 0; display: flex; flex-direction: column;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    overflow: hidden; align-self: stretch; max-height: 100%;
+  }
+  .layer-head {
+    display: flex; gap: 6px; align-items: center; padding: 9px 12px;
+    font-weight: 650; font-size: 13px; border-bottom: 1px solid var(--border);
+  }
+  .layer-list { overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .layer-row {
+    display: flex; gap: 4px; align-items: center; padding: 5px 6px;
+    border-radius: 7px; cursor: pointer; font-size: 12.5px; user-select: none;
+  }
+  .layer-row:hover { background: var(--surface-2); }
+  .layer-row.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .layer-row.hidden-layer .layer-name { opacity: 0.45; }
+  .layer-row.base-row { cursor: default; color: var(--muted); border-top: 1px dashed var(--border); margin-top: 4px; padding-top: 8px; }
+  .layer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .layer-btn {
+    border: none; background: transparent; padding: 3px; border-radius: 5px;
+    color: inherit; display: inline-flex;
+  }
+  .layer-btn:hover { background: var(--surface-2); }
+  .layer-btn.static { cursor: default; }
+  :global(.grip) { color: var(--muted); flex-shrink: 0; cursor: grab; }
+  :global(.grip.invisible) { visibility: hidden; }
   .prop-bar {
     display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
     background: var(--surface); border: 1px solid var(--border);
@@ -844,8 +1286,26 @@
   .prop-bar input[type="color"] { width: 34px; height: 30px; padding: 2px; }
   .prop-bar .num { min-width: 22px; color: var(--text); }
   .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 2px solid var(--border); }
+  .swatch.paper { border-radius: 5px; }
   .swatch.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .segmented button { border: none; border-radius: 0; padding: 6px 10px; font-size: 12.5px; background: transparent; }
+  .segmented button.active { background: var(--accent); color: #fff; }
   .danger-ghost { color: var(--danger); }
   .empty { text-align: center; padding: 48px 24px; }
   .hint { margin: 0; }
+  .ctx-menu {
+    position: absolute; z-index: 60; width: 224px; padding: 5px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 10px 32px rgba(0,0,0,0.22);
+    display: flex; flex-direction: column; gap: 1px;
+  }
+  .ctx-item {
+    border: none; background: transparent; justify-content: space-between;
+    padding: 7px 10px; border-radius: 7px; font-size: 13.5px; text-align: left;
+  }
+  .ctx-item:hover:not(:disabled) { background: var(--accent-soft); }
+  .ctx-item.danger { color: var(--danger); }
+  .ctx-item kbd { color: var(--muted); font-size: 11px; font-family: inherit; }
+  .ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
 </style>

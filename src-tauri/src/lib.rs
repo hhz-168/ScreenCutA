@@ -169,6 +169,24 @@ fn validate_delay(delay_secs: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Sidecar 伴隨標註檔路徑：圖片路徑 + ".screencut.json"（例 shot.png.screencut.json）。
+fn sidecar_path_for(image: &Path) -> PathBuf {
+    let mut os = image.as_os_str().to_owned();
+    os.push(".screencut.json");
+    PathBuf::from(os)
+}
+
+/// 是否為 sidecar 檔名：結尾 .{png|jpg|jpeg|webp|bmp|gif}.screencut.json（大小寫不敏感）。
+fn is_sidecar_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let Some(stem) = lower.strip_suffix(".screencut.json") else {
+        return false;
+    };
+    IMAGE_EXTS
+        .iter()
+        .any(|ext| stem.len() > ext.len() + 1 && stem.ends_with(&format!(".{ext}")))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingRegionInfo {
@@ -674,7 +692,10 @@ fn get_launch_target(window: WebviewWindow) -> Result<Option<serde_json::Value>,
                 let auto_export = std::env::var("SCREEN_CUTA_AUTO_EXPORT")
                     .map(|v| v == "1")
                     .unwrap_or(false);
-                return Ok(Some(serde_json::json!({ "kind": "image", "path": path, "autoExport": auto_export })));
+                let verify_ctx = std::env::var("SCREEN_CUTA_VERIFY_CTX")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                return Ok(Some(serde_json::json!({ "kind": "image", "path": path, "autoExport": auto_export, "verifyCtx": verify_ctx })));
             }
         }
         if let Ok(path) = std::env::var("SCREEN_CUTA_OPEN_SCENE") {
@@ -1439,6 +1460,14 @@ async fn list_history(
                 if recording_path.as_ref() == Some(&path) {
                     continue;
                 }
+                // sidecar 伴隨標註檔不列成 scene
+                if path
+                    .file_name()
+                    .map(|n| is_sidecar_name(&n.to_string_lossy()))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let ext = path
                     .extension()
                     .map(|e| e.to_string_lossy().to_lowercase())
@@ -1537,7 +1566,182 @@ async fn delete_file(
         if !allowed {
             return Err("只能刪除 ScreenCutA 儲存目錄內的檔案".into());
         }
-        std::fs::remove_file(&target).map_err(|e| e.to_string())
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        // 圖片刪除成功後一併清掉 sidecar 伴隨標註檔（失敗不影響主刪除結果）
+        if util::extension_allowed(&target, IMAGE_EXTS) {
+            let sidecar = sidecar_path_for(&target);
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 截圖分頁清單：只掃 screenshot_dir 的圖片（modified 降冪、上限 100、附縮圖）。
+#[tauri::command]
+async fn list_screenshot_tabs(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<HistoryItem>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = settings::load(&app);
+        grant_asset_scope(&app, &s);
+        let mut items = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&s.screenshot_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let kind = match ext.as_str() {
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" => "image",
+                    "gif" => "gif",
+                    _ => continue,
+                };
+                let metadata = entry.metadata().ok();
+                let modified_ms = metadata
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+                items.push(HistoryItem {
+                    path: path.to_string_lossy().into_owned(),
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    kind: kind.to_string(),
+                    size_bytes,
+                    modified_ms,
+                    thumb_path: None,
+                });
+            }
+        }
+        items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+        items.truncate(100);
+        for item in &mut items {
+            item.thumb_path = ensure_thumbnail(
+                &app,
+                Path::new(&item.path),
+                &item.kind,
+                item.modified_ms,
+                item.size_bytes,
+                &s.ffmpeg_path,
+            );
+        }
+        items
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 讀圖片的 sidecar 伴隨標註檔；不存在回 Ok(None)。
+#[tauri::command]
+async fn read_sidecar(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical_image = validate_read_path(&path, IMAGE_EXTS, MAX_IMAGE_BYTES)?;
+        let sidecar = sidecar_path_for(&canonical_image);
+        if !sidecar.exists() {
+            return Ok(None);
+        }
+        let canonical_sidecar = util::strip_verbatim_prefix(
+            std::fs::canonicalize(&sidecar).map_err(|e| e.to_string())?,
+        );
+        if !canonical_sidecar.is_file() {
+            return Err("標註檔不是檔案".into());
+        }
+        // sidecar 必須與圖片同目錄（擋 symlink 指到別處）
+        if canonical_sidecar.parent() != canonical_image.parent() {
+            return Err("標註檔不在圖片所在目錄".into());
+        }
+        let expected_name = format!(
+            "{}.screencut.json",
+            canonical_image
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        if canonical_sidecar.file_name().map(|n| n.to_string_lossy().into_owned())
+            != Some(expected_name)
+        {
+            return Err("標註檔檔名不正確".into());
+        }
+        let len = std::fs::metadata(&canonical_sidecar)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if len > MAX_TEXT_BYTES {
+            return Err("標註檔太大（上限 96MB）".into());
+        }
+        std::fs::read_to_string(&canonical_sidecar)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 寫圖片的 sidecar 伴隨標註檔；只允許截圖目錄內的圖片，原子寫入（temp + rename）。
+#[tauri::command]
+async fn write_sidecar(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() as u64 > MAX_TEXT_BYTES {
+            return Err("標註檔太大（上限 96MB）".into());
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&content).map_err(|_| "標註內容不是有效的 JSON".to_string())?;
+        if parsed.get("format").and_then(|v| v.as_str()) != Some("screencuta-sidecar") {
+            return Err("不是 ScreenCutA 標註檔（sidecar）".into());
+        }
+        let canonical_image = std::fs::canonicalize(&path)
+            .map_err(|_| format!("檔案不存在：{path}"))?;
+        if !canonical_image.is_file() {
+            return Err("路徑不是檔案".into());
+        }
+        if !util::extension_allowed(&canonical_image, IMAGE_EXTS) {
+            return Err(format!(
+                "不支援的檔案類型（允許：{}）",
+                IMAGE_EXTS.join(", ")
+            ));
+        }
+        let s = settings::load(&app);
+        let screenshot_root = std::fs::canonicalize(&s.screenshot_dir)
+            .map_err(|_| "只能為截圖目錄內的圖片儲存標註".to_string())?;
+        if canonical_image.parent() != Some(screenshot_root.as_path()) {
+            return Err("只能為截圖目錄內的圖片儲存標註".into());
+        }
+        let sidecar = sidecar_path_for(&canonical_image);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = screenshot_root.join(format!(
+            ".screencut-sidecar-{}-{}.tmp",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&temp, &content).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&temp, &sidecar) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.to_string());
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1639,6 +1843,9 @@ pub fn run() {
             copy_image_base64,
             list_history,
             delete_file,
+            list_screenshot_tabs,
+            read_sidecar,
+            write_sidecar,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScreenCutA");
@@ -1768,6 +1975,27 @@ mod tests {
         assert!(validate_delay(61).is_err());
         assert!(check_pixel_cap(8000, 8000).is_ok());
         assert!(check_pixel_cap(10000, 10000).is_err());
+    }
+
+    #[test]
+    fn sidecar_name_and_path() {
+        assert!(is_sidecar_name("shot.png.screencut.json"));
+        assert!(is_sidecar_name("shot.JPG.screencut.json"));
+        assert!(is_sidecar_name("a.b.webp.screencut.JSON"));
+        assert!(is_sidecar_name("anim.gif.screencut.json"));
+        assert!(!is_sidecar_name("scene.screencut.json"));
+        assert!(!is_sidecar_name("shot.png"));
+        assert!(!is_sidecar_name("shot.mp4.screencut.json"));
+        assert!(!is_sidecar_name(".png.screencut.json"));
+        assert!(!is_sidecar_name("shot.png.screencut.json.bak"));
+        assert_eq!(
+            sidecar_path_for(Path::new("/tmp/shots/shot.png")),
+            PathBuf::from("/tmp/shots/shot.png.screencut.json")
+        );
+        assert_eq!(
+            sidecar_path_for(Path::new("shot.JPG")),
+            PathBuf::from("shot.JPG.screencut.json")
+        );
     }
 
     #[test]
