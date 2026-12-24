@@ -1,6 +1,6 @@
 [package]
 name = "screencuta"
-version = "0.7.4"
+version = "0.7.5"
 description = "ScreenCutA — screenshot, annotation and screen recording tool"
 authors = ["ScreenCutA contributors"]
 edition = "2021"

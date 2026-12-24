@@ -1983,7 +1983,7 @@
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
                   opacity={!visibleOf(a) ? a.opacity * 0.18 : a.opacity}
-                  style="pointer-events:{tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'default' : 'move'}">
+                  style="pointer-events:{!cutMode && tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{cutMode ? 'crosshair' : lockedOf(a) ? 'default' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
@@ -2344,7 +2344,7 @@
     touch-action: none; user-select: none;
   }
   .stage-svg { position: absolute; left: 0; top: 0; display: block; }
-  .viewport.cut-mode { cursor: crosshair; }
+  .viewport.cut-mode, .viewport.cut-mode * { cursor: crosshair !important; }
   .cut-mask {
     position: absolute; z-index: 6; background: rgba(0,0,0,0.45);
     pointer-events: none;
