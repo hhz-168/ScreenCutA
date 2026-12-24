@@ -13,6 +13,10 @@ import {
   TAB_STRIP_MAX_W,
   TAB_STRIP_DEFAULT_W,
   captureFileName,
+  clampSidebarWidth,
+  SIDEBAR_MIN_W,
+  SIDEBAR_MAX_W,
+  SIDEBAR_DEFAULT_W,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -116,6 +120,15 @@ test("clampTabStripWidth: 左欄寬度夾 72–320、異常回預設", () => {
   assert.equal(clampTabStripWidth(9999), TAB_STRIP_MAX_W);
   assert.equal(clampTabStripWidth(NaN), TAB_STRIP_DEFAULT_W);
   assert.equal(clampTabStripWidth(Infinity), TAB_STRIP_DEFAULT_W);
+});
+
+test("clampSidebarWidth: 主選單寬度夾 148–360、異常回預設 216", () => {
+  assert.equal(clampSidebarWidth(216), 216);
+  assert.equal(clampSidebarWidth(260.4), 260);
+  assert.equal(clampSidebarWidth(10), SIDEBAR_MIN_W);
+  assert.equal(clampSidebarWidth(9999), SIDEBAR_MAX_W);
+  assert.equal(clampSidebarWidth(NaN), SIDEBAR_DEFAULT_W);
+  assert.equal(clampSidebarWidth(Infinity), SIDEBAR_DEFAULT_W);
 });
 
 test("captureFileName: capture-YYYYMMDD-HHMMSS.png 補零", () => {

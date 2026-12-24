@@ -9,6 +9,9 @@ export const en: Messages = {
     trim: "Trim video",
     history: "History",
     settings: "Settings",
+    collapse: "Collapse main menu",
+    expand: "Expand main menu",
+    resize: "Drag to resize main menu (double-click to reset)",
   },
   home: {
     captureTitle: "Screenshot",

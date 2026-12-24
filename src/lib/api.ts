@@ -57,6 +57,9 @@ export interface Settings {
   /** 左側歷史縮圖直列寬度 px（72–320）與折疊狀態，跨重啟記住。 */
   tabStripWidth: number;
   tabStripCollapsed: boolean;
+  /** 最左側主選單欄寬度 px（148–360）與折疊狀態，跨重啟記住。 */
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
 }
 
 export interface FfmpegStatus {

@@ -17,6 +17,7 @@
   import {
     clampDelaySecs, shouldHandleEvent, virtualWindow,
     clampTabStripWidth, TAB_STRIP_DEFAULT_W,
+    clampSidebarWidth, SIDEBAR_DEFAULT_W, SIDEBAR_COLLAPSED_W,
   } from "$lib/util";
   import type { ToolDefault } from "$lib/editor-model";
   import {
@@ -88,6 +89,9 @@
   // 左側歷史直列：可折疊、可拖拉寬度（72–320），寬度/折疊持久化 settings
   let tabStripWidth = $state(TAB_STRIP_DEFAULT_W);
   let tabStripCollapsed = $state(false);
+  // 最左側主選單欄：可折疊（圖示窄條）、可拖拉寬度（148–360），持久化 settings
+  let sidebarWidth = $state(SIDEBAR_DEFAULT_W);
+  let sidebarCollapsed = $state(false);
   let lastSavedSettings: Settings | null = null;
   let tabStripEl = $state<HTMLDivElement | undefined>(undefined);
   let settingsSaveSeq = 0;
@@ -186,6 +190,8 @@
     lastSavedSettings = s;
     tabStripWidth = clampTabStripWidth(s.tabStripWidth ?? TAB_STRIP_DEFAULT_W);
     tabStripCollapsed = s.tabStripCollapsed ?? false;
+    sidebarWidth = clampSidebarWidth(s.sidebarWidth ?? SIDEBAR_DEFAULT_W);
+    sidebarCollapsed = s.sidebarCollapsed ?? false;
     locale.set(s.language);
     document.documentElement.lang = s.language;
     applyThemeToDocument(s.theme);
@@ -205,18 +211,20 @@
     }
   }
 
-  /** 左欄寬度/折疊持久化（比照 setTheme：只改這兩欄，不覆蓋其他未存編輯）。 */
-  async function saveTabStripPrefs() {
+  /** 兩側欄（主選單＋歷史直列）寬度/折疊持久化：一次存四欄，
+      比照 setTheme 只改版面欄位，不覆蓋其他未存編輯，兩欄也不互相回退。 */
+  async function saveLayoutPrefs() {
     if (!settings) return;
-    const width = clampTabStripWidth(tabStripWidth);
-    tabStripWidth = width;
-    settings = { ...settings, tabStripWidth: width, tabStripCollapsed };
+    tabStripWidth = clampTabStripWidth(tabStripWidth);
+    sidebarWidth = clampSidebarWidth(sidebarWidth);
+    const layout = {
+      tabStripWidth, tabStripCollapsed, sidebarWidth, sidebarCollapsed,
+    };
+    settings = { ...settings, ...layout };
     // toolDefaults 以目前 settings 為準，避免 lastSaved 較舊時被回退
     const base = { ...(lastSavedSettings ?? settings), toolDefaults: settings.toolDefaults };
     try {
-      const saved = await api.saveSettings({
-        ...base, tabStripWidth: width, tabStripCollapsed,
-      });
+      const saved = await api.saveSettings({ ...base, ...layout });
       lastSavedSettings = { ...saved, theme: sanitizeTheme(saved.theme) };
     } catch (e) {
       showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
@@ -225,32 +233,65 @@
 
   function toggleTabStrip() {
     tabStripCollapsed = !tabStripCollapsed;
-    void saveTabStripPrefs();
+    void saveLayoutPrefs();
   }
 
-  /** 左欄右邊界拖拉改寬度；放開才持久化。拖拉不觸發分頁點擊（把手獨立元素）。 */
-  function startTabStripResize(e: PointerEvent) {
-    if (tabStripCollapsed) return;
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    void saveLayoutPrefs();
+  }
+
+  /** 側欄右邊界拖拉改寬度（主選單/歷史直列共用）；放開才持久化。
+      把手是獨立元素，拖拉不觸發 nav/分頁點擊。 */
+  function startPanelResize(
+    e: PointerEvent,
+    opts: {
+      collapsed: boolean;
+      width: number;
+      clamp: (v: number) => number;
+      set: (w: number) => void;
+    },
+  ) {
+    if (opts.collapsed) return;
     e.preventDefault();
     const startX = e.clientX;
-    const startW = tabStripWidth;
+    const startW = opts.width;
     const onMove = (ev: PointerEvent) => {
-      tabStripWidth = clampTabStripWidth(startW + (ev.clientX - startX));
+      opts.set(opts.clamp(startW + (ev.clientX - startX)));
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       document.body.style.cursor = "";
-      void saveTabStripPrefs();
+      void saveLayoutPrefs();
     };
     document.body.style.cursor = "ew-resize";
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
 
+  function startTabStripResize(e: PointerEvent) {
+    startPanelResize(e, {
+      collapsed: tabStripCollapsed, width: tabStripWidth,
+      clamp: clampTabStripWidth, set: (w) => (tabStripWidth = w),
+    });
+  }
+
+  function startSidebarResize(e: PointerEvent) {
+    startPanelResize(e, {
+      collapsed: sidebarCollapsed, width: sidebarWidth,
+      clamp: clampSidebarWidth, set: (w) => (sidebarWidth = w),
+    });
+  }
+
   function resetTabStripWidth() {
     tabStripWidth = TAB_STRIP_DEFAULT_W;
-    void saveTabStripPrefs();
+    void saveLayoutPrefs();
+  }
+
+  function resetSidebarWidth() {
+    sidebarWidth = SIDEBAR_DEFAULT_W;
+    void saveLayoutPrefs();
   }
 
   type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string; select?: boolean };
@@ -763,18 +804,33 @@
 </script>
 
 <div class="shell">
-  <aside class="sidebar">
+  <aside
+    class={["sidebar", sidebarCollapsed && "collapsed"]}
+    style="width:{sidebarCollapsed ? SIDEBAR_COLLAPSED_W : sidebarWidth}px"
+  >
     <div class="brand">
-      <div class="brand-icon"><Crop size={20} /></div>
-      <div>
-        <div class="brand-name">{$t.appName}</div>
-        <div class="muted small">{$t.tagline}</div>
-      </div>
+      <div class="brand-icon" title="{$t.appName} — {$t.tagline}"><Crop size={20} /></div>
+      {#if !sidebarCollapsed}
+        <div class="brand-text">
+          <div class="brand-name">{$t.appName}</div>
+          <div class="muted small brand-tagline">{$t.tagline}</div>
+        </div>
+      {/if}
+      <button
+        class="sidebar-toggle"
+        onclick={toggleSidebar}
+        title={sidebarCollapsed ? $t.nav.expand : $t.nav.collapse}
+        aria-label={sidebarCollapsed ? $t.nav.expand : $t.nav.collapse}
+        aria-expanded={!sidebarCollapsed}
+      >
+        {#if sidebarCollapsed}<PanelLeftOpen size={16} />{:else}<PanelLeftClose size={16} />{/if}
+      </button>
     </div>
     <nav>
       {#each navItems as item}
         <button
           class={["nav-item", view === item.id && "active"]}
+          title={item.label()}
           aria-label={item.label()}
           aria-current={view === item.id ? "page" : undefined}
           onclick={() => {
@@ -788,16 +844,37 @@
           }}
         >
           <item.icon size={18} />
-          {item.label()}
+          <span class="nav-label">{item.label()}</span>
         </button>
       {/each}
     </nav>
     <div class="sidebar-foot muted small">
-      {#if ffmpeg}
-        <span class={ffmpeg.found ? "ok" : ""}>{ffmpeg.found ? `● ${$t.home.ffmpegOk}` : `● ${$t.home.ffmpegNotReady}`}</span>
+      {#if sidebarCollapsed}
+        {#if ffmpeg}
+          <span
+            class={ffmpeg.found ? "ok" : ""}
+            title={ffmpeg.found ? $t.home.ffmpegOk : $t.home.ffmpegNotReady}
+          >●</span>
+        {/if}
+        {#if version}<div title="v{version}">v</div>{/if}
+      {:else}
+        {#if ffmpeg}
+          <span class={["foot-line", ffmpeg.found && "ok"]}>{ffmpeg.found ? `● ${$t.home.ffmpegOk}` : `● ${$t.home.ffmpegNotReady}`}</span>
+        {/if}
+        {#if version}<div>v{version}</div>{/if}
       {/if}
-      {#if version}<div>v{version}</div>{/if}
     </div>
+    {#if !sidebarCollapsed}
+      <div
+        class="panel-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={$t.nav.resize}
+        title={$t.nav.resize}
+        onpointerdown={startSidebarResize}
+        ondblclick={resetSidebarWidth}
+      ></div>
+    {/if}
   </aside>
 
   <main class="content">
@@ -940,7 +1017,7 @@
         {/if}
         </div>
         <!-- 右邊界拖拉把手：自由調整寬度，雙擊恢復預設 -->
-        <div class="tab-strip-resizer" role="separator" aria-orientation="vertical"
+        <div class="panel-resizer" role="separator" aria-orientation="vertical"
           aria-label={$t.editor.tabStripResize} title={$t.editor.tabStripResize}
           onpointerdown={startTabStripResize} ondblclick={resetTabStripWidth}></div>
         {/if}
@@ -1246,9 +1323,12 @@
 
 <style>
   .shell { display: flex; height: 100vh; }
+  /* 最左側主選單欄：可折疊（圖示窄條）、可拖拉寬度 148–360，狀態持久化 */
   .sidebar {
-    width: 216px;
+    position: relative;
     flex-shrink: 0;
+    box-sizing: border-box;
+    overflow: hidden;
     background: var(--surface);
     border-right: 1px solid var(--border);
     display: flex;
@@ -1256,16 +1336,27 @@
     padding: 18px 14px;
     gap: 20px;
   }
-  .brand { display: flex; gap: 11px; align-items: center; padding: 2px 6px; }
+  .sidebar.collapsed { padding: 18px 10px; align-items: center; }
+  .brand { display: flex; gap: 11px; align-items: center; padding: 2px 6px; min-width: 0; }
+  .sidebar.collapsed .brand { flex-direction: column; gap: 10px; padding: 0; }
   .brand-icon {
-    width: 38px; height: 38px;
+    width: 38px; height: 38px; flex-shrink: 0;
     border-radius: 10px;
     background: var(--accent);
     color: #fff;
     display: flex; align-items: center; justify-content: center;
   }
+  .brand-text { flex: 1; min-width: 0; }
+  .brand-name, .brand-tagline {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .brand-name { font-weight: 700; font-size: 17px; letter-spacing: 0.2px; }
-  nav { display: flex; flex-direction: column; gap: 4px; }
+  .sidebar-toggle {
+    border: none; background: transparent; padding: 4px; border-radius: 6px;
+    color: var(--muted); display: inline-flex; cursor: pointer; flex-shrink: 0;
+  }
+  .sidebar-toggle:hover { background: var(--surface-2); color: var(--text); }
+  nav { display: flex; flex-direction: column; gap: 4px; width: 100%; }
   .nav-item {
     border: none;
     background: transparent;
@@ -1273,11 +1364,26 @@
     padding: 10px 12px;
     border-radius: 9px;
     font-size: 14.5px;
+    min-width: 0;
   }
+  .nav-item :global(svg) { flex-shrink: 0; }
+  .nav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sidebar.collapsed .nav-item { justify-content: center; padding: 10px; }
+  .sidebar.collapsed .nav-label { display: none; }
   .nav-item:hover { background: var(--surface-2); }
   .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding: 0 6px; }
+  .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding: 0 6px; min-width: 0; }
+  .sidebar.collapsed .sidebar-foot { align-items: center; padding: 0; }
   .sidebar-foot .ok { color: var(--ok); }
+  .foot-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 側欄右邊界拖拉把手（主選單/歷史直列共用） */
+  .panel-resizer {
+    position: absolute; top: 0; right: -5px; width: 10px; height: 100%;
+    cursor: ew-resize; z-index: 5; touch-action: none;
+  }
+  .panel-resizer:hover { background: var(--accent-soft); }
+  /* 主選單 overflow:hidden 會裁掉伸出欄外的半邊把手，改完整落在欄內 */
+  .sidebar .panel-resizer { right: 0; }
   .content { flex: 1; overflow-y: auto; padding: 26px 30px; min-width: 0; }
   .keepalive { height: calc(100vh - 52px); min-height: 0; }
   .keepalive.trim-keepalive { height: auto; }
@@ -1302,11 +1408,6 @@
     display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0;
     overflow-y: auto; overflow-x: hidden; scrollbar-width: thin;
   }
-  .tab-strip-resizer {
-    position: absolute; top: 0; right: -5px; width: 10px; height: 100%;
-    cursor: ew-resize; z-index: 5; touch-action: none;
-  }
-  .tab-strip-resizer:hover { background: var(--accent-soft); }
   .tab-item {
     position: relative; flex-shrink: 0;
     padding: 4px; border-radius: 9px; cursor: pointer;

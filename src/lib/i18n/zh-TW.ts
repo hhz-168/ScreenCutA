@@ -7,6 +7,9 @@ export const zhTW = {
     trim: "影片剪輯",
     history: "歷史紀錄",
     settings: "設定",
+    collapse: "折疊主選單",
+    expand: "展開主選單",
+    resize: "拖拉調整主選單寬度（雙擊恢復預設）",
   },
   home: {
     captureTitle: "螢幕截取",

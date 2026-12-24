@@ -32,6 +32,11 @@ pub struct Settings {
     pub tab_strip_width: u32,
     #[serde(default)]
     pub tab_strip_collapsed: bool,
+    /// 最左側主選單欄寬度 px（148–360，load 時 clamp）與折疊狀態。
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -44,6 +49,18 @@ fn default_tab_strip_width() -> u32 {
 
 pub fn clamp_tab_strip_width(w: u32) -> u32 {
     w.clamp(TAB_STRIP_MIN_W, TAB_STRIP_MAX_W)
+}
+
+pub const SIDEBAR_MIN_W: u32 = 148;
+pub const SIDEBAR_MAX_W: u32 = 360;
+pub const SIDEBAR_DEFAULT_W: u32 = 216;
+
+fn default_sidebar_width() -> u32 {
+    SIDEBAR_DEFAULT_W
+}
+
+pub fn clamp_sidebar_width(w: u32) -> u32 {
+    w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
 }
 
 fn default_tool_defaults() -> serde_json::Value {
@@ -80,6 +97,8 @@ impl Default for Settings {
             tool_defaults: default_tool_defaults(),
             tab_strip_width: TAB_STRIP_DEFAULT_W,
             tab_strip_collapsed: false,
+            sidebar_width: SIDEBAR_DEFAULT_W,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -178,6 +197,7 @@ pub fn load(app: &AppHandle) -> Settings {
     }
     settings.theme = normalize_theme(&settings.theme).into();
     settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
+    settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
     if !settings.tool_defaults.is_object() {
         settings.tool_defaults = default_tool_defaults();
     }
@@ -336,6 +356,19 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(loaded.tab_strip_width, 200);
         assert!(loaded.tab_strip_collapsed);
+        // 主選單欄：預設 216/未折疊，往返與 clamp
+        assert_eq!(settings.sidebar_width, SIDEBAR_DEFAULT_W);
+        assert!(!settings.sidebar_collapsed);
+        settings.sidebar_width = 280;
+        settings.sidebar_collapsed = true;
+        save_to_path(&path, &settings).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.sidebar_width, 280);
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(clamp_sidebar_width(10), SIDEBAR_MIN_W);
+        assert_eq!(clamp_sidebar_width(9999), SIDEBAR_MAX_W);
+        assert_eq!(clamp_sidebar_width(216), 216);
         assert_eq!(clamp_tab_strip_width(10), TAB_STRIP_MIN_W);
         assert_eq!(clamp_tab_strip_width(9999), TAB_STRIP_MAX_W);
         assert_eq!(clamp_tab_strip_width(104), 104);
@@ -345,6 +378,8 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(loaded.tab_strip_width, TAB_STRIP_DEFAULT_W);
         assert!(!loaded.tab_strip_collapsed);
+        assert_eq!(loaded.sidebar_width, SIDEBAR_DEFAULT_W);
+        assert!(!loaded.sidebar_collapsed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

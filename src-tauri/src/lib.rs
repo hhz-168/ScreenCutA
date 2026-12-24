@@ -736,6 +736,7 @@ fn save_settings(
 ) -> Result<Settings, String> {
     require_main(&window)?;
     settings.tab_strip_width = settings::clamp_tab_strip_width(settings.tab_strip_width);
+    settings.sidebar_width = settings::clamp_sidebar_width(settings.sidebar_width);
     // 驗證：ffmpeg 路徑、fps、儲存目錄
     ffmpeg::validate_configured_ffmpeg(&settings.ffmpeg_path)?;
     if settings.record_fps == 0 || settings.record_fps > 60 {

@@ -16,13 +16,27 @@ export function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
-/** 左側歷史縮圖直列寬度（px）：可拖拉調整，持久化於 settings。 */
+/** 可折疊側欄寬度（px）：可拖拉調整，持久化於 settings。異常值回預設。 */
+export function clampPanelWidth(v: number, min: number, max: number, def: number): number {
+  if (!Number.isFinite(v)) return def;
+  return Math.round(clamp(v, min, max));
+}
+
+/** 左側歷史縮圖直列寬度。 */
 export const TAB_STRIP_MIN_W = 72;
 export const TAB_STRIP_MAX_W = 320;
 export const TAB_STRIP_DEFAULT_W = 104;
 export function clampTabStripWidth(v: number): number {
-  if (!Number.isFinite(v)) return TAB_STRIP_DEFAULT_W;
-  return Math.round(clamp(v, TAB_STRIP_MIN_W, TAB_STRIP_MAX_W));
+  return clampPanelWidth(v, TAB_STRIP_MIN_W, TAB_STRIP_MAX_W, TAB_STRIP_DEFAULT_W);
+}
+
+/** 最左側主選單欄寬度；折疊時固定圖示窄條寬。 */
+export const SIDEBAR_MIN_W = 148;
+export const SIDEBAR_MAX_W = 360;
+export const SIDEBAR_DEFAULT_W = 216;
+export const SIDEBAR_COLLAPSED_W = 64;
+export function clampSidebarWidth(v: number): number {
+  return clampPanelWidth(v, SIDEBAR_MIN_W, SIDEBAR_MAX_W, SIDEBAR_DEFAULT_W);
 }
 
 /** 編輯器「截取」壓平新圖的檔名：capture-YYYYMMDD-HHMMSS.png（本地時間）。 */
