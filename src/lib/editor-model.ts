@@ -1,4 +1,5 @@
-// ScreenCutA 自寫標註編輯器的純物件模型。
+// ScreenCutA 自寫標註編輯器的純物件模型（無界畫布，v0.5.0 起比照 MinorTool）。
+// 文件 = 無界平面 + 物件清單：第一張截圖只是普通圖片物件，標註/貼圖可任意超出、座標可為負。
 // SVG 負責物件呈現/選取/縮放；canvas 只在 Editor.svelte 用於馬賽克像素處理與匯出光柵化。
 // 本檔不依賴 DOM / Tauri，可由 node --test 直接驗證幾何、undo、專案檔與匯出 SVG。
 
@@ -86,13 +87,18 @@ export interface ElbowAnnotation extends BaseAnnotation {
   midRatio: number;
   arrowHead: boolean;
 }
-/** 貼上圖片物件；torn = 手撕邊（clip + 陰影），seed 為撕邊 deterministic 種子。 */
+/** 圖片物件（第一張截圖與貼上圖片同等地位）；torn = 手撕邊（clip + 陰影），seed 為撕邊 deterministic 種子。 */
 export interface ImageAnnotation extends BaseAnnotation {
   kind: "image";
   x: number; y: number; width: number; height: number;
   dataUrl: string;
   torn: boolean;
   seed: number;
+  /**
+   * true = 此物件就是 sidecar 對應的截圖檔本身：sidecar 存檔時不內嵌 dataUrl，
+   * 載入時由 Editor 以截圖檔內容填回。專案檔（.screencut.json）一律內嵌、不帶此旗標。
+   */
+  fileRef?: boolean;
 }
 
 export type Annotation =
@@ -106,17 +112,15 @@ export type Annotation =
   | ElbowAnnotation
   | ImageAnnotation;
 
+/**
+ * 專案檔 v2（無界畫布）：只有物件清單，圖片物件內嵌 dataUrl。
+ * parseProject 仍接受 v1（width/height/baseImage/baseTorn/baseSeed），
+ * 遷移時 baseImage 變成 (0,0) 的圖片物件插在最底層、原標註座標不變。
+ */
 export interface ProjectFile {
   format: "screencuta-project";
-  version: 1;
-  width: number;
-  height: number;
-  baseImage: string;
+  version: 2;
   annotations: Annotation[];
-  /** 底圖手撕邊（匯出時 clip + 陰影）。舊專案檔缺此欄位時視為 false。 */
-  baseTorn?: boolean;
-  /** 底圖撕邊種子（deterministic）。舊專案檔缺此欄位時視為 0。 */
-  baseSeed?: number;
 }
 
 export const PROJECT_EXTENSION = ".screencut.json";
@@ -169,6 +173,140 @@ export function boundsOf(a: Annotation): Bounds {
     case "step":
       return { x: a.x - a.radius, y: a.y - a.radius, width: a.radius * 2, height: a.radius * 2 };
   }
+}
+
+/**
+ * 視覺邊界：boundsOf 再含描邊/陰影溢出（匯出與 fit 用，避免裁掉陰影與粗描邊）。
+ * torn 圖片/文字陰影偏移 (+3,+4)；描邊以 strokeWidth/2 向外；文字描邊約 fontSize/8。
+ */
+export function visualBoundsOf(a: Annotation): Bounds {
+  const b = boundsOf(a);
+  let left = 0, top = 0, right = 0, bottom = 0;
+  switch (a.kind) {
+    case "rect": case "ellipse": {
+      const half = a.strokeWidth / 2;
+      left = top = right = bottom = half;
+      break;
+    }
+    case "image":
+      if (a.torn) { right = 3; bottom = 4; }
+      break;
+    case "text":
+      if (a.style === "torn") { right = 3; bottom = 4; }
+      else { const half = Math.max(2, a.fontSize / 8) / 2; left = top = right = bottom = half; }
+      break;
+    case "step": {
+      const half = Math.max(2, a.radius / 7) / 2;
+      left = top = right = bottom = half;
+      break;
+    }
+    default:
+      break; // arrow/elbow/pen/curve 的 boundsOf 已含 pad；mosaic 無溢出
+  }
+  return {
+    x: b.x - left, y: b.y - top,
+    width: b.width + left + right, height: b.height + top + bottom,
+  };
+}
+
+/** 多個 bounds 的聯集；空陣列回 null。座標可為負，不做任何 clamp。 */
+export function unionBounds(list: readonly Bounds[]): Bounds | null {
+  if (!list.length) return null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const b of list) {
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.width);
+    maxY = Math.max(maxY, b.y + b.height);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/** 可見物件的視覺聯集邊界；無可見物件回 null。 */
+export function contentBounds(items: readonly Annotation[]): Bounds | null {
+  return unionBounds(visibleAnnotations(items).map(visualBoundsOf));
+}
+
+export interface ExportOptions {
+  /** 匯出邊界四周額外邊距（px）。 */
+  padding?: number;
+  /** all = 全部可見內容聯集；firstImage = 僅最底層可見圖片物件的視覺邊界。 */
+  scope?: "all" | "firstImage";
+  /** transparent = 透明底；white = 白底。 */
+  background?: "transparent" | "white";
+}
+
+/**
+ * 匯出邊界（整數化：x/y 向下取整、右/下向上取整，負座標原樣保留供正規化）。
+ * 無可匯出內容回 null。
+ */
+export function exportBounds(
+  items: readonly Annotation[],
+  opts: ExportOptions = {},
+): Bounds | null {
+  const visible = visibleAnnotations(items);
+  let bounds: Bounds | null = null;
+  if (opts.scope === "firstImage") {
+    const first = visible.find((a) => a.kind === "image");
+    bounds = first ? visualBoundsOf(first) : contentBounds(items);
+  } else {
+    bounds = contentBounds(items);
+  }
+  if (!bounds) return null;
+  const padding = Math.max(0, Math.min(512, opts.padding ?? 0));
+  const x = Math.floor(bounds.x - padding);
+  const y = Math.floor(bounds.y - padding);
+  const right = Math.ceil(bounds.x + bounds.width + padding);
+  const bottom = Math.ceil(bounds.y + bounds.height + padding);
+  return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) };
+}
+
+/** 匯出尺寸是否在安全上限內（避免超大聯集邊界爆記憶體）。 */
+export function exportSizeOk(bounds: Bounds): boolean {
+  return bounds.width >= 1 && bounds.height >= 1
+    && bounds.width <= MAX_IMAGE_DIMENSION && bounds.height <= MAX_IMAGE_DIMENSION
+    && bounds.width * bounds.height <= MAX_IMAGE_PIXELS;
+}
+
+/** 檢視相機：文件座標 → 螢幕座標 = pan + doc * scale。 */
+export interface Camera { scale: number; pan: Point }
+
+/** fit 內容邊界到 viewport（四周留 margin，scale 上限 maxScale）；空內容回預設視野。 */
+export function fitCamera(
+  bounds: Bounds | null,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 32,
+  maxScale = 2,
+): Camera {
+  if (!bounds || bounds.width < 1 || bounds.height < 1 || viewportWidth < 10 || viewportHeight < 10) {
+    return { scale: 1, pan: { x: viewportWidth / 2, y: viewportHeight / 2 } };
+  }
+  const scale = Math.min(
+    (viewportWidth - margin) / bounds.width,
+    (viewportHeight - margin) / bounds.height,
+    maxScale,
+  );
+  const clamped = Math.min(8, Math.max(0.02, scale));
+  return {
+    scale: clamped,
+    pan: {
+      x: (viewportWidth - bounds.width * clamped) / 2 - bounds.x * clamped,
+      y: (viewportHeight - bounds.height * clamped) / 2 - bounds.y * clamped,
+    },
+  };
+}
+
+/** 以 viewport 內游標位置 (cx, cy) 為中心縮放（該文件點不動）。 */
+export function zoomCameraAt(camera: Camera, cx: number, cy: number, factor: number): Camera {
+  const next = Math.min(8, Math.max(0.02, camera.scale * factor));
+  return {
+    scale: next,
+    pan: {
+      x: cx - ((cx - camera.pan.x) / camera.scale) * next,
+      y: cy - ((cy - camera.pan.y) / camera.scale) * next,
+    },
+  };
 }
 
 export function translateAnnotation(a: Annotation, dx: number, dy: number): Annotation {
@@ -613,14 +751,17 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
         midRatio: clampNumber(r.midRatio, 0.05, 0.95, 0.5),
         arrowHead: r.arrowHead === true };
     case "image": {
-      // 貼上圖片沒有合法 dataUrl 就沒有內容，整筆拒絕（不像 mosaic 留灰框）
-      if (typeof r.dataUrl !== "string" || r.dataUrl.length > 32_000_000
-        || !IMAGE_DATA_URL.test(r.dataUrl)) return null;
+      // fileRef 物件（sidecar 的截圖本身）允許空 dataUrl，載入時由 Editor 填回；
+      // 其他圖片沒有合法 dataUrl 就沒有內容，整筆拒絕（不像 mosaic 留灰框）
+      const fileRef = r.fileRef === true;
+      const dataUrl = typeof r.dataUrl === "string" ? r.dataUrl : "";
+      if (!fileRef && (dataUrl.length > 32_000_000 || !IMAGE_DATA_URL.test(dataUrl))) return null;
+      if (fileRef && dataUrl && (dataUrl.length > 32_000_000 || !IMAGE_DATA_URL.test(dataUrl))) return null;
       return { ...base, kind: "image", x: finite(r.x), y: finite(r.y),
         width: clampNumber(r.width, 1, MAX_IMAGE_DIMENSION, 1),
         height: clampNumber(r.height, 1, MAX_IMAGE_DIMENSION, 1),
-        dataUrl: r.dataUrl, torn: r.torn === true,
-        seed: sanitizeSeed(r.seed) };
+        dataUrl, torn: r.torn === true,
+        seed: sanitizeSeed(r.seed), ...(fileRef ? { fileRef: true } : {}) };
     }
     case "text": {
       const text = typeof r.text === "string" ? r.text.slice(0, 2000) : "";
@@ -653,8 +794,49 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
   }
 }
 
-export function serializeProject(p: ProjectFile): string {
-  return JSON.stringify(p);
+/**
+ * 存檔前清理：mosaic 的 dataUrl 是衍生快取（由下方合成畫面即時產生），不入檔；
+ * sidecar 的 fileRef 圖片不內嵌 dataUrl（就是截圖檔本身）。
+ */
+function stripForSave(items: readonly Annotation[], stripFileRef: boolean): Annotation[] {
+  return cloneAnnotations(items).map((a) => {
+    if (a.kind === "mosaic") return { ...a, dataUrl: "" };
+    if (a.kind === "image" && stripFileRef && a.fileRef) return { ...a, dataUrl: "" };
+    if (a.kind === "image" && !stripFileRef) {
+      const { fileRef: _drop, ...rest } = a;
+      return rest as Annotation;
+    }
+    return a;
+  });
+}
+
+function sanitizeAnnotations(raw: unknown, errMsg: string): Annotation[] {
+  if (!Array.isArray(raw) || raw.length > MAX_ANNOTATIONS) throw new Error(errMsg);
+  const budget = { left: MAX_TOTAL_POINTS };
+  return raw
+    .map((a) => sanitizeAnnotation(a, budget))
+    .filter((a): a is Annotation => a !== null);
+}
+
+/** v1 底圖 → 普通圖片物件（遷移用，插在最底層）。 */
+function migratedBaseImage(
+  dataUrl: string, width: number, height: number,
+  torn: unknown, seed: unknown, fileRef: boolean,
+): ImageAnnotation {
+  return {
+    id: newId(), kind: "image", x: 0, y: 0, width, height,
+    dataUrl, torn: torn === true, seed: sanitizeSeed(seed),
+    color: "#e11d48", strokeWidth: 4, opacity: 1, visible: true, locked: false,
+    ...(fileRef ? { fileRef: true } : {}),
+  };
+}
+
+export function serializeProject(p: { annotations: readonly Annotation[] }): string {
+  return JSON.stringify({
+    format: "screencuta-project",
+    version: 2,
+    annotations: stripForSave(p.annotations, false),
+  });
 }
 
 export function parseProject(text: string): ProjectFile {
@@ -663,51 +845,40 @@ export function parseProject(text: string): ProjectFile {
   try { raw = JSON.parse(text); } catch { throw new Error("專案檔不是有效的 JSON"); }
   if (!raw || typeof raw !== "object") throw new Error("專案檔格式不正確");
   const r = raw as Record<string, unknown>;
-  if (r.format !== "screencuta-project" || r.version !== 1) {
+  if (r.format !== "screencuta-project" || (r.version !== 1 && r.version !== 2)) {
     throw new Error("不是 ScreenCutA 專案檔（.screencut.json）");
   }
+  const annotations = sanitizeAnnotations(r.annotations, "專案標註數量不合法");
+  if (r.version === 2) {
+    return { format: "screencuta-project", version: 2, annotations };
+  }
+  // v1 遷移：baseImage 變 (0,0) 圖片物件，baseTorn/baseSeed 轉到該物件，標註座標不變
   const width = typeof r.width === "number" ? Math.round(r.width) : 0;
   const height = typeof r.height === "number" ? Math.round(r.height) : 0;
   if (width < 1 || height < 1 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) throw new Error("專案圖片尺寸不合法");
   if (typeof r.baseImage !== "string" || r.baseImage.length > 90_000_000 || !IMAGE_DATA_URL.test(r.baseImage)) {
     throw new Error("專案底圖不合法");
   }
-  if (!Array.isArray(r.annotations) || r.annotations.length > MAX_ANNOTATIONS) {
-    throw new Error("專案標註數量不合法");
-  }
-  const budget = { left: MAX_TOTAL_POINTS };
-  const annotations = r.annotations
-    .map((a) => sanitizeAnnotation(a, budget))
-    .filter((a): a is Annotation => a !== null);
-  return { format: "screencuta-project", version: 1, width, height, baseImage: r.baseImage,
-    annotations, baseTorn: r.baseTorn === true, baseSeed: sanitizeSeed(r.baseSeed) };
+  const base = migratedBaseImage(r.baseImage, width, height, r.baseTorn, r.baseSeed, false);
+  return { format: "screencuta-project", version: 2, annotations: [base, ...annotations] };
 }
 
 /**
- * Sidecar 標註檔：與截圖同目錄的伴隨檔（shot.png.screencut.json），
- * 只存標註與底圖尺寸，不內嵌底圖。
+ * Sidecar 標註檔 v2：與截圖同目錄的伴隨檔（shot.png.screencut.json），
+ * 存全部物件；截圖本身是 fileRef 圖片物件（不內嵌 dataUrl，載入時填回）。
+ * parseSidecar 仍接受 v1（width/height/annotations/baseTorn/baseSeed）並遷移。
  */
 export interface SidecarFile {
   format: "screencuta-sidecar";
-  version: 1;
-  width: number;
-  height: number;
+  version: 2;
   annotations: Annotation[];
-  /** 底圖手撕邊。舊標註檔缺此欄位時視為 false。 */
-  baseTorn?: boolean;
-  /** 底圖撕邊種子（deterministic）。舊標註檔缺此欄位時視為 0。 */
-  baseSeed?: number;
 }
 
-export function serializeSidecar(s: Omit<SidecarFile, "format" | "version">): string {
+export function serializeSidecar(s: { annotations: readonly Annotation[] }): string {
   return JSON.stringify({
     format: "screencuta-sidecar",
-    version: 1,
-    width: s.width,
-    height: s.height,
-    annotations: s.annotations,
-    baseTorn: s.baseTorn === true,
-    baseSeed: sanitizeSeed(s.baseSeed),
+    version: 2,
+    annotations: stripForSave(s.annotations, true),
   });
 }
 
@@ -717,21 +888,19 @@ export function parseSidecar(text: string): SidecarFile {
   try { raw = JSON.parse(text); } catch { throw new Error("標註檔不是有效的 JSON"); }
   if (!raw || typeof raw !== "object") throw new Error("標註檔格式不正確");
   const r = raw as Record<string, unknown>;
-  if (r.format !== "screencuta-sidecar" || r.version !== 1) {
+  if (r.format !== "screencuta-sidecar" || (r.version !== 1 && r.version !== 2)) {
     throw new Error("不是 ScreenCutA 標註檔（sidecar）");
   }
+  const annotations = sanitizeAnnotations(r.annotations, "標註檔標註數量不合法");
+  if (r.version === 2) {
+    return { format: "screencuta-sidecar", version: 2, annotations };
+  }
+  // v1 遷移：底圖尺寸/baseTorn/baseSeed → fileRef 圖片物件 (0,0)，標註座標不變
   const width = typeof r.width === "number" ? Math.round(r.width) : 0;
   const height = typeof r.height === "number" ? Math.round(r.height) : 0;
   if (width < 1 || height < 1 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) throw new Error("標註檔圖片尺寸不合法");
-  if (!Array.isArray(r.annotations) || r.annotations.length > MAX_ANNOTATIONS) {
-    throw new Error("標註檔標註數量不合法");
-  }
-  const budget = { left: MAX_TOTAL_POINTS };
-  const annotations = r.annotations
-    .map((a) => sanitizeAnnotation(a, budget))
-    .filter((a): a is Annotation => a !== null);
-  return { format: "screencuta-sidecar", version: 1, width, height, annotations,
-    baseTorn: r.baseTorn === true, baseSeed: sanitizeSeed(r.baseSeed) };
+  const base = migratedBaseImage("", width, height, r.baseTorn, r.baseSeed, true);
+  return { format: "screencuta-sidecar", version: 2, annotations: [base, ...annotations] };
 }
 
 /** 每工具的預設樣式（切換工具時套用；由 UI 持久化，讀回時走 sanitizeToolDefaults）。 */
@@ -901,20 +1070,44 @@ function annotationSvg(a: Annotation, index = 0): string {
 }
 
 /**
- * 匯出用完整 SVG：viewBox 恰為截圖像素，超出底圖的標註由 viewport 裁切；隱藏標註不匯出。
- * baseTorn 時底圖以 tornPaperPath clip 並加陰影，撕邊外露出白底 rect（匯出 PNG 白底、陰影可見）。
+ * 合成 SVG：把可見物件渲染在指定文件邊界內（viewBox 可含負座標）。
+ * 匯出與馬賽克取樣（下方合成畫面）共用。background 省略 = 透明底。
  */
-export function buildExportSvg(p: ProjectFile): string {
-  const body = visibleAnnotations(p.annotations)
+export function buildCompositeSvg(
+  items: readonly Annotation[],
+  bounds: Bounds,
+  background?: "transparent" | "white",
+): string {
+  const body = visibleAnnotations(items)
     .map((a, i) => annotationSvg(a, i)).join("");
-  const baseImg = (extra: string) =>
-    `<image x="0" y="0" width="${p.width}" height="${p.height}" preserveAspectRatio="none" href="${p.baseImage}"${extra}/>`;
-  let base = baseImg("");
-  if (p.baseTorn === true) {
-    const seed = Number.isFinite(p.baseSeed) ? (p.baseSeed as number) : 0;
-    const shadow = tornPaperPath(3, 4, p.width, p.height, seed);
-    const clip = tornPaperPath(0, 0, p.width, p.height, seed);
-    base = `<path d="${shadow}" fill="rgba(0,0,0,0.25)"/><clipPath id="torn-base"><path d="${clip}"/></clipPath>${baseImg(` clip-path="url(#torn-base)"`)}`;
-  }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${p.width}" height="${p.height}" viewBox="0 0 ${p.width} ${p.height}"><rect width="${p.width}" height="${p.height}" fill="#ffffff"/>${base}${body}</svg>`;
+  const bg = background === "white"
+    ? `<rect x="${num(bounds.x)}" y="${num(bounds.y)}" width="${num(bounds.width)}" height="${num(bounds.height)}" fill="#ffffff"/>`
+    : "";
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${num(bounds.width)}" height="${num(bounds.height)}" viewBox="${num(bounds.x)} ${num(bounds.y)} ${num(bounds.width)} ${num(bounds.height)}">${bg}${body}</svg>`;
+}
+
+export interface ExportResult {
+  svg: string;
+  /** 整數化後的匯出邊界（文件座標，可含負值）。 */
+  bounds: Bounds;
+  width: number;
+  height: number;
+}
+
+/**
+ * 匯出 SVG（無界畫布）：預設全部可見內容聯集邊界、透明底、1:1 像素，
+ * 超出第一張圖或負座標的物件不裁切。無可匯出內容回 null。
+ */
+export function buildExportSvg(
+  items: readonly Annotation[],
+  opts: ExportOptions = {},
+): ExportResult | null {
+  const bounds = exportBounds(items, opts);
+  if (!bounds) return null;
+  return {
+    svg: buildCompositeSvg(items, bounds, opts.background ?? "transparent"),
+    bounds,
+    width: bounds.width,
+    height: bounds.height,
+  };
 }

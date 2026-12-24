@@ -3,13 +3,14 @@
   import { t, fmt } from "$lib/i18n";
   import { api } from "$lib/api";
   import {
-    History, boundsOf, buildExportSvg, cloneAnnotations, estimateTextSize, mosaicGrid,
+    History, boundsOf, buildCompositeSvg, buildExportSvg, cloneAnnotations, contentBounds,
+    estimateTextSize, exportSizeOk, fitCamera, mosaicGrid,
     newId, nextStepValue, parseProject, parseSidecar, resizeAnnotation, resizeBounds,
     serializeProject, serializeSidecar, simplifyPoints, tornPaperPath, translateAnnotation,
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
-    curvePath, elbowPath, elbowPoints, lineArrowHead,
+    curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
-    type Annotation, type Bounds, type Handle, type Point, type ProjectFile, type Tool,
+    type Annotation, type Bounds, type ExportOptions, type Handle, type Point, type Tool,
     type TextAnnotation, type ToolDefault,
   } from "$lib/editor-model";
 
@@ -22,7 +23,7 @@
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
     Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, Trash2, StickyNote,
-    Spline, Waypoints, ClipboardPaste, Scissors, Bookmark, RotateCcw,
+    Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw,
   } from "@lucide/svelte";
 
   // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
@@ -61,12 +62,13 @@
   let loadError = $state("");
   let busy = $state(false);
   let baseName = "screencut";
-  let baseDataUrl = $state("");
-  let imgW = $state(0);
-  let imgH = $state(0);
-  let baseImageEl: HTMLImageElement | null = null;
-  let baseTorn = $state(false);
-  let baseSeed = $state(0);
+  // 無界畫布：第一張截圖只是普通圖片物件，沒有底圖狀態。
+  let viewportW = $state(0);
+  let viewportH = $state(0);
+  // 匯出選項：範圍（全部內容/僅第一張圖）、邊距、背景（透明/白）
+  let exportScope = $state<NonNullable<ExportOptions["scope"]>>("all");
+  let exportPadding = $state(0);
+  let exportBackground = $state<NonNullable<ExportOptions["background"]>>("transparent");
   // clipPath id 需跨 keep-alive 多個 Editor 實例唯一
   const clipUid = `sc-${Math.random().toString(36).slice(2, 9)}`;
   function clipIdFor(id: string): string {
@@ -181,7 +183,7 @@
   const history = new History();
   let canUndo = $state(false);
   let canRedo = $state(false);
-  const EMPTY_SIG = JSON.stringify({ a: [], t: false, s: 0 });
+  const EMPTY_SIG = "[]";
   let baselineSig = EMPTY_SIG;
   let sidecarSig = EMPTY_SIG;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -240,7 +242,9 @@
     onDirtyChange?.(next);
   }
   function currentSig(): string {
-    return JSON.stringify({ a: annotations, t: baseTorn, s: baseSeed });
+    // mosaic dataUrl 是衍生快取，不計入 dirty/autosave 簽名（避免刷新迴圈）
+    return JSON.stringify(annotations.map((a) =>
+      a.kind === "mosaic" ? { ...a, dataUrl: "" } : a));
   }
   function refreshDirty() {
     const sig = currentSig();
@@ -268,8 +272,7 @@
     if (sig === sidecarSig) return;
     try {
       await api.writeSidecar(imagePath, serializeSidecar({
-        width: imgW, height: imgH, annotations: cloneAnnotations(annotations),
-        baseTorn, baseSeed,
+        annotations: cloneAnnotations(annotations),
       }));
       sidecarSig = sig;
       setDirty(currentSig() !== sidecarSig);
@@ -277,11 +280,6 @@
       // 截圖目錄外的圖片（dialog 開啟）不自動存，之後不再嘗試
       autosaveDisabled = true;
     }
-  }
-  function toggleBaseTorn() {
-    baseTorn = !baseTorn;
-    if (baseTorn && !baseSeed) baseSeed = Math.floor(Math.random() * 2 ** 31);
-    refreshDirty();
   }
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
@@ -317,43 +315,39 @@
         baseName = fileNameOf(scenePath);
         const project = parseProject(await api.readTextFile(scenePath));
         if (cancelled) return;
-        baseDataUrl = project.baseImage;
-        imgW = project.width; imgH = project.height;
         annotations = project.annotations;
-        baseTorn = project.baseTorn === true;
-        baseSeed = project.baseSeed ?? 0;
       } else if (imagePath) {
         baseName = fileNameOf(imagePath);
         const base64 = await api.readFileBase64(imagePath);
         if (cancelled) return;
-        baseDataUrl = `data:${mimeOf(imagePath)};base64,${base64}`;
-        const img = await loadHtmlImage(baseDataUrl);
+        const dataUrl = `data:${mimeOf(imagePath)};base64,${base64}`;
+        const img = await loadHtmlImage(dataUrl);
         if (cancelled) return;
-        imgW = img.naturalWidth; imgH = img.naturalHeight;
-        annotations = [];
-        baseTorn = false;
-        baseSeed = 0;
-        // MinorTool 作法：開啟分頁自動還原 sidecar 標註狀態
+        // 第一張截圖 = 普通圖片物件（fileRef，sidecar 不內嵌）
+        const firstImage: ImageAnnotation = {
+          id: newId(), kind: "image", x: 0, y: 0,
+          width: img.naturalWidth, height: img.naturalHeight,
+          dataUrl, torn: false, seed: 0, fileRef: true,
+          color: "#e11d48", strokeWidth: 4, opacity: 1, visible: true, locked: false,
+        };
+        annotations = [firstImage];
+        // MinorTool 作法：開啟分頁自動還原 sidecar 物件狀態（v1 自動遷移）
         try {
           const sidecarText = await api.readSidecar(imagePath);
           if (!cancelled && sidecarText) {
             const sidecar = parseSidecar(sidecarText);
-            if (sidecar.width === imgW && sidecar.height === imgH) {
-              annotations = sidecar.annotations;
-              baseTorn = sidecar.baseTorn === true;
-              baseSeed = sidecar.baseSeed ?? 0;
-            }
+            annotations = sidecar.annotations.map((a) =>
+              a.kind === "image" && a.fileRef ? { ...a, dataUrl } : a);
           }
         } catch { /* sidecar 損壞不擋開啟圖片 */ }
       }
-      baseImageEl = await loadHtmlImage(baseDataUrl);
       if (cancelled) return;
-      annotations = annotations.map((a) => a.kind === "mosaic" && !a.dataUrl ? { ...a, dataUrl: makeMosaic(a) } : a);
       baselineSig = currentSig();
       sidecarSig = baselineSig;
       loaded = true;
       await tick();
       fit();
+      void refreshMosaics();
       const launch = await api.getLaunchTarget().catch(() => null);
       if (!cancelled && (launch as any)?.autoExport) later(() => doExportPng(), 600);
       if (!cancelled && (launch as any)?.verifyCtx) {
@@ -371,32 +365,37 @@
     }
   }
 
+  function syncViewportSize() {
+    if (!viewport) return;
+    viewportW = viewport.clientWidth;
+    viewportH = viewport.clientHeight;
+  }
   function fit() {
-    if (!viewport || !imgW || !imgH) return;
-    const w = viewport.clientWidth;
-    const h = viewport.clientHeight;
-    if (w < 10 || h < 10) return;
-    scale = Math.min((w - 32) / imgW, (h - 32) / imgH, 2);
-    pan = { x: (w - imgW * scale) / 2, y: (h - imgH * scale) / 2 };
+    if (!viewport) return;
+    syncViewportSize();
+    if (viewportW < 10 || viewportH < 10) return;
+    const camera = fitCamera(contentBounds(annotations), viewportW, viewportH);
+    scale = camera.scale;
+    pan = camera.pan;
     fitMode = true;
   }
   function zoom100() {
     if (!viewport) return;
+    syncViewportSize();
+    const bounds = contentBounds(annotations);
+    const cx = bounds ? bounds.x + bounds.width / 2 : 0;
+    const cy = bounds ? bounds.y + bounds.height / 2 : 0;
     scale = 1;
-    pan = { x: (viewport.clientWidth - imgW) / 2, y: (viewport.clientHeight - imgH) / 2 };
+    pan = { x: viewportW / 2 - cx, y: viewportH / 2 - cy };
     fitMode = false;
   }
   function zoomAt(clientX: number, clientY: number, factor: number) {
     if (!viewport) return;
     const rect = viewport.getBoundingClientRect();
-    const cx = clientX - rect.left;
-    const cy = clientY - rect.top;
-    const next = Math.min(8, Math.max(0.05, scale * factor));
-    pan = {
-      x: cx - ((cx - pan.x) / scale) * next,
-      y: cy - ((cy - pan.y) / scale) * next,
-    };
-    scale = next;
+    const camera = zoomCameraAt(
+      { scale, pan }, clientX - rect.left, clientY - rect.top, factor);
+    scale = camera.scale;
+    pan = camera.pan;
     fitMode = false;
   }
 
@@ -453,7 +452,10 @@
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("pointerdown", onWindowPointerDown, true);
-    const ro = new ResizeObserver(() => { if (active && loaded && fitMode) fit(); });
+    const ro = new ResizeObserver(() => {
+      syncViewportSize();
+      if (active && loaded && fitMode) fit();
+    });
     if (viewport) ro.observe(viewport);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
@@ -485,28 +487,92 @@
       y: (e.clientY - rect.top - pan.y) / scale,
     };
   }
-  function clampToImage(p: Point): Point {
-    return { x: Math.min(imgW, Math.max(0, p.x)), y: Math.min(imgH, Math.max(0, p.y)) };
+  /** 無界畫布：座標不 clamp 在任何圖片內，只防極端值。 */
+  function clampPoint(p: Point): Point {
+    return { x: Math.min(100000, Math.max(-100000, p.x)), y: Math.min(100000, Math.max(-100000, p.y)) };
   }
 
-  function makeMosaic(a: { x: number; y: number; width: number; height: number; blockSize: number }): string {
-    if (!baseImageEl || a.width < 1 || a.height < 1) return "";
-    const { cols, rows } = mosaicGrid(a.width, a.height, a.blockSize);
-    const small = document.createElement("canvas");
-    small.width = cols; small.height = rows;
-    const sctx = small.getContext("2d")!;
-    sctx.drawImage(baseImageEl, a.x, a.y, a.width, a.height, 0, 0, cols, rows);
-    const out = document.createElement("canvas");
-    out.width = Math.max(1, Math.round(a.width));
-    out.height = Math.max(1, Math.round(a.height));
-    const octx = out.getContext("2d")!;
-    octx.imageSmoothingEnabled = false;
-    octx.drawImage(small, 0, 0, out.width, out.height);
-    return out.toDataURL("image/png");
+  // ---- 馬賽克：對其下方合成畫面取樣 pixelate（無界模型，蓋跨任何物件都成立）----
+  const mosaicCache = new Map<string, string>();
+  let mosaicRefreshing = false;
+  let mosaicQueued = false;
+
+  function mosaicSignature(index: number): string {
+    const a = annotations[index];
+    if (a.kind !== "mosaic") return "";
+    const below = annotations.slice(0, index).map((b) =>
+      b.kind === "mosaic" ? { ...b, dataUrl: "" } : b);
+    return JSON.stringify({ r: [a.x, a.y, a.width, a.height, a.blockSize], below });
   }
-  function refreshMosaic(a: Annotation): Annotation {
-    return a.kind === "mosaic" ? { ...a, dataUrl: makeMosaic(a) } : a;
+
+  async function svgToCanvas(svg: string, width: number, height: number): Promise<HTMLCanvasElement> {
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
+    try {
+      const img = await loadHtmlImage(url);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
+      canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return canvas;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
+
+  /** 重算所有簽名已變的馬賽克（下方物件/位置/格大小變更）；回傳最新 annotations。 */
+  async function refreshMosaics(): Promise<Annotation[]> {
+    if (mosaicRefreshing) {
+      mosaicQueued = true;
+      return annotations;
+    }
+    mosaicRefreshing = true;
+    try {
+      for (let i = 0; i < annotations.length; i++) {
+        const a = annotations[i];
+        if (a.kind !== "mosaic" || a.visible === false || a.width < 1 || a.height < 1) continue;
+        const sig = mosaicSignature(i);
+        if (mosaicCache.get(a.id) === sig && a.dataUrl) continue;
+        const below = annotations.slice(0, i);
+        const svg = buildCompositeSvg(below, { x: a.x, y: a.y, width: a.width, height: a.height });
+        const { cols, rows } = mosaicGrid(a.width, a.height, a.blockSize);
+        const full = await svgToCanvas(svg, a.width, a.height);
+        const small = document.createElement("canvas");
+        small.width = cols; small.height = rows;
+        small.getContext("2d")!.drawImage(full, 0, 0, cols, rows);
+        const out = document.createElement("canvas");
+        out.width = Math.max(1, Math.round(a.width));
+        out.height = Math.max(1, Math.round(a.height));
+        const octx = out.getContext("2d")!;
+        octx.imageSmoothingEnabled = false;
+        octx.drawImage(small, 0, 0, out.width, out.height);
+        const dataUrl = out.toDataURL("image/png");
+        mosaicCache.set(a.id, sig);
+        // 期間物件可能被移動/刪除：只在簽名仍一致時套用
+        const nowIndex = annotations.findIndex((b) => b.id === a.id);
+        if (nowIndex >= 0 && mosaicSignature(nowIndex) === sig) {
+          replaceAnnotation({ ...(annotations[nowIndex] as typeof a), dataUrl });
+        }
+      }
+    } catch {
+      // 馬賽克取樣失敗保留舊 dataUrl，不擋編輯
+    } finally {
+      mosaicRefreshing = false;
+      if (mosaicQueued) {
+        mosaicQueued = false;
+        void refreshMosaics();
+      }
+    }
+    return annotations;
+  }
+
+  // 物件任何變更（拖曳中也算）debounce 重算馬賽克；簽名不含 mosaic dataUrl，不會迴圈
+  let mosaicTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    void annotations;
+    if (!loaded) return;
+    if (mosaicTimer) clearTimeout(mosaicTimer);
+    mosaicTimer = setTimeout(() => { void refreshMosaics(); }, 150);
+  });
 
   function textSizeFor(a: TextAnnotation, value: string): { width: number; height: number } {
     if (a.style === "torn") {
@@ -582,7 +648,7 @@
     if (e.button !== 0) return;
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
-    const point = clampToImage(toImagePoint(e));
+    const point = clampPoint(toImagePoint(e));
     if (handleEl && selected && selectedIds.length === 1 && !selected.locked) {
       drag = {
         type: "resize", id: selected.id, handle: handleEl.dataset.handle as Handle,
@@ -652,7 +718,7 @@
       fitMode = false;
       return;
     }
-    const point = clampToImage(toImagePoint(e));
+    const point = clampPoint(toImagePoint(e));
     if (drag.type === "draw") {
       const current = annotations.find((a) => a.id === (drag as any).id);
       if (!current) return;
@@ -721,18 +787,12 @@
       } else {
         let next = current;
         if (next.kind === "pen" || next.kind === "curve") next = { ...next, points: simplifyPoints(next.points) };
-        next = refreshMosaic(next);
         replaceAnnotation(next);
         setSelection([next.id]);
         tool = "select";
       }
-    } else if (finished.type === "move" && finished.pushed) {
-      const ids = new Set(finished.ids);
-      annotations = annotations.map((a) => ids.has(a.id) ? refreshMosaic(a) : a);
-    } else if (finished.type === "resize" && finished.pushed) {
-      const current = annotations.find((a) => a.id === finished.id);
-      if (current) replaceAnnotation(refreshMosaic(current));
     }
+    // move/resize/draw 結束後馬賽克由 $effect debounce 重算
     refreshDirty();
   }
 
@@ -843,7 +903,7 @@
       const copy = translateAnnotation(cloneAnnotations([a])[0], 16, 16);
       copy.id = newId();
       copy.locked = false;
-      return refreshMosaic(copy);
+      return copy;
     });
     annotations = [...annotations, ...copies];
     setSelection(copies.map((a) => a.id));
@@ -873,12 +933,18 @@
         return;
       }
       const def = defaultForKey("image");
-      const fit = Math.min(1, (imgW * 0.8) / Math.max(1, img.width), (imgH * 0.8) / Math.max(1, img.height));
+      // 貼在目前視野中央（文件座標），大小不超過視野 80%
+      syncViewportSize();
+      const viewW = (viewportW || 960) / scale;
+      const viewH = (viewportH || 640) / scale;
+      const fit = Math.min(1, (viewW * 0.8) / Math.max(1, img.width), (viewH * 0.8) / Math.max(1, img.height));
       const width = Math.max(1, img.width * fit);
       const height = Math.max(1, img.height * fit);
+      const centerX = ((viewportW || 960) / 2 - pan.x) / scale;
+      const centerY = ((viewportH || 640) / 2 - pan.y) / scale;
       const created: ImageAnnotation = {
         id: newId(), kind: "image",
-        x: (imgW - width) / 2, y: (imgH - height) / 2, width, height,
+        x: centerX - width / 2, y: centerY - height / 2, width, height,
         dataUrl: img.dataUrl, torn: false,
         seed: Math.floor(Math.random() * 2 ** 31),
         color: def.color, strokeWidth: def.strokeWidth, opacity: def.opacity,
@@ -988,7 +1054,6 @@
         next = { ...next, radius: Math.max(12, next.fontSize / 1.05) };
       }
       if (next.kind === "mosaic" && (patch as any).blockSize) {
-        next = refreshMosaic(next);
       }
       return next;
     });
@@ -1056,7 +1121,6 @@
       return [
         { label: $t.editor.pasteFromClipboard, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
         { label: $t.editor.pasteObject, disabled: !clipboard.length, action: close(pasteClipboard) },
-        { label: $t.editor.baseTorn, action: close(toggleBaseTorn) },
         { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => setSelection(annotations.map((a) => a.id))) },
         "sep",
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
@@ -1122,26 +1186,21 @@
     refreshDirty();
   }
 
-  function currentProject(): ProjectFile {
-    return { format: "screencuta-project", version: 1, width: imgW, height: imgH, baseImage: baseDataUrl, annotations: cloneAnnotations(annotations), baseTorn, baseSeed };
-  }
   async function exportPngBlob(): Promise<Blob> {
-    if (!loaded || !imgW) throw new Error($t.editor.notReady);
-    const svg = buildExportSvg(currentProject());
-    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
-    try {
-      const img = await loadHtmlImage(url);
-      const canvas = document.createElement("canvas");
-      canvas.width = imgW; canvas.height = imgH;
-      const ctx = canvas.getContext("2d")!;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, imgW, imgH);
-      ctx.drawImage(img, 0, 0, imgW, imgH);
-      return await new Promise<Blob>((resolve, reject) =>
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png"));
-    } finally {
-      URL.revokeObjectURL(url);
+    if (!loaded) throw new Error($t.editor.notReady);
+    const current = await refreshMosaics();
+    const result = buildExportSvg(current, {
+      scope: exportScope, padding: exportPadding, background: exportBackground,
+    });
+    if (!result) throw new Error($t.editor.exportEmpty);
+    if (!exportSizeOk(result.bounds)) {
+      throw new Error(fmt($t.editor.exportTooLarge, {
+        width: result.width, height: result.height,
+      }));
     }
+    const canvas = await svgToCanvas(result.svg, result.width, result.height);
+    return await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png"));
   }
   async function blobToBase64(blob: Blob): Promise<string> {
     const buf = new Uint8Array(await blob.arrayBuffer());
@@ -1172,7 +1231,7 @@
   async function doSaveScene() {
     busy = true;
     try {
-      const path = await api.saveTextFile(serializeProject(currentProject()), `${baseName}.screencut.json`);
+      const path = await api.saveTextFile(serializeProject({ annotations }), `${baseName}.screencut.json`);
       markSaved();
       onToast(fmt($t.editor.sceneSaved, { path }));
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
@@ -1243,6 +1302,26 @@
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     <span class="spacer"></span>
+    <label class="export-opt">{$t.editor.exportScope}
+      <select bind:value={exportScope} aria-label={$t.editor.exportScope}>
+        <option value="all">{$t.editor.exportScopeAll}</option>
+        <option value="firstImage">{$t.editor.exportScopeFirst}</option>
+      </select>
+    </label>
+    <label class="export-opt">{$t.editor.exportPadding}
+      <select bind:value={exportPadding} aria-label={$t.editor.exportPadding}>
+        <option value={0}>0</option>
+        <option value={8}>8</option>
+        <option value={16}>16</option>
+        <option value={32}>32</option>
+      </select>
+    </label>
+    <label class="export-opt">{$t.editor.exportBackground}
+      <select bind:value={exportBackground} aria-label={$t.editor.exportBackground}>
+        <option value="transparent">{$t.editor.exportTransparent}</option>
+        <option value="white">{$t.editor.exportWhite}</option>
+      </select>
+    </label>
     <button class="primary" disabled={!loaded || busy} onclick={doExportPng} aria-label={$t.editor.exportPng}>
       <Download size={16} />{$t.editor.exportPng}
     </button>
@@ -1281,6 +1360,7 @@
 
       <div
         class="viewport"
+        style="background-position:{pan.x}px {pan.y}px;background-size:{24 * scale}px {24 * scale}px"
         bind:this={viewport}
         role="application"
         aria-label={$t.nav.editor}
@@ -1292,32 +1372,18 @@
         oncontextmenu={onContextMenu}
       >
         {#if loaded}
-          <div
-            class="stage"
-            style="width:{imgW}px;height:{imgH}px;transform:translate({pan.x}px,{pan.y}px) scale({scale});"
-          >
-            <svg width={imgW} height={imgH} viewBox="0 0 {imgW} {imgH}" aria-hidden="true">
-              <defs>
-                {#if baseTorn}
-                  <clipPath id={clipIdFor("base")}>
-                    <path d={tornPaperPath(0, 0, imgW, imgH, baseSeed)} />
+          <svg class="stage-svg" width={viewportW} height={viewportH}
+            viewBox="{-pan.x / scale} {-pan.y / scale} {viewportW / scale} {viewportH / scale}"
+            preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              {#each annotations as a (a.id)}
+                {#if a.kind === "image" && a.torn}
+                  <clipPath id={clipIdFor(a.id)}>
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} />
                   </clipPath>
                 {/if}
-                {#each annotations as a (a.id)}
-                  {#if a.kind === "image" && a.torn}
-                    <clipPath id={clipIdFor(a.id)}>
-                      <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} />
-                    </clipPath>
-                  {/if}
-                {/each}
-              </defs>
-              {#if baseTorn}
-                <path d={tornPaperPath(0, 0, imgW, imgH, baseSeed)} transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
-                <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl}
-                  clip-path="url(#{clipIdFor('base')})" />
-              {:else}
-                <image x="0" y="0" width={imgW} height={imgH} preserveAspectRatio="none" href={baseDataUrl} />
-              {/if}
+              {/each}
+            </defs>
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
                   opacity={a.visible === false ? a.opacity * 0.18 : a.opacity}
@@ -1409,8 +1475,7 @@
                     style="cursor:{handleCursor[handle]}" />
                 {/each}
               {/if}
-            </svg>
-          </div>
+          </svg>
           {#if editing}
             {const target = $derived(annotations.find((a) => a.id === editing?.id))}
             {#if target?.kind === "text"}
@@ -1475,17 +1540,6 @@
                 </button>
               </div>
             {/each}
-            <div class="layer-row base-row" title={$t.editor.baseLayer}>
-              <GripVertical size={13} class="grip invisible" />
-              <span class="layer-name">{$t.editor.baseLayer}</span>
-              <button class={["layer-btn", baseTorn && "active"]} title={$t.editor.baseTorn}
-                aria-label={$t.editor.baseTorn} aria-pressed={baseTorn}
-                onclick={(e) => { e.stopPropagation(); toggleBaseTorn(); }}>
-                <Scissors size={14} />
-              </button>
-              <span class="layer-btn static"><Eye size={14} /></span>
-              <span class="layer-btn static"><Lock size={14} /></span>
-            </div>
           </div>
         </div>
       {/if}
@@ -1602,14 +1656,15 @@
     position: relative; flex: 1; min-width: 0; overflow: hidden;
     border: 1px solid var(--border); border-radius: var(--radius);
     background:
-      repeating-conic-gradient(#e5e7eb 0% 25%, #f9fafb 0% 50%) 0 0 / 24px 24px;
+      repeating-conic-gradient(#e5e7eb 0% 25%, #f9fafb 0% 50%);
     touch-action: none; user-select: none;
   }
   :global(:root[data-theme="dark"]) .viewport {
-    background: repeating-conic-gradient(#23262e 0% 25%, #1a1d23 0% 50%) 0 0 / 24px 24px;
+    background: repeating-conic-gradient(#23262e 0% 25%, #1a1d23 0% 50%);
   }
-  .stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; box-shadow: 0 4px 24px rgba(0,0,0,0.18); }
-  .stage svg { display: block; background: #fff; }
+  .stage-svg { position: absolute; left: 0; top: 0; display: block; }
+  .export-opt { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 12px; }
+  .export-opt select { padding: 5px 6px; font-size: 12.5px; }
   .text-editor {
     position: absolute; z-index: 5; min-height: 1.4em; resize: both;
     font-weight: 700; line-height: 1.25; background: rgba(255,255,255,0.88);
@@ -1633,15 +1688,12 @@
   .layer-row:hover { background: var(--surface-2); }
   .layer-row.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .layer-row.hidden-layer .layer-name { opacity: 0.45; }
-  .layer-row.base-row { cursor: default; color: var(--muted); border-top: 1px dashed var(--border); margin-top: 4px; padding-top: 8px; }
   .layer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .layer-btn {
     border: none; background: transparent; padding: 3px; border-radius: 5px;
     color: inherit; display: inline-flex;
   }
   .layer-btn:hover { background: var(--surface-2); }
-  .layer-btn.static { cursor: default; }
-  .layer-btn.active { color: var(--accent); background: var(--accent-soft); }
   .prop-bar .prop-toggle.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   :global(.grip) { color: var(--muted); flex-shrink: 0; cursor: grab; }
   :global(.grip.invisible) { visibility: hidden; }
