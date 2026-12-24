@@ -740,3 +740,44 @@ test("文字物件建立/編輯模型: 序列化往返保留內容與樣式、�
   }));
   assert.equal(empty.annotations.length, 0);
 });
+
+test("群組圖層: 外框邊界、整組選取判定、成員圖層移動限區段內", async () => {
+  const { groupBounds, isWholeGroupSelected } = await import("../src/lib/editor-model.ts");
+  const mk = (id, x, y, groupId) => ({ ...base, id, kind: "rect", x, y,
+    width: 100, height: 50, filled: true, visible: true, locked: false,
+    ...(groupId ? { groupId } : {}) });
+  const items = [mk("bg", 0, 0), mk("m1", 10, 10, "g1"), mk("m2", 200, 80, "g1"), mk("top", 0, 300)];
+  // 外框 = 成員聯集 + padding（filled rect 描邊溢出 strokeWidth/2=2）
+  const b = groupBounds(items, "g1", 8);
+  assert.equal(b.x, 10 - 2 - 8);
+  assert.equal(b.y, 10 - 2 - 8);
+  assert.equal(b.width, 300 - 10 + 4 + 16);
+  assert.equal(b.height, 130 - 10 + 4 + 16);
+  assert.equal(groupBounds(items, "nope"), null);
+  // 整組選取判定：全成員才算選群組圖層，單成員不算
+  assert.equal(isWholeGroupSelected(items, ["m1", "m2"], "g1"), true);
+  assert.equal(isWholeGroupSelected(items, ["m1"], "g1"), false);
+  assert.equal(isWholeGroupSelected(items, ["m1", "m2", "top"], "g1"), false);
+  // 成員單獨圖層移動只在群組區段內換位，不拉出群組、不跨 bg/top
+  assert.deepEqual(moveSelectionLayer(items, ["m1"], "front").map((a) => a.id),
+    ["bg", "m2", "m1", "top"]);
+  assert.deepEqual(moveSelectionLayer(items, ["m2"], "back").map((a) => a.id),
+    ["bg", "m2", "m1", "top"]);
+  assert.deepEqual(moveSelectionLayer(items, ["m2"], "up").map((a) => a.id),
+    ["bg", "m1", "m2", "top"]); // 已在區段頂，不動
+  // 選群組圖層（全成員）整段移動跨過相鄰單位
+  assert.deepEqual(moveSelectionLayer(items, ["m1", "m2"], "front").map((a) => a.id),
+    ["bg", "top", "m1", "m2"]);
+});
+
+test("複製貼上準則統一: decidePaste 整包 vs 外部圖片", async () => {
+  const { decidePaste } = await import("../src/lib/clipboard.ts");
+  const internal = { annotations: [], groups: [], imageFingerprint: "fp1", copiedAt: 1 };
+  assert.equal(decidePaste(null, "fp1"), "image"); // 沒複製過物件 → 外部圖
+  assert.equal(decidePaste(null, null), "image");
+  assert.equal(decidePaste(internal, "fp1"), "package"); // 指紋未變 → 整包
+  assert.equal(decidePaste(internal, null), "package"); // 系統無圖 → 整包
+  assert.equal(decidePaste(internal, "fp2"), "image"); // 外部新圖取代 → 外部圖
+  // 複製指紋尚未記錄（快速 Ctrl+C→Ctrl+V）仍貼整包，不貼舊系統圖
+  assert.equal(decidePaste({ ...internal, imageFingerprint: null }, "fp1"), "package");
+});

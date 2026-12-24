@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { t, locale, fmt } from "$lib/i18n";
   import {
     api,
@@ -16,6 +16,9 @@
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { clampDelaySecs, shouldHandleEvent, virtualWindow } from "$lib/util";
   import type { ToolDefault } from "$lib/editor-model";
+  import {
+    getInternalClipboard, clearInternalClipboard, decidePaste,
+  } from "$lib/clipboard";
   import Editor from "$lib/components/Editor.svelte";
   import LazyThumb from "$lib/components/LazyThumb.svelte";
   import VideoTrim from "$lib/components/VideoTrim.svelte";
@@ -548,9 +551,10 @@
 
   async function copyHistoryImage(item: HistoryItem) {
     try {
-      // 以 base64 複製，不產生新檔案
+      // 以 base64 複製，不產生新檔案；這是新的剪貼簿內容，清內部整包
       const data = await api.readFileBase64(item.path);
       await api.copyImageBase64(data);
+      clearInternalClipboard();
       showToast($t.editor.copied);
     } catch (e) {
       showToast(fmt($t.history.copyFailed, { error: String(e) }), true);
@@ -568,9 +572,24 @@
     }
   }
 
-  /** 主畫面/歷史頁貼上剪貼簿圖片：落檔後開進編輯器分頁。 */
+  /**
+   * 主畫面/歷史頁貼上（按鈕與 Ctrl+V 同準則，decidePaste）：
+   * 複製過編輯器物件且未被外部圖片取代 → 切到編輯器貼物件整包；
+   * 外部圖片 → 落檔開新分頁。沒有編輯器分頁時整包無處貼，退回貼系統圖。
+   */
   async function pasteClipboardToEditor() {
     try {
+      const internal = getInternalClipboard();
+      const fingerprint = internal
+        ? await api.clipboardImageFingerprint().catch(() => null)
+        : null;
+      if (decidePaste(internal, fingerprint) === "package"
+        && (activeTabPath || editorScene)) {
+        view = "editor";
+        await tick();
+        window.dispatchEvent(new CustomEvent("screencut:paste-any"));
+        return;
+      }
       const result = await api.pasteClipboardImage();
       if (!result) {
         showToast($t.editor.noClipboardImage);
@@ -714,8 +733,8 @@
       </div>
 
       <div class="options-row card">
-        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.pasteFromClipboard}>
-          <ClipboardPaste size={15} />{$t.editor.pasteFromClipboard}
+        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.paste}>
+          <ClipboardPaste size={15} />{$t.editor.paste}
         </button>
         <label>
           <Timer size={15} />
@@ -855,8 +874,8 @@
       <div class="page-head">
         <h1>{$t.nav.history}</h1>
         <span class="spacer"></span>
-        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.pasteFromClipboard}>
-          <ClipboardPaste size={15} />{$t.editor.pasteFromClipboard}
+        <button onclick={() => void pasteClipboardToEditor()} aria-label={$t.editor.paste}>
+          <ClipboardPaste size={15} />{$t.editor.paste}
         </button>
         <button onclick={() => { refreshHistory(); void loadTabs(); }} aria-label={$t.home.refresh}><RefreshCw size={15} />{$t.home.refresh}</button>
         {#if settings}

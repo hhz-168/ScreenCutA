@@ -657,6 +657,48 @@ export function ungroup(
   };
 }
 
+/**
+ * 群組圖層外框邊界：成員視覺邊界聯集（含描邊溢出），外加 padding。
+ * 群組是圖層容器：外框/標籤拖移移整組，成員本身仍可單獨點選拖移。
+ * 無成員回 null。
+ */
+export function groupBounds(
+  items: readonly Annotation[],
+  groupId: string,
+  padding = 0,
+): Bounds | null {
+  const members = groupMembers(items, groupId);
+  if (!members.length) return null;
+  let result: Bounds | null = null;
+  for (const a of members) {
+    const b = visualBoundsOf(a);
+    result = result
+      ? {
+          x: Math.min(result.x, b.x), y: Math.min(result.y, b.y),
+          width: Math.max(result.x + result.width, b.x + b.width) - Math.min(result.x, b.x),
+          height: Math.max(result.y + result.height, b.y + b.height) - Math.min(result.y, b.y),
+        }
+      : b;
+  }
+  if (!result) return null;
+  return {
+    x: result.x - padding, y: result.y - padding,
+    width: result.width + padding * 2, height: result.height + padding * 2,
+  };
+}
+
+/** 選取是否恰好等於某群組的全部成員（選群組圖層 vs 選單一成員的區別）。 */
+export function isWholeGroupSelected(
+  items: readonly Annotation[],
+  ids: readonly string[],
+  groupId: string,
+): boolean {
+  const members = groupMembers(items, groupId);
+  if (members.length < 2 || ids.length !== members.length) return false;
+  const idSet = new Set(ids);
+  return members.every((m) => idSet.has(m.id));
+}
+
 /** 選取中涉及的群組 id 清單。 */
 export function selectedGroupIds(
   items: readonly Annotation[],
@@ -714,6 +756,25 @@ export function moveSelectionLayer(
   dir: "front" | "back" | "up" | "down",
 ): Annotation[] {
   const idSet = new Set(ids);
+  // 只選到群組的部分成員：圖層移動限制在群組區段內（成員相對排序），
+  // 不把成員拉出群組圖層；整組移動要選群組圖層（全成員）才成立。
+  const partialGroupIds = selectedGroupIds(items, ids).filter(
+    (gid) => !groupMembers(items, gid).every((m) => idSet.has(m.id)),
+  );
+  if (partialGroupIds.length === 1 && ids.length === 1) {
+    const gid = partialGroupIds[0];
+    const memberIdx = items.map((a, i) => (a.groupId === gid ? i : -1)).filter((i) => i >= 0);
+    const from = items.findIndex((a) => a.id === ids[0]);
+    const lo = Math.min(...memberIdx);
+    const hi = Math.max(...memberIdx);
+    const to = dir === "front" ? hi : dir === "back" ? lo
+      : dir === "up" ? Math.min(hi, from + 1) : Math.max(lo, from - 1);
+    if (to === from) return [...items];
+    const result = [...items];
+    const [item] = result.splice(from, 1);
+    result.splice(to, 0, item);
+    return result;
+  }
   const selected = items.filter((a) => idSet.has(a.id));
   if (!selected.length) return [...items];
   const rest = items.filter((a) => !idSet.has(a.id));

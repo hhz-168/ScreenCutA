@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from "svelte";
+  import { onMount, onDestroy, tick, untrack } from "svelte";
   import { t, fmt } from "$lib/i18n";
   import { api } from "$lib/api";
   import {
@@ -11,7 +11,7 @@
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
-    createGroup, ungroup, normalizeGroups, expandSelectionToGroups, groupMembers,
+    createGroup, ungroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
     scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
     selectedGroupIds, preparePastePackage, sanitizePastePackage,
     type Annotation, type Bounds, type ExportOptions, type Group, type Handle,
@@ -22,7 +22,9 @@
   type ElbowAnnotation = Extract<Annotation, { kind: "elbow" }>;
   type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
   import { open } from "@tauri-apps/plugin-dialog";
-  import { setInternalClipboard, getInternalClipboard } from "$lib/clipboard";
+  import {
+    setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste,
+  } from "$lib/clipboard";
   import {
     Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
@@ -83,8 +85,12 @@
 
   let annotations = $state<Annotation[]>([]);
   let groups = $state<Group[]>([]);
-  /** 進群組編輯模式：成員可單獨選取，群組外物件淡顯不可選；Esc 退出。 */
-  let enteredGroupId = $state<string | null>(null);
+  /**
+   * 群組圖層選取：非 null 表示選的是群組圖層本身（selectedIds＝全成員），
+   * 整組移動/縮放/刪除/圖層順序成立；點成員則 selectedGroupId=null、
+   * 只選該成員，可單獨拖拉/調屬性。成員在群組圖層下相對運動、彼此獨立。
+   */
+  let selectedGroupId = $state<string | null>(null);
   let collapsedGroupIds = $state<string[]>([]);
   let renamingGroupId = $state<string | null>(null);
   let renameGroupValue = $state("");
@@ -242,7 +248,7 @@
     return result;
   });
   const selectionGroupIds = $derived(selectedGroupIds(annotations, selectedIds));
-  const canGroup = $derived(selectedIds.length >= 2 && !enteredGroupId);
+  const canGroup = $derived(selectedIds.length >= 2 && !selectedGroupId);
   const canUngroup = $derived(selectionGroupIds.length > 0);
   const tools: Array<{ id: Tool; icon: any; label: () => string }> = [
     { id: "select", icon: MousePointer2, label: () => $t.editor.toolSelect },
@@ -315,12 +321,30 @@
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
   }
-  function setSelection(ids: string[], expand = true) {
-    const valid = ids.filter((id) => annotations.some((a) => a.id === id));
-    selectedIds = expand
-      ? expandSelectionToGroups(annotations, valid, enteredGroupId)
-      : valid;
+  /** 選物件（成員就是成員，不自動展開整組）。 */
+  function setSelection(ids: string[]) {
+    selectedIds = ids.filter((id) => annotations.some((a) => a.id === id));
+    if (selectedGroupId && !isWholeGroupSelected(annotations, selectedIds, selectedGroupId)) {
+      selectedGroupId = null;
+    }
   }
+  /** 選群組圖層：selectedIds＝全成員，整組操作成立。 */
+  function selectGroup(groupId: string) {
+    selectedGroupId = groupId;
+    selectedIds = groupMembers(annotations, groupId).map((a) => a.id);
+  }
+  /** 畫布群組外框：群組被選、或任一成員被選時顯示（拖外框/標籤移整組）。 */
+  const groupFrames = $derived.by(() => {
+    const frames: Array<{ group: Group; bounds: Bounds; active: boolean }> = [];
+    for (const group of groups) {
+      const memberSelected = annotations.some(
+        (a) => a.groupId === group.id && selectedIds.includes(a.id));
+      if (selectedGroupId !== group.id && !memberSelected) continue;
+      const bounds = groupBounds(annotations, group.id, 8 / scale);
+      if (bounds) frames.push({ group, bounds, active: selectedGroupId === group.id });
+    }
+    return frames;
+  });
   function lockedOf(a: Annotation): boolean { return isLocked(a, groups); }
   function visibleOf(a: Annotation): boolean { return isVisible(a, groups); }
   /** 操作後整理群組完整性（刪到剩 1 成員自動解散等），並清掉失效的 entered。 */
@@ -328,7 +352,7 @@
     const n = normalizeGroups(annotations, groups);
     annotations = n.annotations;
     groups = n.groups;
-    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
+    if (selectedGroupId && !groups.some((g) => g.id === selectedGroupId)) selectedGroupId = null;
   }
   function fileNameOf(path: string): string {
     const name = path.split(/[\\/]/).pop() ?? "screencut";
@@ -464,9 +488,8 @@
       else if (mod && key === "g") { e.preventDefault(); groupSelected(); }
       else if (mod && key === "a") {
         e.preventDefault();
-        setSelection(enteredGroupId
-          ? groupMembers(annotations, enteredGroupId).map((a) => a.id)
-          : annotations.map((a) => a.id), false);
+        selectedGroupId = null;
+        setSelection(annotations.map((a) => a.id));
       }
       else if (mod && key === "c" && selectedList.length) { e.preventDefault(); void copySelected(); }
       else if (mod && key === "v") { e.preventDefault(); void pasteAny(); }
@@ -488,8 +511,9 @@
         if (map[key]) tool = map[key];
         if (e.key === "Escape") {
           ctxMenu = null;
-          if (enteredGroupId) { enteredGroupId = null; setSelection(selectedIds); }
-          else { setSelection([]); tool = "select"; }
+          selectedGroupId = null;
+          setSelection([]);
+          tool = "select";
         }
       }
     };
@@ -504,6 +528,8 @@
     const onWindowPointerDown = (e: PointerEvent) => {
       if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
     };
+    const onPasteAny = () => { if (active && loaded) void pasteAny(); };
+    window.addEventListener("screencut:paste-any", onPasteAny);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("wheel", onWheel, { passive: false });
@@ -514,6 +540,7 @@
     });
     if (viewport) ro.observe(viewport);
     return () => {
+      window.removeEventListener("screencut:paste-any", onPasteAny);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("wheel", onWheel);
@@ -719,18 +746,23 @@
       return;
     }
     if (tool === "select") {
-      const hit = hitAnnotation(e);
-      // 進群組模式：點群組外物件先退出模式
-      if (enteredGroupId && hit && hit.groupId !== enteredGroupId) {
-        enteredGroupId = null;
+      // 拖群組外框：選群組圖層，整組相對位置不變一起移動
+      const frameEl = target.closest?.("[data-group-frame]") as HTMLElement | null;
+      if (frameEl?.dataset.groupFrame) {
+        selectGroup(frameEl.dataset.groupFrame);
+        const movable = selectedList.filter((a) => !lockedOf(a));
+        drag = movable.length
+          ? { type: "move", ids: movable.map((a) => a.id), start: point, origs: cloneAnnotations(movable), pushed: false }
+          : null;
+        return;
       }
-      // elbow 中段拖曳調整 midRatio（群組模式外整組優先，不搶中段）
-      const elbowTarget = !hit?.groupId || enteredGroupId
-        ? ((selected?.kind === "elbow" && !lockedOf(selected) && nearElbowMid(selected, point) ? selected : null)
-          ?? (hit?.kind === "elbow" && !lockedOf(hit) && nearElbowMid(hit, point) ? hit : null))
-        : null;
+      const hit = hitAnnotation(e);
+      // elbow 中段拖曳調整 midRatio
+      const elbowTarget =
+        (selected?.kind === "elbow" && !lockedOf(selected) && nearElbowMid(selected, point) ? selected : null)
+        ?? (hit?.kind === "elbow" && !lockedOf(hit) && nearElbowMid(hit, point) ? hit : null);
       if (elbowTarget && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        setSelection([elbowTarget.id], false);
+        setSelection([elbowTarget.id]);
         drag = {
           type: "elbowMid", id: elbowTarget.id,
           orig: cloneAnnotations([elbowTarget])[0] as ElbowAnnotation, pushed: false,
@@ -738,26 +770,23 @@
         return;
       }
       if (hit) {
-        const hitIds = enteredGroupId
-          ? [hit.id]
-          : expandSelectionToGroups(annotations, [hit.id]);
+        // 點成員選成員（群組圖層下的元件彼此獨立）；Shift/Ctrl 複選單一物件
         if (e.shiftKey || e.ctrlKey || e.metaKey) {
-          const allIn = hitIds.every((id) => selectedIds.includes(id));
-          setSelection(allIn
-            ? selectedIds.filter((id) => !hitIds.includes(id))
-            : [...selectedIds, ...hitIds], false);
+          setSelection(selectedIds.includes(hit.id)
+            ? selectedIds.filter((id) => id !== hit.id)
+            : [...selectedIds, hit.id]);
           drag = null;
           return;
         }
-        const wasSelected = hitIds.every((id) => selectedIds.includes(id));
-        if (!wasSelected) setSelection(hitIds, false);
-        const effectiveIds = wasSelected ? selectedIds : hitIds;
+        const wasSelected = selectedIds.includes(hit.id) && !selectedGroupId;
+        if (!wasSelected) setSelection([hit.id]);
+        const effectiveIds = wasSelected ? selectedIds : [hit.id];
         const movable = annotations.filter((a) => effectiveIds.includes(a.id) && !lockedOf(a));
         drag = movable.length
           ? { type: "move", ids: movable.map((a) => a.id), start: point, origs: cloneAnnotations(movable), pushed: false }
           : null;
       } else {
-        if (enteredGroupId) enteredGroupId = null;
+        selectedGroupId = null;
         setSelection([]);
         drag = { type: "pan", startClient: { x: e.clientX, y: e.clientY }, origPan: { ...pan } };
       }
@@ -874,8 +903,7 @@
   function beginTextEdit(hit: TextAnnotation) {
     if (lockedOf(hit)) return;
     pushHistory();
-    if (hit.groupId) enteredGroupId = hit.groupId;
-    setSelection([hit.id], false);
+    setSelection([hit.id]);
     tool = "select";
     editing = { id: hit.id, value: hit.text, original: hit.text };
   }
@@ -893,24 +921,24 @@
       const b = boundsOf(a);
       if (point.x < b.x || point.x > b.x + b.width || point.y < b.y || point.y > b.y + b.height) continue;
       if (a.kind === "text") { beginTextEdit(a); return; }
-      // 雙擊群組成員：進群組編輯模式單獨選取該成員
-      if (a.groupId && enteredGroupId !== a.groupId) {
-        enteredGroupId = a.groupId;
-        setSelection([a.id], false);
-        tool = "select";
-        return;
-      }
+      // 雙擊成員：單獨選取該成員（群組圖層下彼此獨立）
+      setSelection([a.id]);
+      tool = "select";
       return;
     }
   }
   let textComposing = false;
   function focusTextEditor(node: HTMLTextAreaElement) {
-    // 非受控：只在 mount 時寫入初值，之後由使用者輸入主導，
-    // 避免受控 value 在中文 IME composition 中被重寫而打斷組字。
-    node.value = editing?.value ?? "";
+    // 非受控＋untrack：attachment 只在 mount 跑一次。舊寫法讀 editing.value，
+    // 每次輸入 editing 被換新物件 → attachment 重跑 → node.select() 全選，
+    // 下一個字就覆蓋前一個字（文字一直呈現選取狀態根因）。
+    // 不全選：游標放尾端，新建/編輯舊文字都一樣，要全選自己 Ctrl+A。
+    node.value = untrack(() => editing?.value ?? "");
     requestAnimationFrame(() => {
+      if (!node.isConnected) return;
       node.focus();
-      node.select();
+      const end = node.value.length;
+      node.setSelectionRange(end, end);
     });
   }
   function syncEditingText(value: string) {
@@ -957,7 +985,7 @@
     if (!prev) return;
     annotations = prev.annotations;
     groups = prev.groups;
-    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
+    if (selectedGroupId && !groups.some((g) => g.id === selectedGroupId)) selectedGroupId = null;
     setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
@@ -967,7 +995,7 @@
     if (!next) return;
     annotations = next.annotations;
     groups = next.groups;
-    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
+    if (selectedGroupId && !groups.some((g) => g.id === selectedGroupId)) selectedGroupId = null;
     setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
@@ -980,16 +1008,18 @@
     if (!result.groupId) return;
     annotations = result.annotations;
     groups = result.groups;
-    setSelection(groupMembers(annotations, result.groupId).map((a) => a.id), false);
+    selectGroup(result.groupId);
     refreshDirty();
   }
   function ungroupSelected() {
     if (!canUngroup) return;
     pushHistory();
+    const memberIds = [...selectedIds];
     const result = ungroup(annotations, groups, selectionGroupIds);
     annotations = result.annotations;
     groups = result.groups;
-    if (enteredGroupId && selectionGroupIds.includes(enteredGroupId)) enteredGroupId = null;
+    selectedGroupId = null;
+    setSelection(memberIds);
     refreshDirty();
   }
   function toggleGroupFlag(groupId: string, flag: "visible" | "locked") {
@@ -1010,7 +1040,7 @@
     const ids = new Set(deletable.map((a) => a.id));
     annotations = annotations.filter((a) => !ids.has(a.id));
     normalizeDoc();
-    setSelection(selectedIds.filter((id) => !ids.has(id)), false);
+    setSelection(selectedIds.filter((id) => !ids.has(id)));
     refreshDirty();
   }
   /**
@@ -1062,8 +1092,13 @@
     const placed = pkg.annotations.map((a) => translateAnnotation(a, dx, dy));
     annotations = [...annotations, ...placed];
     groups = [...groups, ...pkg.groups];
-    enteredGroupId = null;
-    setSelection(placed.map((a) => a.id), false);
+    if (pkg.groups.length === 1
+      && placed.every((a) => a.groupId === pkg.groups[0].id)) {
+      selectGroup(pkg.groups[0].id);
+    } else {
+      selectedGroupId = null;
+      setSelection(placed.map((a) => a.id));
+    }
     tool = "select";
     refreshDirty();
     return true;
@@ -1075,27 +1110,30 @@
       selectedList, groups, annotations);
     annotations = [...annotations, ...copies];
     groups = [...groups, ...newGroups];
-    enteredGroupId = null;
-    setSelection(copies.map((a) => a.id), false);
+    if (newGroups.length === 1
+      && copies.every((a) => a.groupId === newGroups[0].id)) {
+      selectGroup(newGroups[0].id);
+    } else {
+      selectedGroupId = null;
+      setSelection(copies.map((a) => a.id));
+    }
     tool = "select";
     refreshDirty();
   }
   /**
-   * Ctrl+V/貼上按鈕優先序：內部整包 payload（系統剪貼簿指紋未被外部
-   * 內容取代時）→ 系統剪貼簿圖片物件 → 無內容提示。
+   * 統一貼上（Ctrl+V/工具列/右鍵/主畫面事件同一入口）：decidePaste 判斷
+   * 內部物件整包 vs 系統剪貼簿外部圖片，準則見 clipboard.ts。
    */
   async function pasteAny() {
     if (!loaded) return;
     const internal = getInternalClipboard();
-    if (internal) {
-      const fingerprint = await api.clipboardImageFingerprint().catch(() => null);
-      const externalReplaced = fingerprint !== null
-        && fingerprint !== internal.imageFingerprint;
-      if (!externalReplaced && pastePackage()) return;
-      if (!externalReplaced) {
-        onToast($t.editor.noClipboardImage);
-        return;
-      }
+    const fingerprint = internal
+      ? await api.clipboardImageFingerprint().catch(() => null)
+      : null;
+    if (decidePaste(internal, fingerprint) === "package") {
+      if (pastePackage()) return;
+      onToast($t.editor.noClipboardImage);
+      return;
     }
     await pasteImageFromClipboard();
   }
@@ -1215,6 +1253,7 @@
     refreshDirty();
   }
   function toggleSelectedFlag(flag: "visible" | "locked") {
+    if (selectedGroupId) { toggleGroupFlag(selectedGroupId, flag); return; }
     if (!selectedList.length) return;
     pushHistory();
     const target = flag === "visible"
@@ -1295,7 +1334,7 @@
     e.preventDefault();
     if (editing) commitText();
     const hit = hitAnnotation(e);
-    if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id], !enteredGroupId);
+    if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id]);
     const wrapRect = wrapEl?.getBoundingClientRect();
     const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
     const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
@@ -1316,9 +1355,8 @@
     const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
     if (!target) {
       return [
-        { label: $t.editor.pasteFromClipboard, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
-        { label: $t.editor.pasteObject, disabled: !getInternalClipboard(), action: close(() => { pastePackage(); }) },
-        { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => setSelection(annotations.map((a) => a.id))) },
+        { label: $t.editor.paste, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
+        { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => { selectedGroupId = null; setSelection(annotations.map((a) => a.id)); }) },
         "sep",
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
         { label: $t.editor.redo, shortcut: "Ctrl+Y", disabled: !canRedo, action: close(redo) },
@@ -1346,7 +1384,7 @@
       { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: close(ungroupSelected) },
       "sep",
       { label: $t.editor.copyObject, shortcut: "Ctrl+C", disabled: !hasSel, action: close(() => void copySelected()) },
-      { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !getInternalClipboard(), action: close(() => { pastePackage(); }) },
+      { label: $t.editor.paste, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
       { label: $t.editor.duplicate, shortcut: "Ctrl+D", disabled: !hasSel, action: close(duplicateSelected) },
       "sep",
       { label: $t.editor.bringFront, disabled: !hasSel, action: close(() => moveLayerDir("front")) },
@@ -1409,31 +1447,35 @@
       const allIn = memberIds.every((id) => selectedIds.includes(id));
       setSelection(allIn
         ? selectedIds.filter((id) => !memberIds.includes(id))
-        : [...selectedIds, ...memberIds], false);
+        : [...selectedIds, ...memberIds]);
     } else {
-      enteredGroupId = null;
-      setSelection(memberIds, false);
+      selectGroup(group.id);
     }
     tool = "select";
   }
   function onMemberRowClick(e: MouseEvent, a: Annotation) {
-    if (a.groupId && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
-      // 點成員列：進群組模式單獨選取
-      enteredGroupId = a.groupId;
-      setSelection([a.id], false);
-    } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
-      const ids = a.groupId && enteredGroupId !== a.groupId
-        ? groupMembers(annotations, a.groupId).map((m) => m.id)
-        : [a.id];
-      const allIn = ids.every((id) => selectedIds.includes(id));
-      setSelection(allIn
-        ? selectedIds.filter((id) => !ids.includes(id))
-        : [...selectedIds, ...ids], false);
+    // 點成員列只選成員；Shift/Ctrl 複選單一物件（群組圖層下彼此獨立）
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      setSelection(selectedIds.includes(a.id)
+        ? selectedIds.filter((id) => id !== a.id)
+        : [...selectedIds, a.id]);
     } else {
-      enteredGroupId = null;
-      setSelection([a.id], false);
+      setSelection([a.id]);
     }
     tool = "select";
+  }
+  /** 拖群組名標籤：選群組圖層並整組移動（與拖外框相同）。 */
+  function onGroupLabelPointerDown(e: PointerEvent, groupId: string) {
+    if (e.button !== 0 || tool !== "select") return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (editing) commitText();
+    selectGroup(groupId);
+    viewport?.setPointerCapture(e.pointerId);
+    const movable = selectedList.filter((a) => !lockedOf(a));
+    drag = movable.length
+      ? { type: "move", ids: movable.map((a) => a.id), start: clampPoint(toImagePoint(e)), origs: cloneAnnotations(movable), pushed: false }
+      : null;
   }
   /**
    * 圖層拖曳放下：target 為群組列或成員列，upperHalf=面板上半（較前層）。
@@ -1529,6 +1571,8 @@
     try {
       const blob = await exportPngBlob();
       await api.copyImageBase64(await blobToBase64(blob));
+      // 整圖複製是新的剪貼簿內容：清內部整包，之後貼上貼這張圖（準則統一）
+      clearInternalClipboard();
       markSaved();
       onToast($t.editor.copied);
     } catch (e) { onToast(fmt($t.editor.copyFailed, { error: String(e) }), true); } finally { busy = false; }
@@ -1611,16 +1655,20 @@
     <button class="icon" disabled={!loaded} onclick={fit} title={$t.editor.zoomFit} aria-label={$t.editor.zoomFit}><Maximize size={16} /></button>
     <button disabled={!loaded} onclick={zoom100}>{$t.editor.zoom100}</button>
     <span class="muted small">{Math.round(scale * 100)}%</span>
-    <button disabled={!loaded} onclick={() => void pasteAny()} title={$t.editor.pasteFromClipboard} aria-label={$t.editor.pasteFromClipboard}>
-      <ClipboardPaste size={16} />{$t.editor.pasteImage}
+    <button disabled={!loaded || !selectedList.length} onclick={() => void copySelected()}
+      title="{$t.editor.copyObject} (Ctrl+C)" aria-label={$t.editor.copyObject}>
+      <Copy size={16} />{$t.editor.copyObject}
+    </button>
+    <button disabled={!loaded} onclick={() => void pasteAny()} title="{$t.editor.paste} (Ctrl+V)" aria-label={$t.editor.paste}>
+      <ClipboardPaste size={16} />{$t.editor.paste}
     </button>
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
-    {#if enteredGroupId}
+    {#if selectedGroupId}
       <span class="entered-badge">
-        {$t.editor.inGroup}: {groups.find((g) => g.id === enteredGroupId)?.name || $t.editor.group}
-        <button class="layer-btn" onclick={() => { enteredGroupId = null; setSelection(selectedIds); }}
-          title={$t.editor.exitGroup} aria-label={$t.editor.exitGroup}>✕</button>
+        {$t.editor.selectedGroup}: {groups.find((g) => g.id === selectedGroupId)?.name || $t.editor.group}
+        <button class="layer-btn" onclick={() => { selectedGroupId = null; setSelection([]); }}
+          title={$t.editor.clearSelection} aria-label={$t.editor.clearSelection}>✕</button>
       </span>
     {/if}
     <span class="spacer"></span>
@@ -1708,8 +1756,8 @@
             </defs>
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
-                  opacity={!visibleOf(a) ? a.opacity * 0.18 : enteredGroupId && a.groupId !== enteredGroupId ? a.opacity * 0.35 : a.opacity}
-                  style="pointer-events:{tool === 'select' && visibleOf(a) && (!enteredGroupId || a.groupId === enteredGroupId) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'not-allowed' : 'move'}">
+                  opacity={!visibleOf(a) ? a.opacity * 0.18 : a.opacity}
+                  style="pointer-events:{tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'not-allowed' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
@@ -1783,6 +1831,15 @@
                   {/if}
                 </g>
               {/each}
+              {#each groupFrames as frame (frame.group.id)}
+                <rect data-group-frame={frame.group.id}
+                  x={frame.bounds.x} y={frame.bounds.y}
+                  width={frame.bounds.width} height={frame.bounds.height}
+                  fill="none" stroke={frame.active ? "#7c3aed" : "#a78bfa"}
+                  stroke-width={(frame.active ? 2 : 1.5) / scale}
+                  stroke-dasharray="{8 / scale} {5 / scale}"
+                  style="pointer-events:stroke;cursor:move" />
+              {/each}
               {#each selectedList as a (a.id)}
                 {const b = $derived(boundsOf(a))}
                 <rect x={b.x} y={b.y} width={b.width} height={b.height}
@@ -1798,6 +1855,14 @@
                 {/each}
               {/if}
           </svg>
+          {#each groupFrames as frame (frame.group.id)}
+            <button class={["group-label", frame.active && "active"]}
+              style="left:{pan.x + frame.bounds.x * scale}px;top:{pan.y + frame.bounds.y * scale}px"
+              title={$t.editor.dragGroup}
+              onpointerdown={(e) => onGroupLabelPointerDown(e, frame.group.id)}>
+              <GroupIcon size={12} />{frame.group.name || $t.editor.group}
+            </button>
+          {/each}
           {#if editing}
             {const target = $derived(annotations.find((a) => a.id === editing?.id))}
             {#if target?.kind === "text"}
@@ -1834,13 +1899,12 @@
                 {const memberIds = $derived(row.members.map((m) => m.id))}
                 <div
                   class={["layer-row", "group-row",
-                    memberIds.length && memberIds.every((id) => selectedIds.includes(id)) && "selected",
-                    !group.visible && "hidden-layer",
-                    enteredGroupId === group.id && "entered"]}
+                    selectedGroupId === group.id && "selected",
+                    !group.visible && "hidden-layer"]}
                   role="button" tabindex="0" draggable="true"
                   title={group.name || $t.editor.group}
                   onclick={(e) => onGroupRowClick(e, group)}
-                  ondblclick={() => { enteredGroupId = group.id; setSelection(memberIds.slice(0, 1), false); }}
+                  ondblclick={() => { renamingGroupId = group.id; renameGroupValue = group.name; }}
                   onkeydown={(e) => { if (e.key === "Enter") onGroupRowClick(e as unknown as MouseEvent, group); }}
                   ondragstart={(e) => { dragLayer = { type: "group", id: group.id }; e.dataTransfer?.setData("text/plain", group.id); }}
                   ondragover={(e) => e.preventDefault()}
@@ -2069,10 +2133,19 @@
   .layer-row.hidden-layer .layer-name { opacity: 0.45; }
   .layer-row.group-row { font-weight: 650; background: var(--surface-2); }
   .layer-row.group-row.selected { background: var(--accent-soft); }
-  .layer-row.group-row.entered { outline: 1.5px solid var(--accent); }
   .layer-row.in-group { margin-left: 18px; }
   .rename-input { flex: 1; min-width: 0; padding: 2px 6px; font-size: 12.5px; }
   .rename-btn { border: none; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; }
+  .group-label {
+    position: absolute; z-index: 4; transform: translateY(-100%);
+    display: inline-flex; gap: 4px; align-items: center;
+    padding: 2px 8px; font-size: 11.5px; line-height: 1.5;
+    color: #7c3aed; background: rgba(255,255,255,0.92);
+    border: 1.5px dashed #a78bfa; border-bottom: none;
+    border-radius: 7px 7px 0 0; cursor: move; user-select: none;
+    max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .group-label.active { color: #fff; background: #7c3aed; border-style: solid; border-color: #7c3aed; }
   .entered-badge {
     display: inline-flex; gap: 4px; align-items: center; padding: 4px 8px;
     background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 12.5px;

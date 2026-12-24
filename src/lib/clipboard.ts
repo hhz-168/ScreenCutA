@@ -25,3 +25,23 @@ export function getInternalClipboard(): InternalClipboard | null {
 export function clearInternalClipboard(): void {
   current = null;
 }
+
+export type PasteDecision = "package" | "image";
+
+/**
+ * 統一貼上準則（快捷鍵/按鈕/右鍵/主畫面共用）：
+ * - 內部整包存在且系統剪貼簿圖片指紋未被外部內容取代 → 貼物件整包；
+ * - 指紋不同（外部複製了新圖）或沒有內部整包 → 貼系統剪貼簿圖片。
+ * fingerprint 為 null（系統無圖或讀取失敗）時視為未取代；內部指紋為
+ * null（複製的 PNG 寫入/指紋記錄尚未完成或失敗）時也貼整包——使用者
+ * 剛在 app 內複製物件，快速 Ctrl+C→Ctrl+V 不能貼到舊系統圖片。
+ */
+export function decidePaste(
+  internal: InternalClipboard | null,
+  fingerprint: string | null,
+): PasteDecision {
+  if (!internal) return "image";
+  if (fingerprint !== null && internal.imageFingerprint !== null
+    && fingerprint !== internal.imageFingerprint) return "image";
+  return "package";
+}
