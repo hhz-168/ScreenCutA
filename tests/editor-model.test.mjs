@@ -867,3 +867,46 @@ test("右鍵選單組裝: 解除群組只有群組 tab 右鍵, 無複製一份",
   assert.equal(objectContextGroupAction(true), "leaveGroup");
   assert.equal(objectContextGroupAction(false), null);
 });
+
+import { documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg } from "../src/lib/editor-model.ts";
+
+test("cut 框選: 螢幕座標→文件座標含 pan/zoom, 任意方向拖曳 bounds 整數化", () => {
+  // zoom 200%、pan (100,50): 螢幕 (300,250) → 文件 (100,100)
+  assert.deepEqual(documentPoint({ scale: 2, pan: { x: 100, y: 50 } }, 300, 250), { x: 100, y: 100 });
+  // zoom 50%、pan (-40,20): 螢幕 (60,70) → 文件 (200,100)
+  assert.deepEqual(documentPoint({ scale: 0.5, pan: { x: -40, y: 20 } }, 60, 70), { x: 200, y: 100 });
+  // 反向拖曳 (右下→左上) 正規化; 小數座標左上 floor、右下 ceil
+  assert.deepEqual(
+    cutSelectionBounds({ x: 150.2, y: 120.8 }, { x: 50.6, y: 20.1 }),
+    { x: 50, y: 20, width: 101, height: 101 });
+  // 負座標框選原樣保留
+  assert.deepEqual(
+    cutSelectionBounds({ x: -30, y: -10 }, { x: 70, y: 40 }),
+    { x: -30, y: -10, width: 100, height: 50 });
+});
+
+test("cut 框選: 太小判定 (誤點取消)", () => {
+  assert.equal(isCutSelectionTooSmall({ x: 0, y: 0, width: 4, height: 100 }), true);
+  assert.equal(isCutSelectionTooSmall({ x: 0, y: 0, width: 100, height: 4 }), true);
+  assert.equal(isCutSelectionTooSmall({ x: 0, y: 0, width: 0, height: 0 }), true);
+  assert.equal(isCutSelectionTooSmall({ x: 0, y: 0, width: 5, height: 5 }), false);
+  assert.equal(isCutSelectionTooSmall(cutSelectionBounds({ x: 10, y: 10 }, { x: 11, y: 60 })), true);
+});
+
+test("cut 擷取 SVG: 尺寸=框選邊界, 框外裁切 viewBox, 隱藏物件不含, 無群組框", () => {
+  const items = [
+    { ...base, kind: "rect", id: "in", x: 0, y: 0, width: 400, height: 300, filled: true, groupId: "g1" },
+    { ...base, kind: "rect", id: "hid", x: 10, y: 10, width: 50, height: 50, filled: true, visible: false, color: "#ff00ff" },
+  ];
+  const groups = [{ id: "g1", name: "群組 1", visible: true, locked: false }];
+  const result = buildCutSvg(items, { x: 50, y: 40, width: 200, height: 120 }, groups);
+  assert.equal(result.width, 200);
+  assert.equal(result.height, 120);
+  assert.ok(result.svg.includes('viewBox="50 40 200 120"'));
+  assert.ok(!result.svg.includes("#ff00ff")); // 隱藏物件不擷取
+  assert.ok(!result.svg.includes("stroke-dasharray")); // 無群組框/選取輔助
+  // 框選超出內容: 尺寸照框選, 超出部分透明 (無背景 rect)
+  const beyond = buildCutSvg(items, { x: -20, y: -20, width: 500, height: 400 }, groups);
+  assert.equal(beyond.width, 500);
+  assert.ok(!beyond.svg.includes('fill="#ffffff"'));
+});

@@ -10,6 +10,7 @@
     serializeProject, serializeSidecar, simplifyPoints, tornPaperPath, translateAnnotation,
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
+    documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
@@ -58,7 +59,7 @@
     /** 圖層面板開關（父層持有，session 內跨分頁記住；預設關閉不 selected）。 */
     layersOpen?: boolean;
     onLayersOpenChange?: (open: boolean) => void;
-    /** 工具列「截取」：擷取目前編輯器畫面壓平成新圖存檔，父層開新分頁。 */
+    /** 工具列「截取」cut 框選完成：框選區域壓平成新圖存檔，父層開新分頁。 */
     onCaptureEditor?: (path: string) => void;
     onToast: (msg: string, isError?: boolean) => void;
     onOpenImage?: (path: string) => void;
@@ -106,6 +107,14 @@
   let selectedIds = $state<string[]>([]);
   // Ken 要求：截完圖進編輯器預設選取工具（新分頁新 Editor 實例即選取；切既有分頁保留該分頁工具）
   let tool = $state<Tool>("select");
+  /**
+   * cut 框選模式（工具列「截取」）：畫布拖拉框選編輯器內區域，框選期間
+   * 群組範圍框/tab 與選取輔助隱藏；放開完成擷取開新分頁，Esc/右鍵取消。
+   */
+  let cutMode = $state(false);
+  let cutDrag = $state<{ start: Point; current: Point } | null>(null);
+  const cutBounds = $derived(
+    cutDrag ? cutSelectionBounds(cutDrag.start, cutDrag.current) : null);
   let scale = $state(1);
   let pan = $state<Point>({ x: 0, y: 0 });
   let fitMode = true;
@@ -525,6 +534,11 @@
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (cutMode) {
+        // cut 框選期間只認 Esc 取消，其餘快捷鍵不作用（避免誤刪/切工具）
+        if (e.key === "Escape") { e.preventDefault(); cancelCutMode(); }
+        return;
+      }
       if (e.code === "Space") { spaceDown = true; }
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
@@ -611,10 +625,7 @@
 
   function toImagePoint(e: PointerEvent): Point {
     const rect = viewport!.getBoundingClientRect();
-    return {
-      x: (e.clientX - rect.left - pan.x) / scale,
-      y: (e.clientY - rect.top - pan.y) / scale,
-    };
+    return documentPoint({ scale, pan }, e.clientX - rect.left, e.clientY - rect.top);
   }
   /** 無界畫布：座標不 clamp 在任何圖片內，只防極端值。 */
   function clampPoint(p: Point): Point {
@@ -768,7 +779,15 @@
 
   function onPointerDown(e: PointerEvent) {
     if (!loaded || busy) return;
-    if (e.button === 2) return; // 右鍵交給 contextmenu
+    if (e.button === 2) return; // 右鍵交給 contextmenu（cut 模式右鍵取消）
+    if (cutMode) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      viewport?.setPointerCapture(e.pointerId);
+      const point = clampPoint(toImagePoint(e));
+      cutDrag = { start: point, current: point };
+      return;
+    }
     // 文字工具：擋掉 pointerdown 預設 focus 行為，否則剛 mount 並 focus 的
     // textarea 會被預設行為 blur，空字 commit 把新文字物件立刻刪掉（文字工具失效根因）。
     if (tool === "text" && e.button === 0) e.preventDefault();
@@ -856,6 +875,10 @@
   }
 
   function onPointerMove(e: PointerEvent) {
+    if (cutMode) {
+      if (cutDrag) cutDrag = { ...cutDrag, current: clampPoint(toImagePoint(e)) };
+      return;
+    }
     if (!drag) return;
     if (drag.type === "pan") {
       pan = {
@@ -917,7 +940,18 @@
     }
   }
 
-  function onPointerUp() {
+  function onPointerUp(e: PointerEvent) {
+    if (cutMode) {
+      if (!cutDrag) return;
+      const bounds = cutSelectionBounds(
+        cutDrag.start, clampPoint(toImagePoint(e)));
+      cutDrag = null;
+      // 框選太小（誤點）：取消這次框選、不開分頁，留在 cut 模式可重框，Esc 離開
+      if (isCutSelectionTooSmall(bounds)) return;
+      cutMode = false;
+      void captureCutRegion(bounds);
+      return;
+    }
     if (!drag) return;
     const finished = drag;
     drag = null;
@@ -953,8 +987,12 @@
     tool = "select";
     editing = { id: hit.id, value: hit.text, original: hit.text };
   }
+  function onPointerCancel() {
+    if (cutMode) { cutDrag = null; return; }
+    drag = null;
+  }
   function onDblClick(e: MouseEvent) {
-    if (!loaded || !viewport) return;
+    if (!loaded || !viewport || cutMode) return;
     e.preventDefault();
     const rect = viewport.getBoundingClientRect();
     const point = {
@@ -1405,6 +1443,7 @@
   function onContextMenu(e: MouseEvent) {
     if (!loaded) return;
     e.preventDefault();
+    if (cutMode) { cancelCutMode(); return; }
     if (editing) commitText();
     const wrapRect = wrapEl?.getBoundingClientRect();
     const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
@@ -1713,15 +1752,37 @@
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
   /**
-   * 工具列「截取」（Ken 糾正語意）：截取編輯器裡面的畫面——依目前匯出
-   * 範圍/邊距/背景設定把全部物件壓平成一張新圖存到截圖目錄，父層開新分頁；
-   * 原分頁保留不動（不 markSaved，標註狀態不變）。
+   * 工具列「截取」cut 框選（Ken 第三次定義）：按了進入框選模式，在編輯器
+   * 畫面內拖拉框選，只對編輯器內的圖有效；框選期間群組框/tab 與選取輔助
+   * 隱藏。放開完成把框選區域內容壓平成新圖存截圖目錄、父層開新分頁，
+   * 原分頁保留；Esc/右鍵/再按一次按鈕取消。
    */
-  async function captureEditor() {
+  function toggleCutMode() {
     if (!loaded || busy || annotations.length === 0) return;
+    if (cutMode) { cancelCutMode(); return; }
+    if (editing) commitText();
+    ctxMenu = null;
+    drag = null;
+    cutDrag = null;
+    cutMode = true;
+  }
+  function cancelCutMode() {
+    cutMode = false;
+    cutDrag = null;
+  }
+  async function captureCutRegion(bounds: Bounds) {
     busy = true;
     try {
-      const blob = await exportPngBlob();
+      if (!exportSizeOk(bounds)) {
+        throw new Error(fmt($t.editor.exportTooLarge, {
+          width: bounds.width, height: bounds.height,
+        }));
+      }
+      const current = await refreshMosaics();
+      const result = buildCutSvg(current, bounds, groups);
+      const canvas = await svgToCanvas(result.svg, result.width, result.height);
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png"));
       const path = await api.saveImageBytes(
         await blobToBase64(blob), captureFileName(new Date()));
       onToast(fmt($t.editor.capturedNewTab, { path }));
@@ -1811,8 +1872,9 @@
 
 <div class="editor-wrap" bind:this={wrapEl}>
   <div class="toolbar">
-    <button disabled={!loaded || busy || annotations.length === 0}
-      onclick={() => void captureEditor()} title={$t.editor.captureHint} aria-label={$t.editor.capture}>
+    <button class={[cutMode && "active-toggle"]} disabled={!loaded || busy || annotations.length === 0}
+      onclick={toggleCutMode} title={$t.editor.captureHint} aria-label={$t.editor.capture}
+      aria-pressed={cutMode}>
       <Crop size={16} />{$t.editor.capture}
     </button>
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>
@@ -1893,7 +1955,7 @@
       </div>
 
       <div
-        class="viewport"
+        class={["viewport", cutMode && "cut-mode"]}
         style="background-position:{pan.x}px {pan.y}px;background-size:{24 * scale}px {24 * scale}px"
         bind:this={viewport}
         role="application"
@@ -1901,7 +1963,7 @@
         onpointerdown={onPointerDown}
         onpointermove={onPointerMove}
         onpointerup={onPointerUp}
-        onpointercancel={onPointerUp}
+        onpointercancel={onPointerCancel}
         ondblclick={onDblClick}
         oncontextmenu={onContextMenu}
       >
@@ -1995,7 +2057,7 @@
                   {/if}
                 </g>
               {/each}
-              {#each groupFrames as frame (frame.group.id)}
+              {#each cutMode ? [] : groupFrames as frame (frame.group.id)}
                 <rect data-group-frame={frame.group.id}
                   x={frame.bounds.x} y={frame.bounds.y}
                   width={frame.bounds.width} height={frame.bounds.height}
@@ -2006,13 +2068,13 @@
                   opacity={frame.hidden ? 0.3 : frame.active || frame.memberSelected ? 1 : 0.65}
                   style="pointer-events:stroke;cursor:move" />
               {/each}
-              {#each selectedList as a (a.id)}
+              {#each cutMode ? [] : selectedList as a (a.id)}
                 {const b = $derived(boundsOf(a))}
                 <rect x={b.x} y={b.y} width={b.width} height={b.height}
                   fill="none" stroke="#2563eb" stroke-width={1.5 / scale} stroke-dasharray="{6 / scale} {4 / scale}"
                   style="pointer-events:none" />
               {/each}
-              {#if selectedBounds && selectionMovable().length && !editing}
+              {#if selectedBounds && selectionMovable().length && !editing && !cutMode}
                 {#each HANDLES as handle (handle)}
                   {const pos = $derived(handlePos(selectedBounds, handle))}
                   <rect data-handle={handle} x={pos.x - 5 / scale} y={pos.y - 5 / scale}
@@ -2021,7 +2083,24 @@
                 {/each}
               {/if}
           </svg>
-          {#each groupFrames as frame (frame.group.id)}
+          {#if cutMode}
+            {#if cutBounds && cutBounds.width > 0 && cutBounds.height > 0}
+              {const sx = $derived(pan.x + cutBounds.x * scale)}
+              {const sy = $derived(pan.y + cutBounds.y * scale)}
+              {const sw = $derived(cutBounds.width * scale)}
+              {const sh = $derived(cutBounds.height * scale)}
+              <div class="cut-mask" style="left:0;top:0;width:100%;height:{Math.max(0, sy)}px"></div>
+              <div class="cut-mask" style="left:0;top:{sy + sh}px;width:100%;bottom:0"></div>
+              <div class="cut-mask" style="left:0;top:{sy}px;width:{Math.max(0, sx)}px;height:{sh}px"></div>
+              <div class="cut-mask" style="left:{sx + sw}px;top:{sy}px;right:0;height:{sh}px"></div>
+              <div class="cut-rect" style="left:{sx}px;top:{sy}px;width:{sw}px;height:{sh}px"></div>
+              <div class="cut-size" style="left:{sx}px;top:{sy}px">{cutBounds.width} × {cutBounds.height}</div>
+            {:else}
+              <div class="cut-mask" style="inset:0"></div>
+              <div class="cut-hint">{$t.editor.cutHint}</div>
+            {/if}
+          {/if}
+          {#each cutMode ? [] : groupFrames as frame (frame.group.id)}
             <button class={["group-label", frame.active && "active", frame.hidden && "hidden-group", !frame.active && !frame.memberSelected && "idle"]}
               style="left:{pan.x + frame.bounds.x * scale}px;top:{pan.y + frame.bounds.y * scale}px"
               title={$t.editor.dragGroup}
@@ -2265,6 +2344,28 @@
     touch-action: none; user-select: none;
   }
   .stage-svg { position: absolute; left: 0; top: 0; display: block; }
+  .viewport.cut-mode { cursor: crosshair; }
+  .cut-mask {
+    position: absolute; z-index: 6; background: rgba(0,0,0,0.45);
+    pointer-events: none;
+  }
+  .cut-rect {
+    position: absolute; z-index: 7; border: 1.5px solid #fff;
+    outline: 1px solid rgba(0,0,0,0.55); pointer-events: none;
+    box-sizing: border-box;
+  }
+  .cut-size {
+    position: absolute; z-index: 8; transform: translateY(-100%);
+    padding: 2px 8px; font-size: 12px; line-height: 1.5; white-space: nowrap;
+    color: #fff; background: rgba(0,0,0,0.72); border-radius: 6px 6px 6px 0;
+    pointer-events: none;
+  }
+  .cut-hint {
+    position: absolute; z-index: 8; left: 50%; top: 14px; transform: translateX(-50%);
+    padding: 5px 14px; font-size: 13px; white-space: nowrap;
+    color: #fff; background: rgba(0,0,0,0.72); border-radius: 999px;
+    pointer-events: none;
+  }
   .export-opt { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 12px; }
   .export-opt select { padding: 5px 6px; font-size: 12.5px; }
   .text-editor {

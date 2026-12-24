@@ -51,8 +51,9 @@ export const zhTW = {
   editor: {
     empty: "尚未載入截圖。先截一張圖，或從歷史紀錄開啟圖片／專案檔。",
     capture: "截取",
-    captureHint: "截取目前編輯器畫面成一張新圖，開新分頁",
-    capturedNewTab: "已截取編輯器畫面，開新分頁：{path}",
+    captureHint: "截取：框選編輯器內區域成新圖，開新分頁",
+    capturedNewTab: "已截取框選區域，開新分頁：{path}",
+    cutHint: "拖拉框選要截取的區域，Esc 或右鍵取消",
     tabStripCollapse: "折疊左側歷史欄",
     tabStripExpand: "展開左側歷史欄",
     tabStripResize: "拖拉調整寬度（雙擊恢復預設）",

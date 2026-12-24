@@ -566,7 +566,7 @@
   }
 
   /**
-   * 編輯器工具列「截取」：Editor 已把目前畫面壓平成新圖存檔，
+   * 編輯器工具列「截取」cut 框選：Editor 已把框選區域壓平成新圖存檔，
    * 開新分頁（新 Editor 工具預設選取）並插到左側歷史直列最前，原分頁保留。
    */
   function openCapturedEditor(path: string) {

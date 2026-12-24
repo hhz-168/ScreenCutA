@@ -363,6 +363,32 @@ export function zoomCameraAt(camera: Camera, cx: number, cy: number, factor: num
   };
 }
 
+/** viewport 內螢幕座標 → 文件座標（相機 pan/zoom 逆換算）。 */
+export function documentPoint(camera: Camera, sx: number, sy: number): Point {
+  return {
+    x: (sx - camera.pan.x) / camera.scale,
+    y: (sy - camera.pan.y) / camera.scale,
+  };
+}
+
+/**
+ * cut 框選邊界：起訖文件座標正規化（任意拖曳方向）並整數化
+ * （左/上向下取整、右/下向上取整，同匯出邊界慣例），
+ * 擷取圖尺寸恰為此 bounds 的寬高（1:1 文件像素，與 zoom 無關）。
+ */
+export function cutSelectionBounds(start: Point, current: Point): Bounds {
+  const x = Math.floor(Math.min(start.x, current.x));
+  const y = Math.floor(Math.min(start.y, current.y));
+  const right = Math.ceil(Math.max(start.x, current.x));
+  const bottom = Math.ceil(Math.max(start.y, current.y));
+  return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
+}
+
+/** cut 框選太小（誤點）：任一邊 < 5 文件像素視為取消，不開新分頁。 */
+export function isCutSelectionTooSmall(bounds: Bounds): boolean {
+  return bounds.width < 5 || bounds.height < 5;
+}
+
 export function translateAnnotation(a: Annotation, dx: number, dy: number): Annotation {
   const c = cloneAnnotations([a])[0];
   switch (c.kind) {
@@ -1642,6 +1668,24 @@ export function buildExportSvg(
   if (!bounds) return null;
   return {
     svg: buildCompositeSvg(items, bounds, opts.background ?? "transparent", groups),
+    bounds,
+    width: bounds.width,
+    height: bounds.height,
+  };
+}
+
+/**
+ * cut 框選擷取 SVG：只渲染框選文件邊界內的編輯器內容（框外裁掉、
+ * 框內空白透明、隱藏物件不含；群組框/tab/選取輔助本來就不在物件
+ * 渲染內）。邊界可超出內容（超出部分透明）、可含負座標。
+ */
+export function buildCutSvg(
+  items: readonly Annotation[],
+  bounds: Bounds,
+  groups: readonly Group[] = [],
+): ExportResult {
+  return {
+    svg: buildCompositeSvg(items, bounds, "transparent", groups),
     bounds,
     width: bounds.width,
     height: bounds.height,
