@@ -546,6 +546,46 @@ test("群組: 群組化連續化、展開選取、解散、併入既有群組", 
   assert.equal(createGroup(items, [], ["a"]).groupId, null);
 });
 
+test("群組: 成員預設鎖定、解散解鎖、貼上成群組鎖定、整組位移含鎖定成員", async () => {
+  const { preparePastePackage } = await import("../src/lib/editor-model.ts");
+  const mk = (id, x) => ({ ...base, id, kind: "rect", x, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false });
+  const items = [mk("a", 0), mk("b", 20), mk("c", 40)];
+  // 群組化後成員預設鎖定，非成員不動；群組本身未鎖定
+  const g = createGroup(items, [], ["a", "b"]);
+  assert.ok(groupMembers(g.annotations, g.groupId).every((a) => a.locked === true));
+  assert.equal(g.annotations.find((a) => a.id === "c").locked, false);
+  assert.equal(g.groups[0].locked, false);
+  // 鎖定成員整組位移/縮放照走（相對位置不變）
+  const moved = g.annotations.map((a) =>
+    a.groupId === g.groupId ? translateAnnotation(a, 30, 15) : a);
+  assert.deepEqual(
+    groupMembers(moved, g.groupId).map((a) => [a.x, a.y]), [[30, 15], [50, 15]]);
+  const scaled = scaleAnnotations(g.annotations, ["a", "b"],
+    { x: 0, y: 0, width: 30, height: 10 }, { x: 0, y: 0, width: 60, height: 20 });
+  assert.equal(scaled.find((a) => a.id === "b").x, 40);
+  // 解散恢復未鎖定
+  const u = ungroup(g.annotations, g.groups, [g.groupId]);
+  assert.ok(u.annotations.every((a) => !a.groupId && a.locked === false));
+  // normalize 自動解散（單成員）也解鎖
+  const lone = [{ ...mk("x", 0), groupId: "g1", locked: true }];
+  const n = normalizeGroups(lone, [{ id: "g1", name: "G", visible: true, locked: false }]);
+  assert.equal(n.groups.length, 0);
+  assert.equal(n.annotations[0].locked, false);
+  // 貼上多物件自動成群組 → 成員鎖定；複製整組 → 成員鎖定；單一貼上不鎖
+  const pkg = preparePastePackage([mk("p", 0), mk("q", 20)], [], "貼上群組");
+  assert.ok(pkg.annotations.every((a) => a.locked === true));
+  const cloned = cloneForPaste(groupMembers(g.annotations, g.groupId), g.groups, g.annotations);
+  assert.ok(cloned.annotations.every((a) => a.locked === true));
+  const single = preparePastePackage([mk("s", 0)], [], "貼上群組");
+  assert.equal(single.annotations[0].locked, false);
+  // 既有已存群組載入不強制改鎖定（成員 locked:false 保持）
+  const saved = parseProject(serializeProject({
+    annotations: [{ ...mk("a", 0), groupId: "g1" }, { ...mk("b", 20), groupId: "g1" }],
+    groups: [{ id: "g1", name: "舊群組", visible: true, locked: false }],
+  }));
+  assert.ok(saved.annotations.every((a) => a.locked === false));
+});
+
 test("群組: normalize 修壞引用/單成員/交錯連續化", () => {
   const mk = (id, groupId) => ({ ...base, id, kind: "rect", x: 0, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false, ...(groupId ? { groupId } : {}) });
   const items = [mk("a", "g1"), mk("b"), mk("c", "g1"), mk("d", "ghost"), mk("e", "g2")];

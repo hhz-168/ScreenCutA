@@ -28,9 +28,9 @@
   import {
     Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
-    Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize, Layers, Eye, EyeOff,
-    Lock, LockOpen, GripVertical, Trash2, StickyNote,
-    Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon, Ungroup,
+    Undo2, Redo2, Copy, Maximize, Layers, Eye, EyeOff,
+    Lock, LockOpen, GripVertical, StickyNote,
+    Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon,
     ChevronRight, ChevronDown,
   } from "@lucide/svelte";
 
@@ -218,7 +218,7 @@
   let spaceDown = false;
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
-  let ctxMenu = $state<{ x: number; y: number; targetId: string | null } | null>(null);
+  let ctxMenu = $state<{ x: number; y: number; targetId: string | null; groupId?: string | null } | null>(null);
 
   type Drag =
     | { type: "draw"; id: string; start: Point; tool: Tool }
@@ -346,6 +346,24 @@
     return frames;
   });
   function lockedOf(a: Annotation): boolean { return isLocked(a, groups); }
+  function groupIsLocked(groupId: string): boolean {
+    return groups.some((g) => g.id === groupId && g.locked);
+  }
+  /**
+   * 整組移動/縮放的可動成員：成員 locked（群組化預設）不擋，相對位移照走；
+   * 只有群組本身 locked 才擋整組。
+   */
+  function groupMovable(groupId: string): Annotation[] {
+    return groupIsLocked(groupId) ? [] : groupMembers(annotations, groupId);
+  }
+  /**
+   * 目前選取可移動/縮放/套屬性的物件：選群組圖層時全成員（含鎖定成員），
+   * 一般選取時只有未鎖定者（鎖定擋單獨操作）。
+   */
+  function selectionOperable(): Annotation[] {
+    if (selectedGroupId) return groupMovable(selectedGroupId);
+    return selectedList.filter((a) => !lockedOf(a));
+  }
   function visibleOf(a: Annotation): boolean { return isVisible(a, groups); }
   /** 操作後整理群組完整性（刪到剩 1 成員自動解散等），並清掉失效的 entered。 */
   function normalizeDoc() {
@@ -500,7 +518,7 @@
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        const movable = selectedList.filter((a) => !lockedOf(a));
+        const movable = selectionOperable();
         if (!movable.length) return;
         pushHistory();
         const ids = new Set(movable.map((a) => a.id));
@@ -736,8 +754,8 @@
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
     const point = clampPoint(toImagePoint(e));
-    if (handleEl && selectedBounds && selectedList.some((a) => !lockedOf(a))) {
-      const targets = selectedList.filter((a) => !lockedOf(a));
+    if (handleEl && selectedBounds && selectionOperable().length) {
+      const targets = selectionOperable();
       drag = {
         type: "resize", ids: targets.map((a) => a.id),
         handle: handleEl.dataset.handle as Handle,
@@ -750,7 +768,7 @@
       const frameEl = target.closest?.("[data-group-frame]") as HTMLElement | null;
       if (frameEl?.dataset.groupFrame) {
         selectGroup(frameEl.dataset.groupFrame);
-        const movable = selectedList.filter((a) => !lockedOf(a));
+        const movable = groupMovable(frameEl.dataset.groupFrame);
         drag = movable.length
           ? { type: "move", ids: movable.map((a) => a.id), start: point, origs: cloneAnnotations(movable), pushed: false }
           : null;
@@ -1034,7 +1052,10 @@
     refreshDirty();
   }
   function deleteSelected() {
-    const deletable = selectedList.filter((a) => !lockedOf(a));
+    // 選群組圖層刪整組：成員鎖定不擋；一般選取只刪未鎖定者
+    const deletable = selectedGroupId
+      ? groupMembers(annotations, selectedGroupId)
+      : selectedList.filter((a) => !lockedOf(a));
     if (!deletable.length) return;
     pushHistory();
     const ids = new Set(deletable.map((a) => a.id));
@@ -1173,9 +1194,9 @@
     }
   }
   function toggleArrowHead() {
-    const targets = selectedList.filter(
+    const targets = selectionOperable().filter(
       (a): a is CurveAnnotation | ElbowAnnotation =>
-        (a.kind === "curve" || a.kind === "elbow") && !lockedOf(a),
+        a.kind === "curve" || a.kind === "elbow",
     );
     if (targets.length) {
       const next = !targets[0].arrowHead;
@@ -1203,8 +1224,8 @@
   }
   /** 手撕邊單邊切換：套用到選取的圖片/手撕文字，並同步工具預設。 */
   function toggleTornSide(side: keyof TornSides) {
-    const targets = selectedList.filter(
-      (a) => (a.kind === "image" || (a.kind === "text" && a.style === "torn")) && !lockedOf(a),
+    const targets = selectionOperable().filter(
+      (a) => a.kind === "image" || (a.kind === "text" && a.style === "torn"),
     );
     if (targets.length) {
       pushHistory();
@@ -1271,7 +1292,7 @@
   function endPropEdit() { propEditCaptured = false; refreshDirty(); }
   function applyProp(patch: Partial<Annotation>) {
     syncDefaultsFromPatch(patch as Partial<Annotation> & Record<string, unknown>);
-    const ids = new Set(selectedList.filter((a) => !lockedOf(a)).map((a) => a.id));
+    const ids = new Set(selectionOperable().map((a) => a.id));
     if (!ids.size) return;
     annotations = annotations.map((a) => {
       if (!ids.has(a.id)) return a;
@@ -1296,7 +1317,7 @@
   }
   function pickColor(color: string) {
     syncDefaultsFromPatch({ color });
-    const ids = new Set(selectedList.filter((a) => !lockedOf(a)).map((a) => a.id));
+    const ids = new Set(selectionOperable().map((a) => a.id));
     if (ids.size) {
       pushHistory();
       annotations = annotations.map((a) => ids.has(a.id) ? ({ ...a, color } as Annotation) : a);
@@ -1305,7 +1326,7 @@
   }
   function applyTextStyle(style: "outline" | "torn") {
     syncDefaultsFromPatch({ style });
-    const texts = selectedList.filter((a): a is TextAnnotation => a.kind === "text" && !lockedOf(a));
+    const texts = selectionOperable().filter((a): a is TextAnnotation => a.kind === "text");
     if (!texts.length) return;
     pushHistory();
     const ids = new Set(texts.map((a) => a.id));
@@ -1319,7 +1340,7 @@
   }
   function pickPaperColor(color: string) {
     syncDefaultsFromPatch({ paperColor: color });
-    const ids = new Set(selectedList.filter((a) => a.kind === "text" && !lockedOf(a)).map((a) => a.id));
+    const ids = new Set(selectionOperable().filter((a) => a.kind === "text").map((a) => a.id));
     if (!ids.size) return;
     pushHistory();
     annotations = annotations.map((a) =>
@@ -1333,15 +1354,39 @@
     if (!loaded) return;
     e.preventDefault();
     if (editing) commitText();
+    const wrapRect = wrapEl?.getBoundingClientRect();
+    const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
+    const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
+    const pos = {
+      x: Math.max(0, Math.min(x, (wrapRect?.width ?? 800) - 230)),
+      y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
+    };
+    // 右鍵點群組外框＝群組選單（解除群組/複製/刪除）
+    const frameEl = (e.target as Element)?.closest?.("[data-group-frame]") as HTMLElement | null;
+    if (frameEl?.dataset.groupFrame) {
+      selectGroup(frameEl.dataset.groupFrame);
+      ctxMenu = { ...pos, targetId: null, groupId: frameEl.dataset.groupFrame };
+      return;
+    }
     const hit = hitAnnotation(e);
     if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id]);
+    ctxMenu = { ...pos, targetId: hit?.id ?? null, groupId: null };
+  }
+  /** 群組標籤右鍵：選群組圖層並開群組選單（解除群組/複製/刪除）。 */
+  function onGroupLabelContextMenu(e: MouseEvent, groupId: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!loaded) return;
+    if (editing) commitText();
+    selectGroup(groupId);
     const wrapRect = wrapEl?.getBoundingClientRect();
     const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
     const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
     ctxMenu = {
       x: Math.max(0, Math.min(x, (wrapRect?.width ?? 800) - 230)),
       y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
-      targetId: hit?.id ?? null,
+      targetId: null,
+      groupId,
     };
   }
   function ctxItems(): Array<CtxItem | "sep"> {
@@ -1353,6 +1398,14 @@
     const allLocked = hasSel && selectedList.every((a) => lockedOf(a));
     const anyHidden = selectedList.some((a) => !visibleOf(a));
     const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
+    if (ctxMenu?.groupId) {
+      return [
+        { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", action: close(ungroupSelected) },
+        { label: $t.editor.copyObject, shortcut: "Ctrl+C", action: close(() => void copySelected()) },
+        "sep",
+        { label: $t.editor.delete, shortcut: "Delete", danger: true, action: close(deleteSelected) },
+      ];
+    }
     if (!target) {
       return [
         { label: $t.editor.paste, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
@@ -1395,7 +1448,7 @@
       { label: allLocked ? $t.editor.unlockLayer : $t.editor.lockLayer, disabled: !hasSel, action: close(() => toggleSelectedFlag("locked")) },
       { label: anyHidden ? $t.editor.showLayer : $t.editor.hideLayer, disabled: !hasSel, action: close(() => toggleSelectedFlag("visible")) },
       "sep",
-      { label: $t.editor.delete, shortcut: "Delete", disabled: !anyUnlocked, danger: true, action: close(deleteSelected) },
+      { label: $t.editor.delete, shortcut: "Delete", disabled: !anyUnlocked && !selectedGroupId, danger: true, action: close(deleteSelected) },
     );
     return items;
   }
@@ -1472,7 +1525,7 @@
     if (editing) commitText();
     selectGroup(groupId);
     viewport?.setPointerCapture(e.pointerId);
-    const movable = selectedList.filter((a) => !lockedOf(a));
+    const movable = groupMovable(groupId);
     drag = movable.length
       ? { type: "move", ids: movable.map((a) => a.id), start: clampPoint(toImagePoint(e)), origs: cloneAnnotations(movable), pushed: false }
       : null;
@@ -1513,7 +1566,7 @@
       if (target.type === "group") {
         if (moving.groupId === target.group.id) { refreshDirty(); return; }
         const rest = annotations.filter((a) => a.id !== moving.id);
-        const joined = { ...moving, groupId: target.group.id };
+        const joined = { ...moving, groupId: target.group.id, locked: true };
         const groupIdx = rest.map((a, i) => (a.groupId === target.group.id ? i : -1)).filter((i) => i >= 0);
         const insertAt = upperHalf ? Math.max(...groupIdx) + 1 : Math.min(...groupIdx);
         annotations = [...rest.slice(0, insertAt), joined, ...rest.slice(insertAt)];
@@ -1522,8 +1575,15 @@
         if (targetAnn.id === moving.id) { refreshDirty(); return; }
         const rest = annotations.filter((a) => a.id !== moving.id);
         let moved: Annotation = { ...moving };
-        if (targetAnn.groupId) moved = { ...moved, groupId: targetAnn.groupId };
-        else delete moved.groupId;
+        if (targetAnn.groupId) {
+          // 加入（或同群組內排序）：新加入者預設鎖定，同群組排序保持原鎖定狀態
+          moved = { ...moved, groupId: targetAnn.groupId,
+            locked: moving.groupId === targetAnn.groupId ? moving.locked : true };
+        } else {
+          // 移出群組：預設鎖定隨群組消失
+          delete moved.groupId;
+          moved = { ...moved, locked: false };
+        }
         let insertAt = rest.findIndex((a) => a.id === targetAnn.id);
         if (upperHalf) insertAt += 1;
         annotations = [...rest.slice(0, insertAt), moved, ...rest.slice(insertAt)];
@@ -1846,7 +1906,7 @@
                   fill="none" stroke="#2563eb" stroke-width={1.5 / scale} stroke-dasharray="{6 / scale} {4 / scale}"
                   style="pointer-events:none" />
               {/each}
-              {#if selectedBounds && selectedList.some((a) => !lockedOf(a)) && !editing}
+              {#if selectedBounds && selectionOperable().length && !editing}
                 {#each HANDLES as handle (handle)}
                   {const pos = $derived(handlePos(selectedBounds, handle))}
                   <rect data-handle={handle} x={pos.x - 5 / scale} y={pos.y - 5 / scale}
@@ -1859,7 +1919,8 @@
             <button class={["group-label", frame.active && "active"]}
               style="left:{pan.x + frame.bounds.x * scale}px;top:{pan.y + frame.bounds.y * scale}px"
               title={$t.editor.dragGroup}
-              onpointerdown={(e) => onGroupLabelPointerDown(e, frame.group.id)}>
+              onpointerdown={(e) => onGroupLabelPointerDown(e, frame.group.id)}
+              oncontextmenu={(e) => onGroupLabelContextMenu(e, frame.group.id)}>
               <GroupIcon size={12} />{frame.group.name || $t.editor.group}
             </button>
           {/each}
@@ -2051,13 +2112,6 @@
       <button onclick={resetToolDefaults} title={$t.editor.resetDefaults} aria-label={$t.editor.resetDefaults}>
         <RotateCcw size={14} />{$t.editor.resetDefaults}
       </button>
-      <span class="spacer"></span>
-      <button class="icon" disabled={!canGroup} onclick={groupSelected} title="{$t.editor.group} (Ctrl+G)" aria-label={$t.editor.group}><GroupIcon size={16} /></button>
-      <button class="icon" disabled={!canUngroup} onclick={ungroupSelected} title="{$t.editor.ungroup} (Ctrl+Shift+G)" aria-label={$t.editor.ungroup}><Ungroup size={16} /></button>
-      <button class="icon" disabled={!selectedList.length} onclick={duplicateSelected} title={$t.editor.duplicate} aria-label={$t.editor.duplicate}><Copy size={16} /></button>
-      <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("front")} title={$t.editor.bringFront} aria-label={$t.editor.bringFront}><BringToFront size={16} /></button>
-      <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("back")} title={$t.editor.sendBack} aria-label={$t.editor.sendBack}><SendToBack size={16} /></button>
-      <button class="icon danger-ghost" disabled={!selectedList.some((a) => !lockedOf(a))} onclick={deleteSelected} title={$t.editor.delete} aria-label={$t.editor.delete}><Trash2 size={16} /></button>
     </div>
     <p class="muted small hint">{$t.editor.hint}</p>
   {/if}
@@ -2083,7 +2137,7 @@
 <style>
   .editor-wrap { position: relative; display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .toolbar .icon, .prop-bar .icon { padding: 7px 9px; }
+  .toolbar .icon { padding: 7px 9px; }
   .toolbar .active-toggle { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
   .spacer { flex: 1; }
   .editor-body { display: flex; gap: 10px; flex: 1; min-height: 420px; }
@@ -2174,7 +2228,6 @@
   .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   .segmented button { border: none; border-radius: 0; padding: 6px 10px; font-size: 12.5px; background: transparent; }
   .segmented button.active { background: var(--accent); color: #fff; }
-  .danger-ghost { color: var(--danger); }
   .empty { text-align: center; padding: 48px 24px; }
   .hint { margin: 0; }
   .ctx-menu {

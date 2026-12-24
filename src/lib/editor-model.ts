@@ -580,7 +580,8 @@ export function normalizeGroups(
   let annotations = items.map((a) => {
     if (a.groupId && !keptIds.has(a.groupId)) {
       const { groupId: _drop, ...rest } = a;
-      return rest as Annotation;
+      // 群組不存在/自動解散：成員預設鎖定隨群組消失，恢復未鎖定
+      return { ...rest, locked: false } as Annotation;
     }
     return a;
   });
@@ -607,7 +608,9 @@ export interface GroupResult {
 
 /**
  * 把選取物件群組化：選取含既有群組成員時整組併入（舊群組解散，維持單層）。
- * 成員收攏為連續區段（位置取選取中最上層者）。選取 <2 回 groupId null 不變更。
+ * 成員收攏為連續區段（位置取選取中最上層者），且預設 locked=true
+ * （鎖定只擋單獨操作，整組移動/縮放仍帶著相對位移）。
+ * 選取 <2 回 groupId null 不變更。
  */
 export function createGroup(
   items: readonly Annotation[],
@@ -626,7 +629,8 @@ export function createGroup(
   );
   const members = items
     .filter((a) => idSet.has(a.id))
-    .map((a) => ({ ...a, groupId }));
+    // 群組化後成員預設鎖定：單獨不可拖拉/編輯，整組移動仍相對位移
+    .map((a) => ({ ...a, groupId, locked: true }));
   const rest = items.filter((a) => !idSet.has(a.id));
   const lastIndex = items.reduce((acc, a, i) => (idSet.has(a.id) ? i : acc), -1);
   const insertAt = items.slice(0, lastIndex + 1).filter((a) => !idSet.has(a.id)).length;
@@ -638,7 +642,7 @@ export function createGroup(
   return { annotations, groups: nextGroups, groupId };
 }
 
-/** 解散指定群組（成員 groupId 移除，順序不變）。 */
+/** 解散指定群組（成員 groupId 移除、順序不變，預設鎖定一併解除）。 */
 export function ungroup(
   items: readonly Annotation[],
   groups: readonly Group[],
@@ -649,7 +653,7 @@ export function ungroup(
     annotations: items.map((a) => {
       if (a.groupId && drop.has(a.groupId)) {
         const { groupId: _drop, ...rest } = a;
-        return rest as Annotation;
+        return { ...rest, locked: false } as Annotation;
       }
       return a;
     }),
@@ -830,9 +834,13 @@ export function cloneForPaste(
   const annotations = copied.map((a) => {
     const copy = translateAnnotation(cloneAnnotations([a])[0], offset, offset);
     copy.id = newId();
-    copy.locked = false;
-    if (copy.groupId && remap.has(copy.groupId)) copy.groupId = remap.get(copy.groupId);
-    else delete copy.groupId;
+    if (copy.groupId && remap.has(copy.groupId)) {
+      copy.groupId = remap.get(copy.groupId);
+      copy.locked = true; // 貼上/再製成群組：成員預設鎖定（同群組化）
+    } else {
+      delete copy.groupId;
+      copy.locked = false;
+    }
     return copy;
   });
   return { annotations, groups: newGroups };
@@ -847,7 +855,7 @@ export function visibleAnnotations(
   return items.filter((a) => a.visible !== false && !(a.groupId && hiddenGroups.has(a.groupId)));
 }
 
-/** 物件有效鎖定：自身 locked 或所屬群組 locked。 */
+/** 物件有效鎖定（單獨操作）：自身 locked 或所屬群組 locked。整組操作不看成員 locked。 */
 export function isLocked(a: Annotation, groups: readonly Group[] = []): boolean {
   if (a.locked) return true;
   return !!a.groupId && groups.some((g) => g.id === a.groupId && g.locked);
@@ -1600,7 +1608,7 @@ export function preparePastePackage(
   if (covering) return { annotations, groups };
   const groupId = newId();
   return {
-    annotations: annotations.map((a) => ({ ...a, groupId })),
+    annotations: annotations.map((a) => ({ ...a, groupId, locked: true })),
     groups: [{ id: groupId, name: groupName.slice(0, 80), visible: true, locked: false }],
   };
 }
