@@ -16,6 +16,22 @@ export function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
+/** 左側歷史縮圖直列寬度（px）：可拖拉調整，持久化於 settings。 */
+export const TAB_STRIP_MIN_W = 72;
+export const TAB_STRIP_MAX_W = 320;
+export const TAB_STRIP_DEFAULT_W = 104;
+export function clampTabStripWidth(v: number): number {
+  if (!Number.isFinite(v)) return TAB_STRIP_DEFAULT_W;
+  return Math.round(clamp(v, TAB_STRIP_MIN_W, TAB_STRIP_MAX_W));
+}
+
+/** 編輯器「截取」壓平新圖的檔名：capture-YYYYMMDD-HHMMSS.png（本地時間）。 */
+export function captureFileName(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `capture-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+    + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`;
+}
+
 /** 延遲秒數上限 60（UI 與送後端前都夾一次）。 */
 export const MAX_DELAY_SECS = 60;
 export function clampDelaySecs(v: number): number {

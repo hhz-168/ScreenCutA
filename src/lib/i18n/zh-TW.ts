@@ -48,7 +48,11 @@ export const zhTW = {
   editor: {
     empty: "尚未載入截圖。先截一張圖，或從歷史紀錄開啟圖片／專案檔。",
     capture: "截取",
-    captureHint: "再截一次螢幕（區域截圖），開新分頁",
+    captureHint: "截取目前編輯器畫面成一張新圖，開新分頁",
+    capturedNewTab: "已截取編輯器畫面，開新分頁：{path}",
+    tabStripCollapse: "折疊左側歷史欄",
+    tabStripExpand: "展開左側歷史欄",
+    tabStripResize: "拖拉調整寬度（雙擊恢復預設）",
     openImage: "開啟圖片",
     openScene: "開啟專案檔",
     exportPng: "匯出 PNG",

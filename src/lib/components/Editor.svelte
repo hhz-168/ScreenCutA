@@ -2,6 +2,7 @@
   import { onMount, onDestroy, tick, untrack } from "svelte";
   import { t, fmt } from "$lib/i18n";
   import { api } from "$lib/api";
+  import { captureFileName } from "$lib/util";
   import {
     History, boundsOf, buildCompositeSvg, buildExportSvg, cloneAnnotations, contentBounds,
     estimateTextSize, exportSizeOk, fitCamera, mosaicGrid,
@@ -49,7 +50,7 @@
     onToolDefaultsChange,
     layersOpen = false,
     onLayersOpenChange,
-    onCaptureRegion,
+    onCaptureEditor,
   }: {
     imagePath?: string | null;
     scenePath?: string | null;
@@ -57,8 +58,8 @@
     /** 圖層面板開關（父層持有，session 內跨分頁記住；預設關閉不 selected）。 */
     layersOpen?: boolean;
     onLayersOpenChange?: (open: boolean) => void;
-    /** 工具列「截取」：再截一次螢幕（區域），完成開新分頁（父層處理）。 */
-    onCaptureRegion?: () => void;
+    /** 工具列「截取」：擷取目前編輯器畫面壓平成新圖存檔，父層開新分頁。 */
+    onCaptureEditor?: (path: string) => void;
     onToast: (msg: string, isError?: boolean) => void;
     onOpenImage?: (path: string) => void;
     onOpenScene?: (path: string) => void;
@@ -1711,6 +1712,22 @@
       onToast(fmt($t.editor.exported, { path }));
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
+  /**
+   * 工具列「截取」（Ken 糾正語意）：截取編輯器裡面的畫面——依目前匯出
+   * 範圍/邊距/背景設定把全部物件壓平成一張新圖存到截圖目錄，父層開新分頁；
+   * 原分頁保留不動（不 markSaved，標註狀態不變）。
+   */
+  async function captureEditor() {
+    if (!loaded || busy || annotations.length === 0) return;
+    busy = true;
+    try {
+      const blob = await exportPngBlob();
+      const path = await api.saveImageBytes(
+        await blobToBase64(blob), captureFileName(new Date()));
+      onToast(fmt($t.editor.capturedNewTab, { path }));
+      onCaptureEditor?.(path);
+    } catch (e) { onToast(String(e), true); } finally { busy = false; }
+  }
   /** 複製整張畫面圖到系統剪貼簿（無選取時的統一複製；清內部整包）。 */
   async function copyWholeImage() {
     busy = true;
@@ -1794,7 +1811,8 @@
 
 <div class="editor-wrap" bind:this={wrapEl}>
   <div class="toolbar">
-    <button onclick={() => onCaptureRegion?.()} title={$t.editor.captureHint} aria-label={$t.editor.capture}>
+    <button disabled={!loaded || busy || annotations.length === 0}
+      onclick={() => void captureEditor()} title={$t.editor.captureHint} aria-label={$t.editor.capture}>
       <Crop size={16} />{$t.editor.capture}
     </button>
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>

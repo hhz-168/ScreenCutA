@@ -27,6 +27,23 @@ pub struct Settings {
     /// 那會給 Value::Null 而非 {}）。
     #[serde(default = "default_tool_defaults")]
     pub tool_defaults: serde_json::Value,
+    /// 左側歷史縮圖直列寬度 px（72–320，load 時 clamp）與折疊狀態。
+    #[serde(default = "default_tab_strip_width")]
+    pub tab_strip_width: u32,
+    #[serde(default)]
+    pub tab_strip_collapsed: bool,
+}
+
+pub const TAB_STRIP_MIN_W: u32 = 72;
+pub const TAB_STRIP_MAX_W: u32 = 320;
+pub const TAB_STRIP_DEFAULT_W: u32 = 104;
+
+fn default_tab_strip_width() -> u32 {
+    TAB_STRIP_DEFAULT_W
+}
+
+pub fn clamp_tab_strip_width(w: u32) -> u32 {
+    w.clamp(TAB_STRIP_MIN_W, TAB_STRIP_MAX_W)
 }
 
 fn default_tool_defaults() -> serde_json::Value {
@@ -61,6 +78,8 @@ impl Default for Settings {
             theme: "system".into(),
             ffmpeg_path: String::new(),
             tool_defaults: default_tool_defaults(),
+            tab_strip_width: TAB_STRIP_DEFAULT_W,
+            tab_strip_collapsed: false,
         }
     }
 }
@@ -158,6 +177,7 @@ pub fn load(app: &AppHandle) -> Settings {
         settings.record_fps = 24;
     }
     settings.theme = normalize_theme(&settings.theme).into();
+    settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
     if !settings.tool_defaults.is_object() {
         settings.tool_defaults = default_tool_defaults();
     }
@@ -301,5 +321,30 @@ mod tests {
         assert!(validate_tool_defaults(&serde_json::json!("x")).is_err());
         let big = serde_json::json!({ "blob": "x".repeat(MAX_TOOL_DEFAULTS_BYTES) });
         assert!(validate_tool_defaults(&big).is_err());
+    }
+    #[test]
+    fn tab_strip_prefs_roundtrip_and_clamp() {
+        let dir = temp_dir("tab-strip");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        assert_eq!(settings.tab_strip_width, TAB_STRIP_DEFAULT_W);
+        assert!(!settings.tab_strip_collapsed);
+        settings.tab_strip_width = 200;
+        settings.tab_strip_collapsed = true;
+        save_to_path(&path, &settings).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.tab_strip_width, 200);
+        assert!(loaded.tab_strip_collapsed);
+        assert_eq!(clamp_tab_strip_width(10), TAB_STRIP_MIN_W);
+        assert_eq!(clamp_tab_strip_width(9999), TAB_STRIP_MAX_W);
+        assert_eq!(clamp_tab_strip_width(104), 104);
+        // 舊設定檔缺欄位：預設寬度、未折疊
+        std::fs::write(&path, r#"{"recordFps":24}"#).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.tab_strip_width, TAB_STRIP_DEFAULT_W);
+        assert!(!loaded.tab_strip_collapsed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

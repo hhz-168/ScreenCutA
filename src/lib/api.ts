@@ -54,6 +54,9 @@ export interface Settings {
   theme: ThemeId;
   ffmpegPath: string;
   toolDefaults: Record<string, ToolDefault>;
+  /** 左側歷史縮圖直列寬度 px（72–320）與折疊狀態，跨重啟記住。 */
+  tabStripWidth: number;
+  tabStripCollapsed: boolean;
 }
 
 export interface FfmpegStatus {

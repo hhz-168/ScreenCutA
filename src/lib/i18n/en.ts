@@ -50,7 +50,11 @@ export const en: Messages = {
   editor: {
     empty: "No screenshot loaded yet. Take a capture, or open an image / project from History.",
     capture: "Capture",
-    captureHint: "Capture the screen again (region) into a new tab",
+    captureHint: "Capture the current editor canvas as a new image in a new tab",
+    capturedNewTab: "Editor canvas captured into a new tab: {path}",
+    tabStripCollapse: "Collapse history sidebar",
+    tabStripExpand: "Expand history sidebar",
+    tabStripResize: "Drag to resize (double-click to reset)",
     openImage: "Open image",
     openScene: "Open project",
     exportPng: "Export PNG",

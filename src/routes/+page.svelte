@@ -14,7 +14,10 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
-  import { clampDelaySecs, shouldHandleEvent, virtualWindow } from "$lib/util";
+  import {
+    clampDelaySecs, shouldHandleEvent, virtualWindow,
+    clampTabStripWidth, TAB_STRIP_DEFAULT_W,
+  } from "$lib/util";
   import type { ToolDefault } from "$lib/editor-model";
   import {
     getInternalClipboard, clearInternalClipboard, decidePaste,
@@ -47,6 +50,8 @@
     X,
     Images,
     ClipboardPaste,
+    PanelLeftClose,
+    PanelLeftOpen,
   } from "@lucide/svelte";
 
   type View = "home" | "editor" | "trim" | "history" | "settings";
@@ -80,8 +85,9 @@
   let savingSettings = $state(false);
   // 圖層面板預設關閉（button 不 selected）；session 內記住使用者開關，跨分頁一致
   let layersOpen = $state(false);
-  // 編輯器工具列「截取」觸發的截圖：完成後強制開新分頁（不受 afterCapture 設定影響）
-  let editorCapturePending = false;
+  // 左側歷史直列：可折疊、可拖拉寬度（72–320），寬度/折疊持久化 settings
+  let tabStripWidth = $state(TAB_STRIP_DEFAULT_W);
+  let tabStripCollapsed = $state(false);
   let lastSavedSettings: Settings | null = null;
   let tabStripEl = $state<HTMLDivElement | undefined>(undefined);
   let settingsSaveSeq = 0;
@@ -178,6 +184,8 @@
     s = { ...s, theme: sanitizeTheme(s.theme) };
     settings = s;
     lastSavedSettings = s;
+    tabStripWidth = clampTabStripWidth(s.tabStripWidth ?? TAB_STRIP_DEFAULT_W);
+    tabStripCollapsed = s.tabStripCollapsed ?? false;
     locale.set(s.language);
     document.documentElement.lang = s.language;
     applyThemeToDocument(s.theme);
@@ -195,6 +203,54 @@
     } catch (e) {
       showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
     }
+  }
+
+  /** 左欄寬度/折疊持久化（比照 setTheme：只改這兩欄，不覆蓋其他未存編輯）。 */
+  async function saveTabStripPrefs() {
+    if (!settings) return;
+    const width = clampTabStripWidth(tabStripWidth);
+    tabStripWidth = width;
+    settings = { ...settings, tabStripWidth: width, tabStripCollapsed };
+    // toolDefaults 以目前 settings 為準，避免 lastSaved 較舊時被回退
+    const base = { ...(lastSavedSettings ?? settings), toolDefaults: settings.toolDefaults };
+    try {
+      const saved = await api.saveSettings({
+        ...base, tabStripWidth: width, tabStripCollapsed,
+      });
+      lastSavedSettings = { ...saved, theme: sanitizeTheme(saved.theme) };
+    } catch (e) {
+      showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
+    }
+  }
+
+  function toggleTabStrip() {
+    tabStripCollapsed = !tabStripCollapsed;
+    void saveTabStripPrefs();
+  }
+
+  /** 左欄右邊界拖拉改寬度；放開才持久化。拖拉不觸發分頁點擊（把手獨立元素）。 */
+  function startTabStripResize(e: PointerEvent) {
+    if (tabStripCollapsed) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = tabStripWidth;
+    const onMove = (ev: PointerEvent) => {
+      tabStripWidth = clampTabStripWidth(startW + (ev.clientX - startX));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      document.body.style.cursor = "";
+      void saveTabStripPrefs();
+    };
+    document.body.style.cursor = "ew-resize";
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetTabStripWidth() {
+    tabStripWidth = TAB_STRIP_DEFAULT_W;
+    void saveTabStripPrefs();
   }
 
   type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string; select?: boolean };
@@ -328,14 +384,6 @@
   function handleCaptureDone(result: CaptureResult) {
     // invoke 回傳與 capture-done 事件可能雙路徑觸發，同一路徑去重
     if (!shouldHandleEvent(seenEvents, `capture:${result.path}`, Date.now())) return;
-    if (editorCapturePending) {
-      // 編輯器內「截取」：開新分頁（新 Editor 工具預設選取），原分頁保留
-      editorCapturePending = false;
-      openInEditor(result.path, { force: true });
-      refreshHistory();
-      void loadTabs();
-      return;
-    }
     const action = settings?.afterCapture ?? "editor";
     if (action === "editor" || action === "both") {
       openInEditor(result.path, {
@@ -432,9 +480,7 @@
         elapsed = e.payload.elapsedSecs;
         paused = e.payload.paused;
       }),
-      listen<string>("capture-error", (e) => { editorCapturePending = false; showToast(e.payload, true); }),
-      // 區域截取 Esc 取消：清編輯器截取旗標，回到原分頁不開新頁
-      listen("capture-cancelled", () => { editorCapturePending = false; }),
+      listen<string>("capture-error", (e) => showToast(e.payload, true)),
       // 後端一般錯誤（快捷鍵/托盤/錄製失敗等）統一 toast 顯示，不再靜默
       listen<string>("app-error", (e) => showToast(String(e.payload), true)),
     ]);
@@ -478,19 +524,14 @@
     }
   }
 
-  /** 編輯器工具列「截取」：再截一次螢幕（區域，同 Ctrl+Shift+A），完成開新分頁。 */
-  async function captureFromEditor() {
-    if (busy) return;
-    busy = true;
-    editorCapturePending = true;
-    try {
-      await api.startRegionSelect("capture", 0);
-    } catch (e) {
-      editorCapturePending = false;
-      showToast(String(e), true);
-    } finally {
-      busy = false;
-    }
+  /**
+   * 編輯器工具列「截取」：Editor 已把目前畫面壓平成新圖存檔，
+   * 開新分頁（新 Editor 工具預設選取）並插到左側歷史直列最前，原分頁保留。
+   */
+  function openCapturedEditor(path: string) {
+    openInEditor(path, { force: true });
+    refreshHistory();
+    void loadTabs();
   }
 
   async function showWindows() {
@@ -861,8 +902,19 @@
 
     <!-- MinorTool 分頁：左側直列歷史縮圖＋每分頁獨立 Editor（開啟過的保留狀態） -->
     <div class={["keepalive editor-keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
-      <div class="tab-strip" role="tablist" aria-orientation="vertical"
-        aria-label={$t.history.screenshots} bind:this={tabStripEl}>
+      <div class={["tab-strip", tabStripCollapsed && "collapsed"]}
+        style="width:{tabStripCollapsed ? 34 : tabStripWidth}px">
+        <div class="tab-strip-head">
+          <button class="tab-strip-toggle" onclick={toggleTabStrip}
+            title={tabStripCollapsed ? $t.editor.tabStripExpand : $t.editor.tabStripCollapse}
+            aria-label={tabStripCollapsed ? $t.editor.tabStripExpand : $t.editor.tabStripCollapse}
+            aria-expanded={!tabStripCollapsed}>
+            {#if tabStripCollapsed}<PanelLeftOpen size={16} />{:else}<PanelLeftClose size={16} />{/if}
+          </button>
+        </div>
+        {#if !tabStripCollapsed}
+        <div class="tab-strip-list" role="tablist" aria-orientation="vertical"
+          aria-label={$t.history.screenshots} bind:this={tabStripEl}>
         {#each visibleTabs as item (item.path)}
           <div
             class={["tab-item", !editorScene && activeTabPath === item.path && "active"]}
@@ -886,6 +938,12 @@
         {#if tabs.length === 0}
           <span class="muted small tab-empty">{$t.editor.tabsEmpty}</span>
         {/if}
+        </div>
+        <!-- 右邊界拖拉把手：自由調整寬度，雙擊恢復預設 -->
+        <div class="tab-strip-resizer" role="separator" aria-orientation="vertical"
+          aria-label={$t.editor.tabStripResize} title={$t.editor.tabStripResize}
+          onpointerdown={startTabStripResize} ondblclick={resetTabStripWidth}></div>
+        {/if}
       </div>
       <div class="editor-main">
       {#if editorScene}
@@ -896,7 +954,7 @@
               toolDefaults={settings?.toolDefaults ?? null}
               {layersOpen}
               onLayersOpenChange={(open) => (layersOpen = open)}
-              onCaptureRegion={() => void captureFromEditor()}
+              onCaptureEditor={openCapturedEditor}
               onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor"}
               onToast={showToast}
@@ -914,7 +972,7 @@
               toolDefaults={settings?.toolDefaults ?? null}
               {layersOpen}
               onLayersOpenChange={(open) => (layersOpen = open)}
-              onCaptureRegion={() => void captureFromEditor()}
+              onCaptureEditor={openCapturedEditor}
               onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor" && path === activeTabPath}
               onToast={showToast}
@@ -930,7 +988,7 @@
             toolDefaults={settings?.toolDefaults ?? null}
             {layersOpen}
             onLayersOpenChange={(open) => (layersOpen = open)}
-            onCaptureRegion={() => void captureFromEditor()}
+            onCaptureEditor={openCapturedEditor}
             onToolDefaultsChange={handleToolDefaultsChange}
             active={view === "editor"}
             onToast={showToast}
@@ -1226,12 +1284,29 @@
   .keepalive.hidden { display: none; }
   .editor-keepalive { display: flex; flex-direction: row; gap: 10px; }
   .editor-keepalive.hidden { display: none; }
-  /* 左側直列歷史縮圖（Ken 要求）：直向捲動、只顯示圖片、檔名 tooltip */
+  /* 左側直列歷史縮圖（Ken 要求）：可折疊、可拖拉寬度、只顯示圖片、檔名 tooltip */
   .tab-strip {
-    display: flex; flex-direction: column; gap: 6px; overflow-y: auto; overflow-x: hidden;
-    padding: 6px; width: 104px; flex-shrink: 0; scrollbar-width: thin;
+    position: relative; display: flex; flex-direction: column; flex-shrink: 0;
+    padding: 6px; box-sizing: border-box;
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   }
+  .tab-strip.collapsed { padding: 6px 4px; align-items: center; }
+  .tab-strip-head { display: flex; justify-content: flex-end; padding-bottom: 4px; }
+  .tab-strip.collapsed .tab-strip-head { justify-content: center; padding-bottom: 0; }
+  .tab-strip-toggle {
+    border: none; background: transparent; padding: 4px; border-radius: 6px;
+    color: var(--muted); display: inline-flex; cursor: pointer;
+  }
+  .tab-strip-toggle:hover { background: var(--surface-2); color: var(--text); }
+  .tab-strip-list {
+    display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0;
+    overflow-y: auto; overflow-x: hidden; scrollbar-width: thin;
+  }
+  .tab-strip-resizer {
+    position: absolute; top: 0; right: -5px; width: 10px; height: 100%;
+    cursor: ew-resize; z-index: 5; touch-action: none;
+  }
+  .tab-strip-resizer:hover { background: var(--accent-soft); }
   .tab-item {
     position: relative; flex-shrink: 0;
     padding: 4px; border-radius: 9px; cursor: pointer;
@@ -1241,7 +1316,7 @@
   .tab-item:hover { background: var(--surface-2); }
   .tab-item.active { background: var(--accent-soft); border-color: var(--accent); }
   .tab-item :global(.tab-thumb) {
-    width: 100%; height: 54px; border-radius: 6px; display: block;
+    width: 100%; aspect-ratio: 16 / 10; height: auto; border-radius: 6px; display: block;
   }
   .tab-close {
     position: absolute; top: 6px; right: 6px;

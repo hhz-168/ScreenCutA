@@ -8,6 +8,11 @@ import {
   rectFromPoints,
   shouldHandleEvent,
   virtualWindow,
+  clampTabStripWidth,
+  TAB_STRIP_MIN_W,
+  TAB_STRIP_MAX_W,
+  TAB_STRIP_DEFAULT_W,
+  captureFileName,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -102,4 +107,24 @@ test("virtualWindow: 邊界 clamp（負 scroll、超底、0 列、3000 筆有界
     assert.equal(w.offsetY, w.startRow * 32);
     assert.equal(w.totalHeight, 96000);
   }
+});
+
+test("clampTabStripWidth: 左欄寬度夾 72–320、異常回預設", () => {
+  assert.equal(clampTabStripWidth(104), 104);
+  assert.equal(clampTabStripWidth(200.6), 201);
+  assert.equal(clampTabStripWidth(10), TAB_STRIP_MIN_W);
+  assert.equal(clampTabStripWidth(9999), TAB_STRIP_MAX_W);
+  assert.equal(clampTabStripWidth(NaN), TAB_STRIP_DEFAULT_W);
+  assert.equal(clampTabStripWidth(Infinity), TAB_STRIP_DEFAULT_W);
+});
+
+test("captureFileName: capture-YYYYMMDD-HHMMSS.png 補零", () => {
+  assert.equal(
+    captureFileName(new Date(2026, 11, 25, 3, 6, 9)),
+    "capture-20261225-030609.png",
+  );
+  assert.equal(
+    captureFileName(new Date(2027, 0, 2, 23, 59, 58)),
+    "capture-20270102-235958.png",
+  );
 });
