@@ -20,6 +20,9 @@
     getInternalClipboard, clearInternalClipboard, decidePaste,
   } from "$lib/clipboard";
   import Editor from "$lib/components/Editor.svelte";
+  import {
+    THEME_SWATCHES, resolveTheme, sanitizeTheme, type ThemeId,
+  } from "$lib/theme";
   import LazyThumb from "$lib/components/LazyThumb.svelte";
   import VideoTrim from "$lib/components/VideoTrim.svelte";
   import {
@@ -75,6 +78,12 @@
   let pendingOpen = $state<{ kind: "editor" | "scene" | "trim"; path: string; message: string } | null>(null);
   const seenEvents = new Map<string, number>();
   let savingSettings = $state(false);
+  // 圖層面板預設關閉（button 不 selected）；session 內記住使用者開關，跨分頁一致
+  let layersOpen = $state(false);
+  // 編輯器工具列「截取」觸發的截圖：完成後強制開新分頁（不受 afterCapture 設定影響）
+  let editorCapturePending = false;
+  let lastSavedSettings: Settings | null = null;
+  let tabStripEl = $state<HTMLDivElement | undefined>(undefined);
   let settingsSaveSeq = 0;
   let modalEl = $state<HTMLDivElement | undefined>(undefined);
 
@@ -137,13 +146,26 @@
   let paused = $state(false);
   let elapsed = $state(0);
 
-  const effectiveTheme = $derived.by(() => {
-    const th = settings?.theme ?? "system";
-    if (th !== "system") return th;
-    return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
-  });
+  function themeLabel(id: ThemeId): string {
+    const labels: Record<ThemeId, string> = {
+      system: $t.settings.themeSystem, light: $t.settings.themeLight,
+      dark: $t.settings.themeDark, midnight: $t.settings.themeMidnight,
+      forest: $t.settings.themeForest, nord: $t.settings.themeNord,
+      sepia: $t.settings.themeSepia, sakura: $t.settings.themeSakura,
+      ocean: $t.settings.themeOcean, lavender: $t.settings.themeLavender,
+      amoled: $t.settings.themeAmoled, sunset: $t.settings.themeSunset,
+    };
+    return labels[id];
+  }
+
+  /** 主題套用（FileMgrA 作法）：system 解析成 light/dark 寫入 data-theme。 */
+  function applyThemeToDocument(theme: ThemeId) {
+    const resolved = resolveTheme(
+      theme,
+      window.matchMedia("(prefers-color-scheme: dark)").matches,
+    );
+    document.documentElement.dataset.theme = resolved;
+  }
 
   function showToast(msg: string, error = false) {
     toast = { msg, error };
@@ -152,16 +174,27 @@
   }
 
   function applySettings(s: Settings) {
+    // 舊設定 theme 只有 system/light/dark，原樣對應；未知值淨化回 system
+    s = { ...s, theme: sanitizeTheme(s.theme) };
     settings = s;
+    lastSavedSettings = s;
     locale.set(s.language);
     document.documentElement.lang = s.language;
-    const th =
-      s.theme === "system"
-        ? window.matchMedia("(prefers-color-scheme: dark)").matches
-          ? "dark"
-          : "light"
-        : s.theme;
-    document.documentElement.dataset.theme = th;
+    applyThemeToDocument(s.theme);
+  }
+
+  /** 設定頁點主題卡：立即套用並記住（FileMgrA 作法），不覆蓋其他未存編輯。 */
+  async function setTheme(id: ThemeId) {
+    if (!settings) return;
+    settings = { ...settings, theme: id };
+    applyThemeToDocument(id);
+    const base = lastSavedSettings ?? settings;
+    try {
+      const saved = await api.saveSettings({ ...base, theme: id });
+      lastSavedSettings = { ...saved, theme: sanitizeTheme(saved.theme) };
+    } catch (e) {
+      showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
+    }
   }
 
   type OpenOpts = { force?: boolean; fromCompletion?: boolean; completionMessage?: string; select?: boolean };
@@ -295,6 +328,14 @@
   function handleCaptureDone(result: CaptureResult) {
     // invoke 回傳與 capture-done 事件可能雙路徑觸發，同一路徑去重
     if (!shouldHandleEvent(seenEvents, `capture:${result.path}`, Date.now())) return;
+    if (editorCapturePending) {
+      // 編輯器內「截取」：開新分頁（新 Editor 工具預設選取），原分頁保留
+      editorCapturePending = false;
+      openInEditor(result.path, { force: true });
+      refreshHistory();
+      void loadTabs();
+      return;
+    }
     const action = settings?.afterCapture ?? "editor";
     if (action === "editor" || action === "both") {
       openInEditor(result.path, {
@@ -349,6 +390,11 @@
       void pasteClipboardToEditor();
     };
     window.addEventListener("keydown", onKeyDown);
+    const systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSystemThemeChange = () => {
+      if (settings?.theme === "system") applyThemeToDocument("system");
+    };
+    systemThemeQuery.addEventListener("change", onSystemThemeChange);
     let cleanup: (() => void) | undefined;
     let disposed = false;
     (async () => {
@@ -386,7 +432,9 @@
         elapsed = e.payload.elapsedSecs;
         paused = e.payload.paused;
       }),
-      listen<string>("capture-error", (e) => showToast(e.payload, true)),
+      listen<string>("capture-error", (e) => { editorCapturePending = false; showToast(e.payload, true); }),
+      // 區域截取 Esc 取消：清編輯器截取旗標，回到原分頁不開新頁
+      listen("capture-cancelled", () => { editorCapturePending = false; }),
       // 後端一般錯誤（快捷鍵/托盤/錄製失敗等）統一 toast 顯示，不再靜默
       listen<string>("app-error", (e) => showToast(String(e.payload), true)),
     ]);
@@ -401,6 +449,7 @@
       disposed = true;
       cleanup?.();
       window.removeEventListener("keydown", onKeyDown);
+      systemThemeQuery.removeEventListener("change", onSystemThemeChange);
       if (toastTimer) clearTimeout(toastTimer);
       if (toolDefaultsTimer) clearTimeout(toolDefaultsTimer);
     };
@@ -423,6 +472,21 @@
     try {
       await api.startRegionSelect("capture", clampDelaySecs(delaySecs));
     } catch (e) {
+      showToast(String(e), true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** 編輯器工具列「截取」：再截一次螢幕（區域，同 Ctrl+Shift+A），完成開新分頁。 */
+  async function captureFromEditor() {
+    if (busy) return;
+    busy = true;
+    editorCapturePending = true;
+    try {
+      await api.startRegionSelect("capture", 0);
+    } catch (e) {
+      editorCapturePending = false;
       showToast(String(e), true);
     } finally {
       busy = false;
@@ -632,6 +696,17 @@
     }
   }
 
+  // 左側直列：作用中分頁捲入可見範圍（新截圖插最前時回到頂端）
+  $effect(() => {
+    const path = activeTabPath;
+    if (!path || view !== "editor") return;
+    void tick().then(() => {
+      tabStripEl
+        ?.querySelector(`[data-tab-path="${CSS.escape(path)}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  });
+
   // 視窗挑選 modal 開啟時聚焦，Esc 關閉才有效
   $effect(() => {
     if (windows !== null && modalEl) modalEl.focus();
@@ -784,9 +859,10 @@
       </div>
     {/if}
 
-    <!-- MinorTool 分頁：縮圖分頁列＋每分頁獨立 Editor（開啟過的保留狀態） -->
+    <!-- MinorTool 分頁：左側直列歷史縮圖＋每分頁獨立 Editor（開啟過的保留狀態） -->
     <div class={["keepalive editor-keepalive", view !== "editor" && "hidden"]} aria-hidden={view !== "editor"}>
-      <div class="tab-strip" role="tablist" aria-label={$t.history.screenshots}>
+      <div class="tab-strip" role="tablist" aria-orientation="vertical"
+        aria-label={$t.history.screenshots} bind:this={tabStripEl}>
         {#each visibleTabs as item (item.path)}
           <div
             class={["tab-item", !editorScene && activeTabPath === item.path && "active"]}
@@ -794,6 +870,7 @@
             tabindex="0"
             aria-selected={!editorScene && activeTabPath === item.path}
             title="{item.name} · {new Date(item.modifiedMs).toLocaleString()}"
+            data-tab-path={item.path}
             onclick={() => selectTab(item.path)}
             onkeydown={(e) => { if (e.key === "Enter") selectTab(item.path); }}
           >
@@ -810,13 +887,16 @@
           <span class="muted small tab-empty">{$t.editor.tabsEmpty}</span>
         {/if}
       </div>
+      <div class="editor-main">
       {#if editorScene}
         <div class="tab-editor">
           {#key sceneKey}
             <Editor
               scenePath={editorScene}
-              theme={effectiveTheme}
-            toolDefaults={settings?.toolDefaults ?? null}
+              toolDefaults={settings?.toolDefaults ?? null}
+              {layersOpen}
+              onLayersOpenChange={(open) => (layersOpen = open)}
+              onCaptureRegion={() => void captureFromEditor()}
               onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor"}
               onToast={showToast}
@@ -831,8 +911,10 @@
           <div class={["tab-editor", path !== activeTabPath && "hidden"]}>
             <Editor
               imagePath={path}
-              theme={effectiveTheme}
-            toolDefaults={settings?.toolDefaults ?? null}
+              toolDefaults={settings?.toolDefaults ?? null}
+              {layersOpen}
+              onLayersOpenChange={(open) => (layersOpen = open)}
+              onCaptureRegion={() => void captureFromEditor()}
               onToolDefaultsChange={handleToolDefaultsChange}
               active={view === "editor" && path === activeTabPath}
               onToast={showToast}
@@ -845,8 +927,10 @@
       {:else}
         <div class="tab-editor">
           <Editor
-            theme={effectiveTheme}
             toolDefaults={settings?.toolDefaults ?? null}
+            {layersOpen}
+            onLayersOpenChange={(open) => (layersOpen = open)}
+            onCaptureRegion={() => void captureFromEditor()}
             onToolDefaultsChange={handleToolDefaultsChange}
             active={view === "editor"}
             onToast={showToast}
@@ -856,6 +940,7 @@
           />
         </div>
       {/if}
+      </div>
     </div>
     <div class={["keepalive trim-keepalive", view !== "trim" && "hidden"]} aria-hidden={view !== "trim"}>
       {#key trimKey}
@@ -1003,14 +1088,31 @@
             <option value="en">English</option>
           </select>
         </label>
-        <label class="field">
+        <div class="field">
           <span>{$t.settings.theme}</span>
-          <select bind:value={settings.theme}>
-            <option value="system">{$t.settings.themeSystem}</option>
-            <option value="light">{$t.settings.themeLight}</option>
-            <option value="dark">{$t.settings.themeDark}</option>
-          </select>
-        </label>
+          <p class="muted small" style="margin:0">{$t.settings.themeHint}</p>
+          <div class="theme-grid" role="radiogroup" aria-label={$t.settings.theme}>
+            {#each THEME_SWATCHES as swatch (swatch.id)}
+              <button
+                type="button"
+                class={["theme-card", settings.theme === swatch.id && "active"]}
+                role="radio"
+                aria-checked={settings.theme === swatch.id}
+                title={themeLabel(swatch.id)}
+                onclick={() => void setTheme(swatch.id)}
+              >
+                <span class="theme-preview" style="background:{swatch.bg}">
+                  <span class="theme-preview-panel" style="background:{swatch.panel};border-color:{swatch.border}">
+                    <span class="theme-preview-line" style="background:{swatch.text}"></span>
+                    <span class="theme-preview-line short" style="background:{swatch.text}"></span>
+                    <span class="theme-preview-accent" style="background:{swatch.accent}"></span>
+                  </span>
+                </span>
+                <span class="theme-name">{themeLabel(swatch.id)}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
         <label class="field">
           <span>{$t.settings.ffmpegPath}</span>
           <input bind:value={settings.ffmpegPath} placeholder="ffmpeg" />
@@ -1122,29 +1224,33 @@
   .keepalive { height: calc(100vh - 52px); min-height: 0; }
   .keepalive.trim-keepalive { height: auto; }
   .keepalive.hidden { display: none; }
-  .editor-keepalive { display: flex; flex-direction: column; gap: 10px; }
+  .editor-keepalive { display: flex; flex-direction: row; gap: 10px; }
   .editor-keepalive.hidden { display: none; }
+  /* 左側直列歷史縮圖（Ken 要求）：直向捲動、只顯示圖片、檔名 tooltip */
   .tab-strip {
-    display: flex; gap: 6px; overflow-x: auto; padding: 6px;
+    display: flex; flex-direction: column; gap: 6px; overflow-y: auto; overflow-x: hidden;
+    padding: 6px; width: 104px; flex-shrink: 0; scrollbar-width: thin;
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    flex-shrink: 0; scrollbar-width: thin;
   }
   .tab-item {
-    display: flex; align-items: center; gap: 7px; flex-shrink: 0;
+    position: relative; flex-shrink: 0;
     padding: 4px; border-radius: 9px; cursor: pointer;
     border: 1px solid transparent; user-select: none;
+    content-visibility: auto; contain-intrinsic-size: auto 62px;
   }
   .tab-item:hover { background: var(--surface-2); }
   .tab-item.active { background: var(--accent-soft); border-color: var(--accent); }
   .tab-item :global(.tab-thumb) {
-    width: 54px; height: 34px; border-radius: 6px;
+    width: 100%; height: 54px; border-radius: 6px; display: block;
   }
   .tab-close {
-    border: none; background: transparent; padding: 3px; border-radius: 5px;
-    color: var(--muted); display: inline-flex; flex-shrink: 0;
+    position: absolute; top: 6px; right: 6px;
+    border: none; background: var(--surface); padding: 3px; border-radius: 5px;
+    color: var(--muted); display: inline-flex; opacity: 0.85;
   }
-  .tab-close:hover { background: var(--surface-2); color: var(--danger); }
-  .tab-empty { padding: 8px 10px; }
+  .tab-close:hover { background: var(--surface-2); color: var(--danger); opacity: 1; }
+  .tab-empty { padding: 8px 6px; line-height: 1.6; }
+  .editor-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   .tab-editor { flex: 1; min-height: 0; }
   .tab-editor.hidden { display: none; }
   .pending-bar { align-items: center; margin-bottom: 18px; }
@@ -1182,14 +1288,13 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    background: #fef2f2;
-    border: 1px solid #fecaca;
-    color: #991b1b;
+    background: var(--surface);
+    border: 1px solid var(--danger);
+    color: var(--danger);
     border-radius: var(--radius);
     padding: 12px 16px;
     margin-bottom: 18px;
   }
-  :root[data-theme="dark"] .rec-bar { background: #3a1a1a; border-color: #5b2626; color: #fca5a5; }
   .rec-dot {
     width: 12px; height: 12px; border-radius: 50%;
     background: var(--danger);
@@ -1240,4 +1345,26 @@
   .window-list { display: flex; flex-direction: column; gap: 6px; }
   .window-item { justify-content: flex-start; padding: 11px 13px; }
   .window-title { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 主題卡（FileMgrA SettingsDialog 作法） */
+  .theme-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px;
+  }
+  .theme-card {
+    flex-direction: column; align-items: stretch; gap: 6px; padding: 8px;
+    border-radius: 10px; text-align: center;
+  }
+  .theme-card.active { border-color: var(--accent); background: var(--accent-soft); }
+  .theme-preview {
+    display: block; height: 44px; border-radius: 7px; padding: 7px;
+    border: 1px solid var(--border);
+  }
+  .theme-preview-panel {
+    display: flex; flex-direction: column; gap: 4px; height: 100%;
+    border: 1px solid; border-radius: 5px; padding: 5px 6px;
+  }
+  .theme-preview-line { display: block; height: 4px; border-radius: 2px; opacity: 0.75; }
+  .theme-preview-line.short { width: 62%; }
+  .theme-preview-accent { display: block; width: 34%; height: 7px; border-radius: 3px; margin-top: auto; }
+  .theme-name { font-size: 12.5px; }
+  .theme-card.active .theme-name { color: var(--accent); font-weight: 650; }
 </style>

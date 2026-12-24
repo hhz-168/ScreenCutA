@@ -32,7 +32,7 @@
     Undo2, Redo2, Copy, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, StickyNote,
     Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon,
-    ChevronRight, ChevronDown,
+    ChevronRight, ChevronDown, Crop,
   } from "@lucide/svelte";
 
   // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
@@ -47,11 +47,18 @@
     onDirtyChange,
     toolDefaults: toolDefaultsProp = null,
     onToolDefaultsChange,
+    layersOpen = false,
+    onLayersOpenChange,
+    onCaptureRegion,
   }: {
     imagePath?: string | null;
     scenePath?: string | null;
-    theme?: "light" | "dark";
     active?: boolean;
+    /** 圖層面板開關（父層持有，session 內跨分頁記住；預設關閉不 selected）。 */
+    layersOpen?: boolean;
+    onLayersOpenChange?: (open: boolean) => void;
+    /** 工具列「截取」：再截一次螢幕（區域），完成開新分頁（父層處理）。 */
+    onCaptureRegion?: () => void;
     onToast: (msg: string, isError?: boolean) => void;
     onOpenImage?: (path: string) => void;
     onOpenScene?: (path: string) => void;
@@ -96,11 +103,11 @@
   let renamingGroupId = $state<string | null>(null);
   let renameGroupValue = $state("");
   let selectedIds = $state<string[]>([]);
-  let tool = $state<Tool>("rect");
+  // Ken 要求：截完圖進編輯器預設選取工具（新分頁新 Editor 實例即選取；切既有分頁保留該分頁工具）
+  let tool = $state<Tool>("select");
   let scale = $state(1);
   let pan = $state<Point>({ x: 0, y: 0 });
   let fitMode = true;
-  let layersOpen = $state(true);
   let dragLayer: { type: "group" | "member"; id: string } | null = null;
 
   // per-tool 預設值：屬性列修改自動記住（debounce 回報父層持久化到 settings）。
@@ -1787,6 +1794,9 @@
 
 <div class="editor-wrap" bind:this={wrapEl}>
   <div class="toolbar">
+    <button onclick={() => onCaptureRegion?.()} title={$t.editor.captureHint} aria-label={$t.editor.capture}>
+      <Crop size={16} />{$t.editor.capture}
+    </button>
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>
     <button onclick={pickScene} aria-label={$t.editor.openScene}><FolderOpen size={16} />{$t.editor.openScene}</button>
     <button class="icon" disabled={!canUndo} onclick={undo} title={$t.editor.undo} aria-label={$t.editor.undo}><Undo2 size={16} /></button>
@@ -1801,7 +1811,7 @@
     <button disabled={!loaded} onclick={() => void pasteAny()} title="{$t.editor.paste} (Ctrl+V)" aria-label={$t.editor.paste}>
       <ClipboardPaste size={16} />{$t.editor.paste}
     </button>
-    <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
+    <button class={["icon", layersOpen && "active-toggle"]} onclick={() => onLayersOpenChange?.(!layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     {#if selectedGroupId}
       <span class="entered-badge">
@@ -2233,11 +2243,8 @@
     position: relative; flex: 1; min-width: 0; overflow: hidden;
     border: 1px solid var(--border); border-radius: var(--radius);
     background:
-      repeating-conic-gradient(#e5e7eb 0% 25%, #f9fafb 0% 50%);
+      repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%);
     touch-action: none; user-select: none;
-  }
-  :global(:root[data-theme="dark"]) .viewport {
-    background: repeating-conic-gradient(#23262e 0% 25%, #1a1d23 0% 50%);
   }
   .stage-svg { position: absolute; left: 0; top: 0; display: block; }
   .export-opt { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 12px; }
@@ -2274,7 +2281,7 @@
     position: absolute; z-index: 4; transform: translateY(-100%);
     display: inline-flex; gap: 4px; align-items: center;
     padding: 2px 8px; font-size: 11.5px; line-height: 1.5;
-    color: #7c3aed; background: rgba(255,255,255,0.92);
+    color: #7c3aed; background: var(--surface);
     border: 1.5px dashed #a78bfa; border-bottom: none;
     border-radius: 7px 7px 0 0; cursor: move; user-select: none;
     max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

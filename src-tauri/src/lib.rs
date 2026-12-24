@@ -933,6 +933,8 @@ fn cancel_region_select(app: AppHandle, window: WebviewWindow) -> Result<(), Str
     *lock(&app.state::<AppState>().pending_region) = None;
     close_overlay(&app);
     show_main(&app);
+    // 通知前端清「編輯器截取開新分頁」旗標，Esc 取消回原分頁
+    let _ = app.emit("capture-cancelled", ());
     Ok(())
 }
 

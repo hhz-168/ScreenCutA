@@ -1,4 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ThemeId } from "$lib/theme";
+
+export type { ThemeId };
 
 export interface MonitorInfo {
   id: number;
@@ -48,7 +51,7 @@ export interface Settings {
   hotkeyRecord: string;
   recordFps: number;
   language: "zh-TW" | "en";
-  theme: "system" | "light" | "dark";
+  theme: ThemeId;
   ffmpegPath: string;
   toolDefaults: Record<string, ToolDefault>;
 }

@@ -16,7 +16,9 @@ pub struct Settings {
     pub record_fps: u32,
     /// zh-TW | en
     pub language: String,
-    /// system | light | dark
+    /// 主題 id（參考 FileMgrA）：system | light | dark | midnight | forest |
+    /// nord | sepia | sakura | ocean | lavender | amoled | sunset。
+    /// 舊設定只有 system/light/dark，原樣對應。
     pub theme: String,
     /// 空字串 = 自動偵測（app 目錄 sidecar / PATH）
     pub ffmpeg_path: String,
@@ -60,6 +62,21 @@ impl Default for Settings {
             ffmpeg_path: String::new(),
             tool_defaults: default_tool_defaults(),
         }
+    }
+}
+
+/// 已知主題 id 清單（與前端 src/lib/theme.ts THEME_IDS 一致）。
+pub const THEME_IDS: [&str; 12] = [
+    "system", "light", "dark", "midnight", "forest", "nord", "sepia",
+    "sakura", "ocean", "lavender", "amoled", "sunset",
+];
+
+/// 未知主題值（舊版/手改設定檔）回 system，不讓 UI 套到不存在的主題。
+pub fn normalize_theme(theme: &str) -> &str {
+    if THEME_IDS.contains(&theme) {
+        theme
+    } else {
+        "system"
     }
 }
 
@@ -140,6 +157,7 @@ pub fn load(app: &AppHandle) -> Settings {
     if settings.record_fps == 0 || settings.record_fps > 60 {
         settings.record_fps = 24;
     }
+    settings.theme = normalize_theme(&settings.theme).into();
     if !settings.tool_defaults.is_object() {
         settings.tool_defaults = default_tool_defaults();
     }
@@ -225,6 +243,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_normalize_known_and_unknown() {
+        for id in THEME_IDS {
+            assert_eq!(normalize_theme(id), id);
+        }
+        // 舊設定三值原樣保留
+        assert_eq!(normalize_theme("light"), "light");
+        assert_eq!(normalize_theme("dark"), "dark");
+        assert_eq!(normalize_theme("system"), "system");
+        assert_eq!(normalize_theme("bogus"), "system");
+        assert_eq!(normalize_theme(""), "system");
     }
 
     #[test]
