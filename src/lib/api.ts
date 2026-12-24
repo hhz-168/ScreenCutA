@@ -36,6 +36,7 @@ export interface ToolDefault {
   textStyle: "outline" | "torn";
   blockSize: number;
   arrowHead: boolean;
+  tornSides: { top: boolean; right: boolean; bottom: boolean; left: boolean };
 }
 
 export interface Settings {

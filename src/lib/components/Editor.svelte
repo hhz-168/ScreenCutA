@@ -10,11 +10,12 @@
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
+    ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, normalizeGroups, expandSelectionToGroups, groupMembers,
     scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
     selectedGroupIds, preparePastePackage, sanitizePastePackage,
     type Annotation, type Bounds, type ExportOptions, type Group, type Handle,
-    type Point, type Tool, type TextAnnotation, type ToolDefault,
+    type Point, type Tool, type TextAnnotation, type ToolDefault, type TornSides,
   } from "$lib/editor-model";
 
   type CurveAnnotation = Extract<Annotation, { kind: "curve" }>;
@@ -100,6 +101,7 @@
   const FALLBACK_DEFAULT: ToolDefault = {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
+    tornSides: { ...ALL_TORN_SIDES },
   };
   // svelte-ignore state_referenced_locally -- 初始值即可，後續 prop 變更由下方 $effect 同步
   let toolDefaultsState = $state<Record<string, ToolDefault>>(
@@ -148,6 +150,9 @@
     if (typeof patch.fontSize === "number") defPatch.fontSize = patch.fontSize;
     if (typeof patch.paperColor === "string") defPatch.paperColor = patch.paperColor;
     if (patch.style === "outline" || patch.style === "torn") defPatch.textStyle = patch.style;
+    if (patch.tornSides && typeof patch.tornSides === "object") {
+      defPatch.tornSides = sanitizeTornSides(patch.tornSides, true);
+    }
     if (typeof patch.blockSize === "number") defPatch.blockSize = patch.blockSize;
     if (typeof patch.arrowHead === "boolean") defPatch.arrowHead = patch.arrowHead;
     if (!Object.keys(defPatch).length) return;
@@ -156,6 +161,7 @@
       if ("fontSize" in patch) return a.kind === "text" || a.kind === "step";
       if ("blockSize" in patch) return a.kind === "mosaic";
       if ("paperColor" in patch || "style" in patch) return a.kind === "text";
+      if ("tornSides" in patch) return a.kind === "text" || a.kind === "image";
       if ("arrowHead" in patch) return a.kind === "curve" || a.kind === "elbow";
       return true;
     });
@@ -171,7 +177,8 @@
       color: a.color, strokeWidth: a.strokeWidth, opacity: a.opacity,
     };
     if (a.kind === "text" || a.kind === "step") patch.fontSize = a.fontSize;
-    if (a.kind === "text") { patch.paperColor = a.paperColor; patch.textStyle = a.style; }
+    if (a.kind === "text") { patch.paperColor = a.paperColor; patch.textStyle = a.style; patch.tornSides = { ...a.tornSides }; }
+    if (a.kind === "image") patch.tornSides = { ...a.tornSides };
     if (a.kind === "mosaic") patch.blockSize = a.blockSize;
     if (a.kind === "curve" || a.kind === "elbow") patch.arrowHead = a.arrowHead;
     updateToolDefault(defaultKeyForAnnotation(a), patch);
@@ -364,7 +371,7 @@
         const firstImage: ImageAnnotation = {
           id: newId(), kind: "image", x: 0, y: 0,
           width: img.naturalWidth, height: img.naturalHeight,
-          dataUrl, torn: false, seed: 0, fileRef: true,
+          dataUrl, torn: false, tornSides: { ...NO_TORN_SIDES }, seed: 0, fileRef: true,
           color: "#e11d48", strokeWidth: 4, opacity: 1, visible: true, locked: false,
         };
         annotations = [firstImage];
@@ -654,6 +661,7 @@
           ...base, kind: "text", x: at.x, y: at.y, width: 240, height: 64,
           text: "", fontSize: def.fontSize, style: def.textStyle,
           paperColor: def.paperColor, seed: Math.floor(Math.random() * 2 ** 31),
+          tornSides: sanitizeTornSides(def.tornSides, true),
         };
         const size = textSizeFor(draft, "文字");
         return { ...draft, width: size.width, height: size.height };
@@ -688,6 +696,9 @@
   function onPointerDown(e: PointerEvent) {
     if (!loaded || busy) return;
     if (e.button === 2) return; // 右鍵交給 contextmenu
+    // 文字工具：擋掉 pointerdown 預設 focus 行為，否則剛 mount 並 focus 的
+    // textarea 會被預設行為 blur，空字 commit 把新文字物件立刻刪掉（文字工具失效根因）。
+    if (tool === "text" && e.button === 0) e.preventDefault();
     if (editing) commitText();
     viewport?.setPointerCapture(e.pointerId);
     if (e.button === 1 || spaceDown) {
@@ -870,6 +881,7 @@
   }
   function onDblClick(e: MouseEvent) {
     if (!loaded || !viewport) return;
+    e.preventDefault();
     const rect = viewport.getBoundingClientRect();
     const point = {
       x: (e.clientX - rect.left - pan.x) / scale,
@@ -891,9 +903,15 @@
       return;
     }
   }
+  let textComposing = false;
   function focusTextEditor(node: HTMLTextAreaElement) {
-    node.focus();
-    node.select();
+    // 非受控：只在 mount 時寫入初值，之後由使用者輸入主導，
+    // 避免受控 value 在中文 IME composition 中被重寫而打斷組字。
+    node.value = editing?.value ?? "";
+    requestAnimationFrame(() => {
+      node.focus();
+      node.select();
+    });
   }
   function syncEditingText(value: string) {
     if (!editing) return;
@@ -1102,7 +1120,7 @@
       const created: ImageAnnotation = {
         id: newId(), kind: "image",
         x: centerX - width / 2, y: centerY - height / 2, width, height,
-        dataUrl: img.dataUrl, torn: false,
+        dataUrl: img.dataUrl, torn: false, tornSides: { ...NO_TORN_SIDES },
         seed: Math.floor(Math.random() * 2 ** 31),
         color: def.color, strokeWidth: def.strokeWidth, opacity: def.opacity,
         visible: true, locked: false,
@@ -1138,8 +1156,47 @@
   function toggleTornImage(a: ImageAnnotation) {
     if (lockedOf(a)) return;
     pushHistory();
-    replaceAnnotation({ ...a, torn: !a.torn, seed: a.seed || Math.floor(Math.random() * 2 ** 31) });
+    const sides = a.torn ? { ...NO_TORN_SIDES } : { ...ALL_TORN_SIDES };
+    replaceAnnotation({
+      ...a, torn: anyTornSide(sides), tornSides: sides,
+      seed: a.seed || Math.floor(Math.random() * 2 ** 31),
+    });
     refreshDirty();
+  }
+  /** 手撕邊單邊切換：套用到選取的圖片/手撕文字，並同步工具預設。 */
+  function toggleTornSide(side: keyof TornSides) {
+    const targets = selectedList.filter(
+      (a) => (a.kind === "image" || (a.kind === "text" && a.style === "torn")) && !lockedOf(a),
+    );
+    if (targets.length) {
+      pushHistory();
+      const ids = new Set(targets.map((a) => a.id));
+      annotations = annotations.map((a) => {
+        if (!ids.has(a.id)) return a;
+        if (a.kind === "image") {
+          const sides = { ...sanitizeTornSides(a.tornSides, a.torn), [side]: !sanitizeTornSides(a.tornSides, a.torn)[side] };
+          return { ...a, tornSides: sides, torn: anyTornSide(sides),
+            seed: a.seed || Math.floor(Math.random() * 2 ** 31) };
+        }
+        if (a.kind === "text") {
+          const sides = { ...sanitizeTornSides(a.tornSides, true), [side]: !sanitizeTornSides(a.tornSides, true)[side] };
+          return { ...a, tornSides: sides };
+        }
+        return a;
+      });
+      const first = targets[0];
+      const firstSides = first.kind === "image"
+        ? sanitizeTornSides(first.tornSides, first.torn)
+        : sanitizeTornSides((first as TextAnnotation).tornSides, true);
+      const nextSides = { ...firstSides, [side]: !firstSides[side] };
+      for (const key of new Set(targets.map(defaultKeyForAnnotation))) {
+        updateToolDefault(key, { tornSides: nextSides });
+      }
+      refreshDirty();
+    } else if (tool === "text") {
+      const cur = sanitizeTornSides(defaultForKey("text").tornSides, true);
+      updateToolDefault("text", { tornSides: { ...cur, [side]: !cur[side] } });
+    }
   }
   function moveLayerDir(dir: "front" | "back" | "up" | "down") {
     if (!selectedList.length) return;
@@ -1532,7 +1589,17 @@
   const currentBlockSize = $derived(
     selected?.kind === "mosaic" ? selected.blockSize : defaultForKey("mosaic").blockSize,
   );
-  const selectedImage = $derived(selected?.kind === "image" ? selected : null);
+  const currentTornSides = $derived.by((): TornSides => {
+    const img = selectedList.find((a) => a.kind === "image");
+    if (img?.kind === "image") return sanitizeTornSides(img.tornSides, img.torn);
+    const txt = selectedList.find((a) => a.kind === "text" && a.style === "torn");
+    if (txt?.kind === "text") return sanitizeTornSides(txt.tornSides, true);
+    return sanitizeTornSides(defaultForKey("text").tornSides, true);
+  });
+  const showTornSides = $derived(
+    selectedList.some((a) => a.kind === "image" || (a.kind === "text" && a.style === "torn"))
+      || (tool === "text" && currentTextStyle === "torn"),
+  );
 </script>
 
 <div class="editor-wrap" bind:this={wrapEl}>
@@ -1634,7 +1701,7 @@
               {#each annotations as a (a.id)}
                 {#if a.kind === "image" && a.torn}
                   <clipPath id={clipIdFor(a.id)}>
-                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} />
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed, sanitizeTornSides(a.tornSides, a.torn))} />
                   </clipPath>
                 {/if}
               {/each}
@@ -1677,7 +1744,7 @@
                     {/if}
                   {:else if a.kind === "image"}
                     {#if a.torn}
-                      <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)}
+                      <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed, sanitizeTornSides(a.tornSides, a.torn))}
                         transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
                       <image x={a.x} y={a.y} width={a.width} height={a.height} preserveAspectRatio="none"
                         href={a.dataUrl} clip-path="url(#{clipIdFor(a.id)})" />
@@ -1685,9 +1752,9 @@
                       <image x={a.x} y={a.y} width={a.width} height={a.height} preserveAspectRatio="none" href={a.dataUrl} />
                     {/if}
                   {:else if a.kind === "text" && a.style === "torn"}
-                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)}
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed, sanitizeTornSides(a.tornSides, true))}
                       transform="translate(3 4)" fill="rgba(0,0,0,0.25)" />
-                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed)} fill={a.paperColor} />
+                    <path d={tornPaperPath(a.x, a.y, a.width, a.height, a.seed, sanitizeTornSides(a.tornSides, true))} fill={a.paperColor} />
                     <text x={a.x + 14} y={a.y + 10} font-size={a.fontSize} font-weight="700" fill={a.color}
                       style="font-family:'Segoe UI','Microsoft JhengHei','PingFang TC','Noto Sans TC',sans-serif">
                       {#each wrapTextLines(a.text, a.fontSize, a.width - 28) as line, i}
@@ -1738,15 +1805,16 @@
                 class="text-editor"
                 {@attach focusTextEditor}
                 placeholder={$t.editor.textPlaceholder}
-                value={editing.value}
                 style="left:{pan.x + target.x * scale}px;top:{pan.y + target.y * scale}px;width:{Math.max(180, target.width * scale)}px;font-size:{target.fontSize * scale}px;color:{target.color}"
-                oninput={(e) => syncEditingText(e.currentTarget.value)}
+                oncompositionstart={() => (textComposing = true)}
+                oncompositionend={(e) => { textComposing = false; syncEditingText(e.currentTarget.value); }}
+                oninput={(e) => { if (!textComposing) syncEditingText(e.currentTarget.value); }}
                 onkeydown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitText(); }
-                  if (e.key === "Escape") { e.preventDefault(); cancelText(); }
+                  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); commitText(); }
+                  if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); cancelText(); }
                   e.stopPropagation();
                 }}
-                onblur={commitText}
+                onblur={() => { if (!textComposing) commitText(); }}
                 onpointerdown={(e) => e.stopPropagation()}
                 ondblclick={(e) => e.stopPropagation()}
                 oncontextmenu={(e) => e.stopPropagation()}
@@ -1892,9 +1960,18 @@
         <button class={["prop-toggle", currentArrowHead && "active"]} aria-pressed={currentArrowHead}
           onclick={toggleArrowHead}>{$t.editor.arrowHead}</button>
       {/if}
-      {#if selectedImage}
-        <button class={["prop-toggle", selectedImage.torn && "active"]} aria-pressed={selectedImage.torn}
-          disabled={lockedOf(selectedImage)} onclick={() => toggleTornImage(selectedImage)}>{$t.editor.tornImage}</button>
+      {#if showTornSides}
+        <span class="muted small">{$t.editor.tornImage}</span>
+        <span class="segmented" role="group" aria-label={$t.editor.tornImage}>
+          <button class={[currentTornSides.top && "active"]} aria-pressed={currentTornSides.top}
+            title={$t.editor.tornTop} onclick={() => toggleTornSide("top")}>{$t.editor.tornTop}</button>
+          <button class={[currentTornSides.bottom && "active"]} aria-pressed={currentTornSides.bottom}
+            title={$t.editor.tornBottom} onclick={() => toggleTornSide("bottom")}>{$t.editor.tornBottom}</button>
+          <button class={[currentTornSides.left && "active"]} aria-pressed={currentTornSides.left}
+            title={$t.editor.tornLeft} onclick={() => toggleTornSide("left")}>{$t.editor.tornLeft}</button>
+          <button class={[currentTornSides.right && "active"]} aria-pressed={currentTornSides.right}
+            title={$t.editor.tornRight} onclick={() => toggleTornSide("right")}>{$t.editor.tornRight}</button>
+        </span>
       {/if}
       {#if showBlockSize}
         <label>{$t.editor.blockSize}

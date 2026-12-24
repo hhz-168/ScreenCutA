@@ -51,6 +51,30 @@ export interface Group {
 
 export const MAX_GROUPS = 500;
 
+/** 手撕邊四邊獨立開關（比照 MinorTool TornTop/Right/Bottom/Left）。 */
+export interface TornSides {
+  top: boolean;
+  right: boolean;
+  bottom: boolean;
+  left: boolean;
+}
+export const ALL_TORN_SIDES: TornSides = { top: true, right: true, bottom: true, left: true };
+export const NO_TORN_SIDES: TornSides = { top: false, right: false, bottom: false, left: false };
+export function anyTornSide(sides: TornSides): boolean {
+  return sides.top || sides.right || sides.bottom || sides.left;
+}
+/** 驗證 tornSides；缺省/不合法時以 fallbackAll 決定四邊全開或全關（舊檔 torn boolean 遷移）。 */
+export function sanitizeTornSides(raw: unknown, fallbackAll: boolean): TornSides {
+  if (raw && typeof raw === "object") {
+    const r = raw as Record<string, unknown>;
+    return {
+      top: r.top === true, right: r.right === true,
+      bottom: r.bottom === true, left: r.left === true,
+    };
+  }
+  return fallbackAll ? { ...ALL_TORN_SIDES } : { ...NO_TORN_SIDES };
+}
+
 export interface BoxAnnotation extends BaseAnnotation {
   kind: "rect" | "ellipse";
   x: number; y: number; width: number; height: number;
@@ -75,6 +99,8 @@ export interface TextAnnotation extends BaseAnnotation {
   paperColor: string;
   /** 手撕紙鋸齒種子（deterministic，同 seed 同形狀）。 */
   seed: number;
+  /** 手撕邊四邊開關（style=torn 時生效；舊檔缺此欄位 = 四邊全開）。 */
+  tornSides: TornSides;
 }
 export interface StepAnnotation extends BaseAnnotation {
   kind: "step";
@@ -105,12 +131,16 @@ export interface ElbowAnnotation extends BaseAnnotation {
   midRatio: number;
   arrowHead: boolean;
 }
-/** 圖片物件（第一張截圖與貼上圖片同等地位）；torn = 手撕邊（clip + 陰影），seed 為撕邊 deterministic 種子。 */
+/**
+ * 圖片物件（第一張截圖與貼上圖片同等地位）；tornSides = 手撕邊四邊開關（clip + 陰影），
+ * torn = 任一邊啟用（與 tornSides 同步，保留供舊版讀取），seed 為撕邊 deterministic 種子。
+ */
 export interface ImageAnnotation extends BaseAnnotation {
   kind: "image";
   x: number; y: number; width: number; height: number;
   dataUrl: string;
   torn: boolean;
+  tornSides: TornSides;
   seed: number;
   /**
    * true = 此物件就是 sidecar 對應的截圖檔本身：sidecar 存檔時不內嵌 dataUrl，
@@ -800,6 +830,8 @@ function mulberry32(seed: number): () => number {
  * 手撕紙片的鋸齒閉合路徑（SVG path d）。
  * 種子固定 deterministic（同 seed 同結果）；所有點都在 bounds 內，
  * 鋸齒深度約 min(9, min(w,h)*0.08)。
+ * sides 決定哪幾邊撕：啟用邊鋸齒內縮，未啟用邊為直線（貼齊 bounds）。
+ * 角落點：相鄰兩邊只要有一邊撕，該軸就內縮，避免撕邊與直邊交界突出。
  */
 export function tornPaperPath(
   x: number,
@@ -807,6 +839,7 @@ export function tornPaperPath(
   width: number,
   height: number,
   seed: number,
+  sides: TornSides = ALL_TORN_SIDES,
 ): string {
   const w = Math.max(0, width);
   const h = Math.max(0, height);
@@ -816,24 +849,52 @@ export function tornPaperPath(
   const segmentsX = Math.max(2, Math.min(32, Math.round(w / 22)));
   const segmentsY = Math.max(2, Math.min(32, Math.round(h / 22)));
   const points: Point[] = [];
+  const push = (px: number, py: number) => {
+    const last = points[points.length - 1];
+    if (!last || Math.abs(last.x - px) > 0.001 || Math.abs(last.y - py) > 0.001) {
+      points.push({ x: px, y: py });
+    }
+  };
   // 上邊：左 → 右
-  for (let i = 0; i <= segmentsX; i++) {
-    const px = i === 0 ? x + inset() : i === segmentsX ? x + w - inset() : x + (w * i) / segmentsX;
-    points.push({ x: px, y: y + inset() });
+  if (sides.top) {
+    for (let i = 0; i <= segmentsX; i++) {
+      const px = i === 0
+        ? x + (sides.left ? inset() : 0)
+        : i === segmentsX ? x + w - (sides.right ? inset() : 0) : x + (w * i) / segmentsX;
+      push(px, y + inset());
+    }
+  } else {
+    push(x + (sides.left ? inset() : 0), y);
+    push(x + w - (sides.right ? inset() : 0), y);
   }
-  // 右邊：上 → 下（不重複右上角）
-  for (let i = 1; i <= segmentsY; i++) {
-    const py = i === segmentsY ? y + h - inset() : y + (h * i) / segmentsY;
-    points.push({ x: x + w - inset(), y: py });
+  // 右邊：上 → 下
+  if (sides.right) {
+    for (let i = 1; i <= segmentsY; i++) {
+      const py = i === segmentsY ? y + h - (sides.bottom ? inset() : 0) : y + (h * i) / segmentsY;
+      push(x + w - inset(), py);
+    }
+  } else {
+    push(x + w, y + (sides.top ? inset() : 0));
+    push(x + w, y + h - (sides.bottom ? inset() : 0));
   }
-  // 下邊：右 → 左（不重複右下角）
-  for (let i = 1; i <= segmentsX; i++) {
-    const px = i === segmentsX ? x + inset() : x + w - (w * i) / segmentsX;
-    points.push({ x: px, y: y + h - inset() });
+  // 下邊：右 → 左
+  if (sides.bottom) {
+    for (let i = 1; i <= segmentsX; i++) {
+      const px = i === segmentsX ? x + (sides.left ? inset() : 0) : x + w - (w * i) / segmentsX;
+      push(px, y + h - inset());
+    }
+  } else {
+    push(x + w - (sides.right ? inset() : 0), y + h);
+    push(x + (sides.left ? inset() : 0), y + h);
   }
   // 左邊：下 → 上（不重複左下角與左上角）
-  for (let i = 1; i < segmentsY; i++) {
-    points.push({ x: x + inset(), y: y + h - (h * i) / segmentsY });
+  if (sides.left) {
+    for (let i = 1; i < segmentsY; i++) {
+      push(x + inset(), y + h - (h * i) / segmentsY);
+    }
+  } else {
+    // 左下角（下邊撕時內縮）；左上角即起點，不重複
+    push(x, y + h - (sides.bottom ? inset() : 0));
   }
   const d = points
     .map((p, i) => `${i === 0 ? "M" : "L"}${num(p.x)} ${num(p.y)}`)
@@ -1057,7 +1118,9 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
       return { ...base, kind: "image", x: finite(r.x), y: finite(r.y),
         width: clampNumber(r.width, 1, MAX_IMAGE_DIMENSION, 1),
         height: clampNumber(r.height, 1, MAX_IMAGE_DIMENSION, 1),
-        dataUrl, torn: r.torn === true,
+        dataUrl,
+        torn: anyTornSide(sanitizeTornSides(r.tornSides, r.torn === true)),
+        tornSides: sanitizeTornSides(r.tornSides, r.torn === true),
         seed: sanitizeSeed(r.seed), ...(fileRef ? { fileRef: true } : {}) };
     }
     case "text": {
@@ -1070,7 +1133,8 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
         height: clampNumber(r.height, 10, MAX_IMAGE_DIMENSION, size.height), text, fontSize,
         style: r.style === "torn" ? "torn" : "outline",
         paperColor: validColor(r.paperColor, "#fef3c7"),
-        seed: sanitizeSeed(r.seed) };
+        seed: sanitizeSeed(r.seed),
+        tornSides: sanitizeTornSides(r.tornSides, true) };
     }
     case "step": {
       const radius = clampNumber(r.radius, 8, 512, 18);
@@ -1122,7 +1186,9 @@ function migratedBaseImage(
 ): ImageAnnotation {
   return {
     id: newId(), kind: "image", x: 0, y: 0, width, height,
-    dataUrl, torn: torn === true, seed: sanitizeSeed(seed),
+    dataUrl, torn: torn === true,
+    tornSides: sanitizeTornSides(undefined, torn === true),
+    seed: sanitizeSeed(seed),
     color: "#e11d48", strokeWidth: 4, opacity: 1, visible: true, locked: false,
     ...(fileRef ? { fileRef: true } : {}),
   };
@@ -1240,6 +1306,8 @@ export interface ToolDefault {
   textStyle: "outline" | "torn";
   blockSize: number;
   arrowHead: boolean;
+  /** 手撕邊四邊預設（文字便條/圖片）。 */
+  tornSides: TornSides;
 }
 
 function baseToolDefault(): ToolDefault {
@@ -1252,6 +1320,7 @@ function baseToolDefault(): ToolDefault {
     textStyle: "outline",
     blockSize: 12,
     arrowHead: true,
+    tornSides: { ...ALL_TORN_SIDES },
   };
 }
 
@@ -1298,6 +1367,7 @@ export function sanitizeToolDefaults(raw: unknown): Record<string, ToolDefault> 
       textStyle: r.textStyle === "torn" || r.textStyle === "outline" ? r.textStyle : def.textStyle,
       blockSize: numField(r.blockSize, 2, 128, def.blockSize),
       arrowHead: typeof r.arrowHead === "boolean" ? r.arrowHead : def.arrowHead,
+      tornSides: sanitizeTornSides(r.tornSides, true),
     };
   }
   return result;
@@ -1350,8 +1420,9 @@ function annotationSvg(a: Annotation, index = 0): string {
       if (a.style === "torn") {
         const paperColor = validColor(a.paperColor, "#fef3c7");
         const seed = Number.isFinite(a.seed) ? a.seed : 0;
-        const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed);
-        const paper = tornPaperPath(a.x, a.y, a.width, a.height, seed);
+        const sides = sanitizeTornSides(a.tornSides, true);
+        const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed, sides);
+        const paper = tornPaperPath(a.x, a.y, a.width, a.height, seed, sides);
         const lines = wrapTextLines(a.text, a.fontSize, Math.max(10, a.width - 28));
         const tspans = lines.map((line, i) =>
           `<tspan x="${num(a.x + 14)}" dy="${i === 0 ? num(a.fontSize + 10) : num(a.fontSize * 1.25)}">${esc(line) || " "}</tspan>`).join("");
@@ -1389,8 +1460,9 @@ function annotationSvg(a: Annotation, index = 0): string {
       // clip id：index 保證匯出內唯一，id 淨化後附上方便辨識
       const clipId = `torn-img-${index}-${a.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40)}`;
       const seed = Number.isFinite(a.seed) ? a.seed : 0;
-      const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed);
-      const clip = tornPaperPath(a.x, a.y, a.width, a.height, seed);
+      const sides = sanitizeTornSides(a.tornSides, a.torn);
+      const shadow = tornPaperPath(a.x + 3, a.y + 4, a.width, a.height, seed, sides);
+      const clip = tornPaperPath(a.x, a.y, a.width, a.height, seed, sides);
       return `<g ${common}><path d="${shadow}" fill="rgba(0,0,0,0.25)"/><clipPath id="${clipId}"><path d="${clip}"/></clipPath>${img(` clip-path="url(#${clipId})"`)}</g>`;
     }
   }

@@ -223,7 +223,7 @@
   }
 
   async function deleteTab(item: HistoryItem) {
-    if (!confirm(fmt($t.history.confirmDelete, { name: item.name }))) return;
+    // Ken 要求：點刪除直接刪，不跳確認框
     try {
       await api.deleteFile(item.path); // 後端一併刪 sidecar 標註
       removeTabLocal(item.path);
@@ -558,7 +558,7 @@
   }
 
   async function deleteHistoryItem(item: HistoryItem) {
-    if (!confirm(fmt($t.history.confirmDelete, { name: item.name }))) return;
+    // Ken 要求：點刪除直接刪，不跳確認框
     try {
       await api.deleteFile(item.path);
       removeTabLocal(item.path);
@@ -778,8 +778,7 @@
             onclick={() => selectTab(item.path)}
             onkeydown={(e) => { if (e.key === "Enter") selectTab(item.path); }}
           >
-            <LazyThumb {item} alt="" class="tab-thumb" />
-            <span class="tab-name">{item.name}</span>
+            <LazyThumb {item} alt={item.name} class="tab-thumb" />
             <button
               class="tab-close"
               title={$t.editor.tabDelete}
@@ -1113,17 +1112,13 @@
   }
   .tab-item {
     display: flex; align-items: center; gap: 7px; flex-shrink: 0;
-    padding: 4px 6px 4px 4px; border-radius: 9px; cursor: pointer;
-    border: 1px solid transparent; max-width: 220px; user-select: none;
+    padding: 4px; border-radius: 9px; cursor: pointer;
+    border: 1px solid transparent; user-select: none;
   }
   .tab-item:hover { background: var(--surface-2); }
   .tab-item.active { background: var(--accent-soft); border-color: var(--accent); }
   .tab-item :global(.tab-thumb) {
     width: 54px; height: 34px; border-radius: 6px;
-  }
-  .tab-name {
-    font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    max-width: 110px;
   }
   .tab-close {
     border: none; background: transparent; padding: 3px; border-radius: 5px;

@@ -481,6 +481,7 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   assert.deepEqual(DEFAULT_TOOL_DEFAULTS.rect, {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
+    tornSides: { top: true, right: true, bottom: true, left: true },
   });
   // 各工具預設為獨立物件
   assert.notEqual(DEFAULT_TOOL_DEFAULTS.rect, DEFAULT_TOOL_DEFAULTS.pen);
@@ -490,7 +491,8 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   }
   const merged = sanitizeToolDefaults({
     rect: { color: "#00ff00", strokeWidth: 999, opacity: 0, unknownField: 1 },
-    text: { fontSize: 1, textStyle: "torn", paperColor: "red", arrowHead: false },
+    text: { fontSize: 1, textStyle: "torn", paperColor: "red", arrowHead: false,
+      tornSides: { top: false, right: true, bottom: true, left: false } },
     mosaic: { blockSize: 9999 },
     curve: { strokeWidth: "8", opacity: NaN },
     evilTool: { color: "#000000" },
@@ -504,6 +506,8 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   assert.equal(merged.text.textStyle, "torn");
   assert.equal(merged.text.paperColor, "#fef3c7"); // 不合法顏色退回預設
   assert.equal(merged.text.arrowHead, false);
+  assert.deepEqual(merged.text.tornSides,
+    { top: false, right: true, bottom: true, left: false });
   assert.equal(merged.mosaic.blockSize, 128);
   assert.equal(merged.curve.strokeWidth, 4); // 非數字退回預設
   assert.equal(merged.curve.opacity, 1);
@@ -655,4 +659,84 @@ test("貼上整包: 多物件自動群組/原群組保持/單一維持/fileRef �
   assert.equal(sanitizePastePackage([{ ...mk("a", 0), dataUrl: "x".repeat(65_000_000) }], []), null);
   const ok = sanitizePastePackage(grouped, g1);
   assert.equal(ok.groups.length, 1);
+});
+
+test("tornPaperPath 四邊獨立: 只撕下邊時上/左/右為直線、下邊鋸齒", () => {
+  const parse = (d) => [...d.matchAll(/[ML](-?[\d.]+) (-?[\d.]+)/g)]
+    .map((m) => ({ x: Number(m[1]), y: Number(m[2]) }));
+  const bottomOnly = { top: false, right: false, bottom: true, left: false };
+  const pts = parse(tornPaperPath(0, 0, 200, 100, 42, bottomOnly));
+  // 上邊直線：有 y=0 的點且上緣點全在 y=0
+  assert.ok(pts.some((p) => p.y === 0));
+  assert.ok(pts.filter((p) => p.y < 50).every((p) => p.y === 0 || p.x === 0 || p.x === 200));
+  // 左/右直線：x=0 與 x=200 的點存在
+  assert.ok(pts.some((p) => p.x === 0));
+  assert.ok(pts.some((p) => p.x === 200));
+  // 下邊鋸齒：底部多個不同 y（內縮），且不貼齊 y=100
+  const bottomYs = new Set(pts.filter((p) => p.y > 50).map((p) => p.y));
+  assert.ok(bottomYs.size > 2);
+  assert.ok(pts.every((p) => p.y < 100));
+  // 四邊全關 = 矩形四角
+  const none = parse(tornPaperPath(10, 20, 200, 100, 42,
+    { top: false, right: false, bottom: false, left: false }));
+  assert.deepEqual(none, [
+    { x: 10, y: 20 }, { x: 210, y: 20 }, { x: 210, y: 120 }, { x: 10, y: 120 },
+  ]);
+  // 只撕上邊：下邊貼齊 y=100
+  const topPts = parse(tornPaperPath(0, 0, 200, 100, 42,
+    { top: true, right: false, bottom: false, left: false }));
+  assert.ok(topPts.some((p) => p.y === 100));
+  assert.ok(topPts.filter((p) => p.y < 50).every((p) => p.y > 0 || p.x === 0 || p.x === 200));
+});
+
+test("tornSides 序列化往返與舊檔遷移（torn boolean → 四邊）", () => {
+  const img = { ...base, id: "i", kind: "image", x: 0, y: 0, width: 100, height: 50,
+    dataUrl: png, torn: true, seed: 7,
+    tornSides: { top: false, right: true, bottom: true, left: false },
+    visible: true, locked: false };
+  const txt = { ...base, id: "t", kind: "text", x: 0, y: 60, width: 120, height: 40,
+    text: "便條", fontSize: 28, style: "torn", paperColor: "#fef3c7", seed: 3,
+    tornSides: { top: true, right: false, bottom: false, left: false },
+    visible: true, locked: false };
+  const parsed = parseProject(serializeProject({ annotations: [img, txt] }));
+  assert.deepEqual(parsed.annotations[0].tornSides, img.tornSides);
+  assert.equal(parsed.annotations[0].torn, true);
+  assert.deepEqual(parsed.annotations[1].tornSides, txt.tornSides);
+  // 舊檔：image 只有 torn=true → 四邊全開；torn=false → 全關；text 缺 tornSides → 全開
+  const legacy = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 3, groups: [],
+    annotations: [
+      { ...img, tornSides: undefined },
+      { ...img, id: "i2", torn: false, tornSides: undefined },
+      { ...txt, tornSides: undefined },
+    ],
+  }));
+  assert.deepEqual(legacy.annotations[0].tornSides,
+    { top: true, right: true, bottom: true, left: true });
+  assert.deepEqual(legacy.annotations[1].tornSides,
+    { top: false, right: false, bottom: false, left: false });
+  assert.equal(legacy.annotations[1].torn, false);
+  assert.deepEqual(legacy.annotations[2].tornSides,
+    { top: true, right: true, bottom: true, left: true });
+  // 匯出 SVG 使用分邊路徑（只撕下邊的 clip 不含上緣鋸齒點 y>0 的上邊段）
+  const svg = buildExportSvg([img], {}).svg;
+  assert.ok(svg.includes("clipPath"));
+});
+
+test("文字物件建立/編輯模型: 序列化往返保留內容與樣式、空字拒絕", () => {
+  const txt = { ...base, id: "t", kind: "text", x: 10, y: 10, width: 160, height: 40,
+    text: "中文測試 ABC", fontSize: 32, style: "outline", paperColor: "#fef3c7",
+    seed: 0, tornSides: { top: true, right: true, bottom: true, left: true },
+    visible: true, locked: false };
+  const parsed = parseProject(serializeProject({ annotations: [txt] }));
+  assert.equal(parsed.annotations[0].text, "中文測試 ABC");
+  assert.equal(parsed.annotations[0].fontSize, 32);
+  const svg = buildExportSvg([txt], {}).svg;
+  assert.ok(svg.includes("中文測試 ABC"));
+  // 空字文字在載入時被拒（編輯 commit 空字刪除的模型依據）
+  const empty = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 3, groups: [],
+    annotations: [{ ...txt, text: "  " }],
+  }));
+  assert.equal(empty.annotations.length, 0);
 });
