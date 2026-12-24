@@ -1414,6 +1414,33 @@ async fn read_clipboard_image(
     .map_err(|e| e.to_string())?
 }
 
+/// 剪貼簿圖片指紋（尺寸 + RGBA FNV-1a hash）：前端判斷系統剪貼簿
+/// 是否已被外部內容取代，不必把整張圖傳回前端。無圖片回 null。
+fn clipboard_fingerprint(width: u32, height: u32, rgba: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in width.to_le_bytes().iter().chain(height.to_le_bytes().iter()).chain(rgba.iter()) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{width}x{height}:{hash:016x}")
+}
+
+#[tauri::command]
+async fn clipboard_image_fingerprint(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<String>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((rgba, width, height)) = read_clipboard_rgba(&app)? else {
+            return Ok(None);
+        };
+        Ok(Some(clipboard_fingerprint(width, height, &rgba)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 把剪貼簿圖片存成 PNG 到截圖目錄；無圖片回 null。
 #[tauri::command]
 async fn paste_clipboard_image(
@@ -2083,6 +2110,7 @@ pub fn run() {
             copy_image_file,
             copy_image_base64,
             read_clipboard_image,
+            clipboard_image_fingerprint,
             paste_clipboard_image,
             get_thumbnail,
             list_history,
@@ -2191,6 +2219,18 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_fingerprint_stable_and_sensitive() {
+        let a = clipboard_fingerprint(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        let b = clipboard_fingerprint(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        let c = clipboard_fingerprint(2, 1, &[255, 0, 0, 255, 0, 254, 0, 255]);
+        let d = clipboard_fingerprint(1, 2, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert!(a.starts_with("2x1:"));
+    }
 
     #[test]
     fn sensitive_path_guard() {

@@ -9,6 +9,9 @@ import {
   DEFAULT_TOOL_DEFAULTS, sanitizeToolDefaults,
   visualBoundsOf, unionBounds, contentBounds, exportBounds, exportSizeOk,
   fitCamera, zoomCameraAt, buildCompositeSvg,
+  createGroup, ungroup, normalizeGroups, expandSelectionToGroups, groupMembers,
+  scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
+  selectedGroupIds,
 } from "../src/lib/editor-model.ts";
 
 const base = { id: "a", color: "#e11d48", strokeWidth: 4, opacity: 1 };
@@ -53,7 +56,7 @@ test("History undo/redo", () => {
   assert.deepEqual(h.redo([]), one);
 });
 
-test("專案檔 v2 往返、v1 遷移與惡意輸入驗證", () => {
+test("專案檔 v3 往返（v2 相容）、v1 遷移與惡意輸入驗證", () => {
   const annotations = [
     { ...base, id: "img1", kind: "image", x: 0, y: 0, width: 800, height: 450, dataUrl: png, torn: false, seed: 0, visible: true, locked: false },
     { ...base, id: "t1", kind: "text", x: 10, y: 10, width: 120, height: 40, text: "<script>標註</script>", fontSize: 28, style: "outline", paperColor: "#fef3c7", seed: 0, visible: true, locked: false },
@@ -61,12 +64,12 @@ test("專案檔 v2 往返、v1 遷移與惡意輸入驗證", () => {
     { kind: "embeddable", link: "https://evil.example" },
   ];
   const parsed = parseProject(serializeProject({ annotations }));
-  assert.equal(parsed.version, 2);
+  assert.equal(parsed.version, 3);
   assert.equal(parsed.annotations.length, 3);
   assert.equal(parsed.annotations[2].dataUrl, ""); // mosaic 衍生快取不入檔
   assert.throws(() => parseProject("{}"), /不是 ScreenCutA/);
   assert.throws(() => parseProject(JSON.stringify({
-    format: "screencuta-project", version: 3, annotations: [],
+    format: "screencuta-project", version: 4, annotations: [],
   })), /不是 ScreenCutA/);
 
   // v1 遷移：baseImage → (0,0) 圖片物件插最底層，baseTorn/baseSeed 轉移，標註座標不變
@@ -75,7 +78,7 @@ test("專案檔 v2 往返、v1 遷移與惡意輸入驗證", () => {
     baseTorn: true, baseSeed: 123,
     annotations: [{ ...base, id: "r1", kind: "rect", x: -30, y: 500, width: 10, height: 10, filled: true }],
   }));
-  assert.equal(migrated.version, 2);
+  assert.equal(migrated.version, 3);
   assert.equal(migrated.annotations.length, 2);
   const first = migrated.annotations[0];
   assert.equal(first.kind, "image");
@@ -252,7 +255,7 @@ test("wrapTextLines: CJK 換行、顯式換行、超長單字硬切、空字串"
   assert.deepEqual(wrapTextLines("abcdefghijklm", 20, 60), ["abcde", "fghij", "klm"]);
 });
 
-test("sidecar v2 往返、v1 遷移與惡意輸入", () => {
+test("sidecar v3 往返（v2 相容）、v1 遷移與惡意輸入", () => {
   const text = serializeSidecar({
     annotations: [
       { ...base, id: "img1", kind: "image", x: -20, y: 30, width: 800, height: 450, dataUrl: png, torn: true, seed: 7, fileRef: true, visible: true, locked: false },
@@ -263,7 +266,7 @@ test("sidecar v2 往返、v1 遷移與惡意輸入", () => {
   assert.doesNotMatch(text, /iVBORw0KGgo/); // fileRef 不內嵌截圖
   const parsed = parseSidecar(text);
   assert.equal(parsed.format, "screencuta-sidecar");
-  assert.equal(parsed.version, 2);
+  assert.equal(parsed.version, 3);
   assert.equal(parsed.annotations[0].fileRef, true);
   assert.equal(parsed.annotations[0].dataUrl, "");
   assert.deepEqual([parsed.annotations[0].x, parsed.annotations[0].y], [-20, 30]);
@@ -282,7 +285,7 @@ test("sidecar v2 往返、v1 遷移與惡意輸入", () => {
       { id: "old-t", color: "#e11d48", strokeWidth: 4, opacity: 1, kind: "text", x: 0, y: 0, width: 100, height: 40, text: "舊文字", fontSize: 28 },
     ],
   }));
-  assert.equal(legacy.version, 2);
+  assert.equal(legacy.version, 3);
   assert.equal(legacy.annotations.length, 3);
   assert.equal(legacy.annotations[0].kind, "image");
   assert.equal(legacy.annotations[0].fileRef, true);
@@ -297,7 +300,7 @@ test("sidecar v2 往返、v1 遷移與惡意輸入", () => {
   // 惡意/不合法輸入
   assert.throws(() => parseSidecar("{}"), /不是 ScreenCutA 標註檔/);
   assert.throws(() => parseSidecar("not json"), /JSON/);
-  assert.throws(() => parseSidecar(JSON.stringify({ format: "screencuta-sidecar", version: 3, annotations: [] })), /不是 ScreenCutA 標註檔/);
+  assert.throws(() => parseSidecar(JSON.stringify({ format: "screencuta-sidecar", version: 4, annotations: [] })), /不是 ScreenCutA 標註檔/);
   assert.throws(() => parseSidecar(JSON.stringify({ format: "screencuta-sidecar", version: 1, width: 99999, height: 10, annotations: [] })), /尺寸/);
   assert.throws(() => parseSidecar(JSON.stringify({ format: "screencuta-sidecar", version: 2, annotations: "x" })), /數量/);
   const sanitized = parseSidecar(JSON.stringify({
@@ -510,4 +513,146 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   merged.rect.color = "#123456";
   assert.equal(DEFAULT_TOOL_DEFAULTS.rect.color, "#e11d48");
   assert.notEqual(sanitizeToolDefaults(null).rect, DEFAULT_TOOL_DEFAULTS.rect);
+});
+
+test("群組: 群組化連續化、展開選取、解散、併入既有群組", () => {
+  const mk = (id, x) => ({ ...base, id, kind: "rect", x, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false });
+  const items = [mk("a", 0), mk("b", 20), mk("c", 40), mk("d", 60)];
+  const r = createGroup(items, [], ["a", "c"], "我的群組");
+  assert.ok(r.groupId);
+  assert.equal(r.groups.length, 1);
+  assert.equal(r.groups[0].name, "我的群組");
+  // 成員連續、區段在最上層成員（c）位置：b, a, c, d
+  assert.deepEqual(r.annotations.map((a) => a.id), ["b", "a", "c", "d"]);
+  assert.deepEqual(groupMembers(r.annotations, r.groupId).map((a) => a.id), ["a", "c"]);
+  // 點任一成員展開整組；entered 模式不展開
+  assert.deepEqual(expandSelectionToGroups(r.annotations, ["a"]), ["a", "c"]);
+  assert.deepEqual(expandSelectionToGroups(r.annotations, ["a"], r.groupId), ["a"]);
+  assert.deepEqual(selectedGroupIds(r.annotations, ["a", "b"]), [r.groupId]);
+  // 選取含群組成員＋新物件 → 併成新群組，舊群組解散（單層）
+  const r2 = createGroup(r.annotations, r.groups, ["a", "d"]);
+  assert.equal(r2.groups.length, 1);
+  assert.notEqual(r2.groupId, r.groupId);
+  assert.deepEqual(groupMembers(r2.annotations, r2.groupId).map((a) => a.id), ["a", "c", "d"]);
+  // 解散
+  const u = ungroup(r2.annotations, r2.groups, [r2.groupId]);
+  assert.equal(u.groups.length, 0);
+  assert.ok(u.annotations.every((a) => !a.groupId));
+  // 選取 <2 不群組化
+  assert.equal(createGroup(items, [], ["a"]).groupId, null);
+});
+
+test("群組: normalize 修壞引用/單成員/交錯連續化", () => {
+  const mk = (id, groupId) => ({ ...base, id, kind: "rect", x: 0, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false, ...(groupId ? { groupId } : {}) });
+  const items = [mk("a", "g1"), mk("b"), mk("c", "g1"), mk("d", "ghost"), mk("e", "g2")];
+  const groups = [
+    { id: "g1", name: "G1", visible: true, locked: false },
+    { id: "g2", name: "單成員", visible: true, locked: false },
+    { id: "g1", name: "重複", visible: false, locked: true },
+  ];
+  const n = normalizeGroups(items, groups);
+  assert.deepEqual(n.groups.map((g) => g.id), ["g1"]);
+  assert.deepEqual(n.annotations.map((a) => a.id), ["b", "a", "c", "d", "e"]);
+  assert.ok(!n.annotations.find((a) => a.id === "d").groupId);
+  assert.ok(!n.annotations.find((a) => a.id === "e").groupId);
+});
+
+test("群組: 整組縮放相對位置/線寬/字級、圖層單位移動、複製 remap", () => {
+  const img = { ...base, id: "img", kind: "image", x: 0, y: 0, width: 200, height: 100, dataUrl: png, torn: false, seed: 0, visible: true, locked: false };
+  const arrow = { ...base, id: "ar", kind: "arrow", x1: 10, y1: 10, x2: 110, y2: 60, visible: true, locked: false };
+  const text = { ...base, id: "tx", kind: "text", x: 20, y: 70, width: 100, height: 30, text: "說明", fontSize: 28, style: "outline", paperColor: "#fef3c7", seed: 0, visible: true, locked: false };
+  const other = { ...base, id: "o", kind: "rect", x: 300, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false };
+  const g = createGroup([img, arrow, text, other], [], ["img", "ar", "tx"]);
+  const ids = ["img", "ar", "tx"];
+  const oldB = { x: 0, y: 0, width: 200, height: 100 };
+  const scaled = scaleAnnotations(g.annotations, ids, oldB, { x: 100, y: 50, width: 400, height: 200 });
+  const sImg = scaled.find((a) => a.id === "img");
+  const sArrow = scaled.find((a) => a.id === "ar");
+  const sText = scaled.find((a) => a.id === "tx");
+  assert.deepEqual([sImg.x, sImg.y, sImg.width, sImg.height], [100, 50, 400, 200]);
+  assert.ok(Math.abs(sArrow.x1 - 120) < 1 && Math.abs(sArrow.y2 - 170) < 2);
+  assert.equal(sText.fontSize, 56);
+  assert.ok(sArrow.strokeWidth > arrow.strokeWidth);
+  assert.equal(scaled.find((a) => a.id === "o").x, 300);
+  // 圖層單位：整組 up 與 other 交換、down 回來、front/back
+  const up = moveSelectionLayer(g.annotations, ids, "up");
+  assert.deepEqual(up.map((a) => a.id), ["o", "img", "ar", "tx"]);
+  const down = moveSelectionLayer(up, ids, "down");
+  assert.deepEqual(down.map((a) => a.id), ["img", "ar", "tx", "o"]);
+  assert.deepEqual(moveSelectionLayer(g.annotations, ["o"], "down").map((a) => a.id), ["o", "img", "ar", "tx"]);
+  // 複製整組 → 新 groupId；只複製部分成員 → 無群組
+  const members = groupMembers(g.annotations, g.groupId);
+  const pasted = cloneForPaste(members, g.groups, g.annotations);
+  assert.equal(pasted.groups.length, 1);
+  assert.notEqual(pasted.groups[0].id, g.groupId);
+  assert.ok(pasted.annotations.every((a) => a.groupId === pasted.groups[0].id));
+  assert.ok(pasted.annotations.every((a) => !ids.includes(a.id)));
+  const partial = cloneForPaste([members[0]], g.groups, g.annotations);
+  assert.equal(partial.groups.length, 0);
+  assert.ok(!partial.annotations[0].groupId);
+});
+
+test("群組: 序列化往返/舊檔相容/群組隱藏鎖定匯出排除", () => {
+  const mk = (id, x, groupId) => ({ ...base, id, kind: "rect", x, y: 0, width: 10, height: 10, filled: true, visible: true, locked: false, ...(groupId ? { groupId } : {}) });
+  const items = [mk("a", 0, "g1"), mk("b", 20, "g1"), mk("c", 100)];
+  const groups = [{ id: "g1", name: "群組一", visible: true, locked: false }];
+  const parsed = parseProject(serializeProject({ annotations: items, groups }));
+  assert.equal(parsed.version, 3);
+  assert.deepEqual(parsed.groups, groups);
+  assert.deepEqual(parsed.annotations.map((a) => a.groupId ?? null), ["g1", "g1", null]);
+  const side = parseSidecar(serializeSidecar({ annotations: items, groups }));
+  assert.deepEqual(side.groups, groups);
+  // 舊 v2 檔（無 groups、物件無 groupId）相容
+  const legacy = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 2, annotations: [mk("x", 0)],
+  }));
+  assert.deepEqual(legacy.groups, []);
+  // 壞 groupId 引用在載入時清除
+  const bad = parseProject(JSON.stringify({
+    format: "screencuta-project", version: 3,
+    annotations: [mk("a", 0, "nope"), mk("b", 20, "nope")], groups: [],
+  }));
+  assert.ok(bad.annotations.every((a) => !a.groupId));
+  // 群組隱藏 → 成員不匯出；群組鎖定 → isLocked
+  const hidden = [{ ...groups[0], visible: false, locked: true }];
+  assert.deepEqual(visibleAnnotations(items, hidden).map((a) => a.id), ["c"]);
+  assert.equal(isVisible(items[0], hidden), false);
+  assert.equal(isLocked(items[0], hidden), true);
+  assert.equal(isLocked(items[2], hidden), false);
+  const exported = buildExportSvg(items, {}, hidden);
+  assert.equal(exported.width, 14); // 只剩 c（10 + 描邊溢出 2*2）
+});
+
+test("貼上整包: 多物件自動群組/原群組保持/單一維持/fileRef 可攜", async () => {
+  const { preparePastePackage, sanitizePastePackage } = await import("../src/lib/editor-model.ts");
+  const mk = (id, x, groupId) => ({ ...base, id, kind: "rect", x, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false, ...(groupId ? { groupId } : {}) });
+  const img = { ...base, id: "img", kind: "image", x: 0, y: 0, width: 100, height: 50, dataUrl: png, torn: true, seed: 7, fileRef: true, visible: true, locked: false };
+  const arrow = { ...base, id: "ar", kind: "arrow", x1: 0, y1: 0, x2: 50, y2: 20, visible: true, locked: false };
+  const text = { ...base, id: "tx", kind: "text", x: 10, y: 60, width: 80, height: 30, text: "說明", fontSize: 28, style: "outline", paperColor: "#fef3c7", seed: 0, visible: true, locked: false };
+  // 未群組多物件 → 自動成一群組，fileRef 去掉、dataUrl 保留、相對位置不變
+  const pkg = preparePastePackage([img, arrow, text], [], "貼上群組");
+  assert.equal(pkg.groups.length, 1);
+  assert.ok(pkg.annotations.every((a) => a.groupId === pkg.groups[0].id));
+  const pImg = pkg.annotations.find((a) => a.kind === "image");
+  assert.equal(pImg.fileRef, undefined);
+  assert.equal(pImg.dataUrl, png);
+  assert.equal(pImg.torn, true);
+  assert.equal(pkg.annotations.find((a) => a.kind === "text").x, 10);
+  // 原本就是單一完整群組 → 保持群組（新 id）
+  const grouped = [mk("a", 0, "g1"), mk("b", 20, "g1")];
+  const g1 = [{ id: "g1", name: "原群組", visible: true, locked: false }];
+  const pkg2 = preparePastePackage(grouped, g1);
+  assert.equal(pkg2.groups.length, 1);
+  assert.equal(pkg2.groups[0].name, "原群組");
+  assert.notEqual(pkg2.groups[0].id, "g1");
+  // 單一物件維持單一
+  const pkg3 = preparePastePackage([mk("a", 0)], []);
+  assert.equal(pkg3.groups.length, 0);
+  assert.ok(!pkg3.annotations[0].groupId);
+  // payload 防護
+  assert.equal(sanitizePastePackage("x", []), null);
+  assert.equal(sanitizePastePackage([], []), null);
+  assert.equal(sanitizePastePackage([{ ...mk("a", 0), dataUrl: "x".repeat(65_000_000) }], []), null);
+  const ok = sanitizePastePackage(grouped, g1);
+  assert.equal(ok.groups.length, 1);
 });

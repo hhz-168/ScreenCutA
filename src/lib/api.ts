@@ -136,6 +136,9 @@ export const api = {
     invoke<{ dataUrl: string; width: number; height: number } | null>("read_clipboard_image"),
   /** 把剪貼簿圖片存成 PNG 到截圖目錄；無圖片回 null */
   pasteClipboardImage: () => invoke<CaptureResult | null>("paste_clipboard_image"),
+  /** 系統剪貼簿圖片指紋（判斷是否被外部內容取代）；無圖片回 null */
+  clipboardImageFingerprint: () =>
+    invoke<string | null>("clipboard_image_fingerprint"),
   /** 依需求產生/取得單一歷史檔案的縮圖路徑；失敗回 null */
   getThumbnail: (path: string) => invoke<string | null>("get_thumbnail", { path }),
   listHistory: () => invoke<HistoryItem[]>("list_history"),

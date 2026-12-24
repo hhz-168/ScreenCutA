@@ -31,7 +31,25 @@ interface BaseAnnotation {
   visible: boolean;
   /** 是否鎖定（不可選取/移動，由 UI 強制）。舊專案檔缺此欄位時視為 false。 */
   locked: boolean;
+  /** 所屬群組 id（單層群組，不巢狀）；未群組時缺省。群組實體見 Group。 */
+  groupId?: string;
 }
+
+/**
+ * 群組實體：把多個物件綁在一起整組移動/縮放/刪除/調圖層。
+ * 注意與物件/群組的 locked（鎖定不可動）是兩回事：群組是綁定，locked 是禁止操作。
+ * 成員在 annotations 陣列中保持連續區段（圖層面板以節點呈現）。
+ */
+export interface Group {
+  id: string;
+  name: string;
+  /** 群組隱藏時全部成員不匯出（成員自身 visible 不變）。 */
+  visible: boolean;
+  /** 群組鎖定時全部成員不可動（成員自身 locked 不變）。 */
+  locked: boolean;
+}
+
+export const MAX_GROUPS = 500;
 
 export interface BoxAnnotation extends BaseAnnotation {
   kind: "rect" | "ellipse";
@@ -113,14 +131,16 @@ export type Annotation =
   | ImageAnnotation;
 
 /**
- * 專案檔 v2（無界畫布）：只有物件清單，圖片物件內嵌 dataUrl。
- * parseProject 仍接受 v1（width/height/baseImage/baseTorn/baseSeed），
- * 遷移時 baseImage 變成 (0,0) 的圖片物件插在最底層、原標註座標不變。
+ * 專案檔 v3（無界畫布＋群組）：物件清單＋群組清單，圖片物件內嵌 dataUrl。
+ * parseProject 仍接受 v2（無 groups，物件無 groupId）與
+ * v1（width/height/baseImage/baseTorn/baseSeed，遷移時 baseImage 變成
+ * (0,0) 的圖片物件插在最底層、原標註座標不變）。
  */
 export interface ProjectFile {
   format: "screencuta-project";
-  version: 2;
+  version: 3;
   annotations: Annotation[];
+  groups: Group[];
 }
 
 export const PROJECT_EXTENSION = ".screencut.json";
@@ -223,8 +243,11 @@ export function unionBounds(list: readonly Bounds[]): Bounds | null {
 }
 
 /** 可見物件的視覺聯集邊界；無可見物件回 null。 */
-export function contentBounds(items: readonly Annotation[]): Bounds | null {
-  return unionBounds(visibleAnnotations(items).map(visualBoundsOf));
+export function contentBounds(
+  items: readonly Annotation[],
+  groups: readonly Group[] = [],
+): Bounds | null {
+  return unionBounds(visibleAnnotations(items, groups).map(visualBoundsOf));
 }
 
 export interface ExportOptions {
@@ -243,14 +266,15 @@ export interface ExportOptions {
 export function exportBounds(
   items: readonly Annotation[],
   opts: ExportOptions = {},
+  groups: readonly Group[] = [],
 ): Bounds | null {
-  const visible = visibleAnnotations(items);
+  const visible = visibleAnnotations(items, groups);
   let bounds: Bounds | null = null;
   if (opts.scope === "firstImage") {
     const first = visible.find((a) => a.kind === "image");
-    bounds = first ? visualBoundsOf(first) : contentBounds(items);
+    bounds = first ? visualBoundsOf(first) : contentBounds(items, groups);
   } else {
-    bounds = contentBounds(items);
+    bounds = contentBounds(items, groups);
   }
   if (!bounds) return null;
   const padding = Math.max(0, Math.min(512, opts.padding ?? 0));
@@ -468,9 +492,280 @@ export function reorderAnnotations(
   return result;
 }
 
+
+// ---- 群組（單層，不巢狀）----
+
+/** 某群組的全部成員（陣列順序＝圖層順序）。 */
+export function groupMembers(items: readonly Annotation[], groupId: string): Annotation[] {
+  return items.filter((a) => a.groupId === groupId);
+}
+
+/**
+ * 把選取 id 展開為整組：任一成員被選到就包含全組。
+ * enteredGroupId 模式下不展開（群組內單獨編輯成員）。
+ */
+export function expandSelectionToGroups(
+  items: readonly Annotation[],
+  ids: readonly string[],
+  enteredGroupId: string | null = null,
+): string[] {
+  if (enteredGroupId) return [...ids];
+  const byId = new Map(items.map((a) => [a.id, a]));
+  const result = new Set(ids);
+  for (const id of ids) {
+    const gid = byId.get(id)?.groupId;
+    if (gid) for (const m of items) if (m.groupId === gid) result.add(m.id);
+  }
+  return items.filter((a) => result.has(a.id)).map((a) => a.id);
+}
+
+/**
+ * 整理群組完整性：成員 <2 的群組自動解散、引用不存在群組的 groupId 移除、
+ * 群組 id 去重、成員重排為連續區段（保持相對順序，區段位置取原最上層成員處）。
+ * 回傳全新陣列，不 mutate 輸入。
+ */
+export function normalizeGroups(
+  items: readonly Annotation[],
+  groups: readonly Group[],
+): { annotations: Annotation[]; groups: Group[] } {
+  const seen = new Set<string>();
+  const validGroups: Group[] = [];
+  for (const g of groups) {
+    if (!g || typeof g.id !== "string" || !g.id || g.id.length > 80 || seen.has(g.id)) continue;
+    seen.add(g.id);
+    validGroups.push({
+      id: g.id,
+      name: typeof g.name === "string" ? g.name.slice(0, 80) : "",
+      visible: g.visible !== false,
+      locked: g.locked === true,
+    });
+    if (validGroups.length >= MAX_GROUPS) break;
+  }
+  const counts = new Map<string, number>();
+  for (const a of items) {
+    if (a.groupId && seen.has(a.groupId)) counts.set(a.groupId, (counts.get(a.groupId) ?? 0) + 1);
+  }
+  const kept = validGroups.filter((g) => (counts.get(g.id) ?? 0) >= 2);
+  const keptIds = new Set(kept.map((g) => g.id));
+  let annotations = items.map((a) => {
+    if (a.groupId && !keptIds.has(a.groupId)) {
+      const { groupId: _drop, ...rest } = a;
+      return rest as Annotation;
+    }
+    return a;
+  });
+  // 連續化：逐群組把成員收攏到最上層成員的位置
+  for (const g of kept) {
+    const members = annotations.filter((a) => a.groupId === g.id);
+    if (members.length < 2) continue;
+    const lastIndex = annotations.reduce(
+      (acc, a, i) => (a.groupId === g.id ? i : acc), -1);
+    const rest = annotations.filter((a) => a.groupId !== g.id);
+    // 插入點：原 lastIndex 之前非成員的數量
+    const insertAt = annotations.slice(0, lastIndex + 1)
+      .filter((a) => a.groupId !== g.id).length;
+    annotations = [...rest.slice(0, insertAt), ...members, ...rest.slice(insertAt)];
+  }
+  return { annotations, groups: kept };
+}
+
+export interface GroupResult {
+  annotations: Annotation[];
+  groups: Group[];
+  groupId: string | null;
+}
+
+/**
+ * 把選取物件群組化：選取含既有群組成員時整組併入（舊群組解散，維持單層）。
+ * 成員收攏為連續區段（位置取選取中最上層者）。選取 <2 回 groupId null 不變更。
+ */
+export function createGroup(
+  items: readonly Annotation[],
+  groups: readonly Group[],
+  ids: readonly string[],
+  name = "",
+): GroupResult {
+  const expanded = expandSelectionToGroups(items, ids);
+  if (expanded.length < 2) {
+    return { annotations: [...items], groups: [...groups], groupId: null };
+  }
+  const groupId = newId();
+  const idSet = new Set(expanded);
+  const absorbed = new Set(
+    items.filter((a) => idSet.has(a.id) && a.groupId).map((a) => a.groupId as string),
+  );
+  const members = items
+    .filter((a) => idSet.has(a.id))
+    .map((a) => ({ ...a, groupId }));
+  const rest = items.filter((a) => !idSet.has(a.id));
+  const lastIndex = items.reduce((acc, a, i) => (idSet.has(a.id) ? i : acc), -1);
+  const insertAt = items.slice(0, lastIndex + 1).filter((a) => !idSet.has(a.id)).length;
+  const annotations = [...rest.slice(0, insertAt), ...members, ...rest.slice(insertAt)];
+  const nextGroups = [
+    ...groups.filter((g) => !absorbed.has(g.id)),
+    { id: groupId, name: name.slice(0, 80), visible: true, locked: false },
+  ];
+  return { annotations, groups: nextGroups, groupId };
+}
+
+/** 解散指定群組（成員 groupId 移除，順序不變）。 */
+export function ungroup(
+  items: readonly Annotation[],
+  groups: readonly Group[],
+  groupIds: readonly string[],
+): { annotations: Annotation[]; groups: Group[] } {
+  const drop = new Set(groupIds);
+  return {
+    annotations: items.map((a) => {
+      if (a.groupId && drop.has(a.groupId)) {
+        const { groupId: _drop, ...rest } = a;
+        return rest as Annotation;
+      }
+      return a;
+    }),
+    groups: groups.filter((g) => !drop.has(g.id)),
+  };
+}
+
+/** 選取中涉及的群組 id 清單。 */
+export function selectedGroupIds(
+  items: readonly Annotation[],
+  ids: readonly string[],
+): string[] {
+  const idSet = new Set(ids);
+  return [...new Set(
+    items.filter((a) => idSet.has(a.id) && a.groupId).map((a) => a.groupId as string),
+  )];
+}
+
+/**
+ * 整組/多選縮放：把 ids 物件由 oldBounds 映射到 newBounds（相對位置等比）。
+ * 每成員以自身 bounds 映射後 resizeAnnotation；線寬/馬賽克格以平均縮放比調整
+ * （字級由 resizeAnnotation 依 sy 調整、step 半徑依新尺寸）。
+ */
+export function scaleAnnotations(
+  items: readonly Annotation[],
+  ids: readonly string[],
+  oldBounds: Bounds,
+  newBounds: Bounds,
+): Annotation[] {
+  const idSet = new Set(ids);
+  const sx = oldBounds.width === 0 ? 1 : newBounds.width / oldBounds.width;
+  const sy = oldBounds.height === 0 ? 1 : newBounds.height / oldBounds.height;
+  const strokeScale = Math.sqrt(Math.abs(sx * sy)) || 1;
+  return items.map((a) => {
+    if (!idSet.has(a.id)) return a;
+    const b = boundsOf(a);
+    const mapped: Bounds = {
+      x: newBounds.x + (b.x - oldBounds.x) * sx,
+      y: newBounds.y + (b.y - oldBounds.y) * sy,
+      width: Math.max(1, b.width * Math.abs(sx)),
+      height: Math.max(1, b.height * Math.abs(sy)),
+    };
+    let next = resizeAnnotation(a, b, mapped);
+    next = {
+      ...next,
+      strokeWidth: clampNumber(next.strokeWidth * strokeScale, 1, 64, next.strokeWidth),
+    } as Annotation;
+    if (next.kind === "mosaic") {
+      next = { ...next, blockSize: clampNumber(next.blockSize * strokeScale, 2, 128, next.blockSize) };
+    }
+    return next;
+  });
+}
+
+/**
+ * 圖層單位移動：把選取（應已展開整組）視為連續單位整體移 front/back/up/down。
+ * up/down 與相鄰單位（整組或單物件）交換，不拆散任何群組。
+ */
+export function moveSelectionLayer(
+  items: readonly Annotation[],
+  ids: readonly string[],
+  dir: "front" | "back" | "up" | "down",
+): Annotation[] {
+  const idSet = new Set(ids);
+  const selected = items.filter((a) => idSet.has(a.id));
+  if (!selected.length) return [...items];
+  const rest = items.filter((a) => !idSet.has(a.id));
+  if (dir === "front") return [...rest, ...selected];
+  if (dir === "back") return [...selected, ...rest];
+  // up/down：找選取區段邊界外的相鄰單位（同群組連續段或單物件）
+  const indices = items.map((a, i) => (idSet.has(a.id) ? i : -1)).filter((i) => i >= 0);
+  const minI = Math.min(...indices);
+  const maxI = Math.max(...indices);
+  if (dir === "up") {
+    if (maxI >= items.length - 1) return [...items];
+    const neighbor = items[maxI + 1];
+    const unitIds = neighbor.groupId
+      ? new Set(items.filter((a) => a.groupId === neighbor.groupId).map((a) => a.id))
+      : new Set([neighbor.id]);
+    const unit = items.filter((a) => unitIds.has(a.id));
+    const others = items.filter((a) => !idSet.has(a.id) && !unitIds.has(a.id));
+    const insertAt = items.slice(0, minI).filter((a) => !idSet.has(a.id) && !unitIds.has(a.id)).length;
+    return [...others.slice(0, insertAt), ...unit, ...selected, ...others.slice(insertAt)];
+  }
+  if (minI <= 0) return [...items];
+  const neighbor = items[minI - 1];
+  const unitIds = neighbor.groupId
+    ? new Set(items.filter((a) => a.groupId === neighbor.groupId).map((a) => a.id))
+    : new Set([neighbor.id]);
+  const unit = items.filter((a) => unitIds.has(a.id));
+  const others = items.filter((a) => !idSet.has(a.id) && !unitIds.has(a.id));
+  const insertAt = items.slice(0, minI).filter((a) => !idSet.has(a.id) && !unitIds.has(a.id)).length;
+  return [...others.slice(0, insertAt), ...selected, ...unit, ...others.slice(insertAt)];
+}
+
+/**
+ * 複製物件（貼上/再製）：新 id、位移 offset；完整包含的群組給新 groupId
+ * 並回傳新群組實體（名稱沿用），只複製部分成員則不帶群組。
+ */
+export function cloneForPaste(
+  copied: readonly Annotation[],
+  sourceGroups: readonly Group[],
+  allItems: readonly Annotation[],
+  offset = 16,
+): { annotations: Annotation[]; groups: Group[] } {
+  const copiedIds = new Set(copied.map((a) => a.id));
+  const remap = new Map<string, string>();
+  const newGroups: Group[] = [];
+  for (const g of sourceGroups) {
+    const members = allItems.filter((a) => a.groupId === g.id);
+    if (members.length >= 2 && members.every((m) => copiedIds.has(m.id))) {
+      const nid = newId();
+      remap.set(g.id, nid);
+      newGroups.push({ ...g, id: nid });
+    }
+  }
+  const annotations = copied.map((a) => {
+    const copy = translateAnnotation(cloneAnnotations([a])[0], offset, offset);
+    copy.id = newId();
+    copy.locked = false;
+    if (copy.groupId && remap.has(copy.groupId)) copy.groupId = remap.get(copy.groupId);
+    else delete copy.groupId;
+    return copy;
+  });
+  return { annotations, groups: newGroups };
+}
+
 /** 只保留可見標註（visible 缺省視為可見）。 */
-export function visibleAnnotations(items: readonly Annotation[]): Annotation[] {
-  return items.filter((a) => a.visible !== false);
+export function visibleAnnotations(
+  items: readonly Annotation[],
+  groups: readonly Group[] = [],
+): Annotation[] {
+  const hiddenGroups = new Set(groups.filter((g) => g.visible === false).map((g) => g.id));
+  return items.filter((a) => a.visible !== false && !(a.groupId && hiddenGroups.has(a.groupId)));
+}
+
+/** 物件有效鎖定：自身 locked 或所屬群組 locked。 */
+export function isLocked(a: Annotation, groups: readonly Group[] = []): boolean {
+  if (a.locked) return true;
+  return !!a.groupId && groups.some((g) => g.id === a.groupId && g.locked);
+}
+
+/** 物件有效可見：自身 visible 且所屬群組未隱藏。 */
+export function isVisible(a: Annotation, groups: readonly Group[] = []): boolean {
+  if (a.visible === false) return false;
+  return !(a.groupId && groups.some((g) => g.id === a.groupId && g.visible === false));
 }
 
 /** 圖層面板的預設顯示名稱：text 取首行前 24 字、step 為 `#value`、其他為 kind。 */
@@ -665,27 +960,28 @@ export function lineArrowHead(tip: Point, from: Point, strokeWidth: number): Poi
   ];
 }
 
-export class History {
-  private undoStack: Annotation[][] = [];
-  private redoStack: Annotation[][] = [];
+export class History<T = Annotation[]> {
+  private undoStack: T[] = [];
+  private redoStack: T[] = [];
   private limit: number;
   constructor(limit = 100) { this.limit = limit; }
+  private clone(v: T): T { return JSON.parse(JSON.stringify(v)) as T; }
   /** 變更前呼叫，保存目前狀態。 */
-  push(current: readonly Annotation[]): void {
-    this.undoStack.push(cloneAnnotations(current));
+  push(current: T): void {
+    this.undoStack.push(this.clone(current));
     if (this.undoStack.length > this.limit) this.undoStack.shift();
     this.redoStack = [];
   }
-  undo(current: readonly Annotation[]): Annotation[] | null {
+  undo(current: T): T | null {
     const prev = this.undoStack.pop();
-    if (!prev) return null;
-    this.redoStack.push(cloneAnnotations(current));
+    if (prev === undefined) return null;
+    this.redoStack.push(this.clone(current));
     return prev;
   }
-  redo(current: readonly Annotation[]): Annotation[] | null {
+  redo(current: T): T | null {
     const next = this.redoStack.pop();
-    if (!next) return null;
-    this.undoStack.push(cloneAnnotations(current));
+    if (next === undefined) return null;
+    this.undoStack.push(this.clone(current));
     return next;
   }
   get canUndo(): boolean { return this.undoStack.length > 0; }
@@ -721,6 +1017,7 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
     name: typeof r.name === "string" ? r.name.slice(0, 80) : undefined,
     visible: r.visible !== false,
     locked: r.locked === true,
+    ...(typeof r.groupId === "string" && r.groupId.length <= 80 ? { groupId: r.groupId } : {}),
   };
   switch (r.kind) {
     case "rect": case "ellipse":
@@ -831,11 +1128,31 @@ function migratedBaseImage(
   };
 }
 
-export function serializeProject(p: { annotations: readonly Annotation[] }): string {
+export function serializeProject(p: {
+  annotations: readonly Annotation[];
+  groups?: readonly Group[];
+}): string {
+  const normalized = normalizeGroups(p.annotations, p.groups ?? []);
   return JSON.stringify({
     format: "screencuta-project",
-    version: 2,
-    annotations: stripForSave(p.annotations, false),
+    version: 3,
+    annotations: stripForSave(normalized.annotations, false),
+    groups: normalized.groups,
+  });
+}
+
+function sanitizeGroups(raw: unknown): Group[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_GROUPS).flatMap((g) => {
+    if (!g || typeof g !== "object") return [];
+    const r = g as Record<string, unknown>;
+    if (typeof r.id !== "string" || !r.id || r.id.length > 80) return [];
+    return [{
+      id: r.id,
+      name: typeof r.name === "string" ? r.name.slice(0, 80) : "",
+      visible: r.visible !== false,
+      locked: r.locked === true,
+    }];
   });
 }
 
@@ -845,12 +1162,13 @@ export function parseProject(text: string): ProjectFile {
   try { raw = JSON.parse(text); } catch { throw new Error("專案檔不是有效的 JSON"); }
   if (!raw || typeof raw !== "object") throw new Error("專案檔格式不正確");
   const r = raw as Record<string, unknown>;
-  if (r.format !== "screencuta-project" || (r.version !== 1 && r.version !== 2)) {
+  if (r.format !== "screencuta-project" || (r.version !== 1 && r.version !== 2 && r.version !== 3)) {
     throw new Error("不是 ScreenCutA 專案檔（.screencut.json）");
   }
   const annotations = sanitizeAnnotations(r.annotations, "專案標註數量不合法");
-  if (r.version === 2) {
-    return { format: "screencuta-project", version: 2, annotations };
+  if (r.version === 2 || r.version === 3) {
+    const normalized = normalizeGroups(annotations, sanitizeGroups(r.groups));
+    return { format: "screencuta-project", version: 3, ...normalized };
   }
   // v1 遷移：baseImage 變 (0,0) 圖片物件，baseTorn/baseSeed 轉到該物件，標註座標不變
   const width = typeof r.width === "number" ? Math.round(r.width) : 0;
@@ -860,25 +1178,32 @@ export function parseProject(text: string): ProjectFile {
     throw new Error("專案底圖不合法");
   }
   const base = migratedBaseImage(r.baseImage, width, height, r.baseTorn, r.baseSeed, false);
-  return { format: "screencuta-project", version: 2, annotations: [base, ...annotations] };
+  const normalized = normalizeGroups([base, ...annotations], []);
+  return { format: "screencuta-project", version: 3, ...normalized };
 }
 
 /**
- * Sidecar 標註檔 v2：與截圖同目錄的伴隨檔（shot.png.screencut.json），
+ * Sidecar 標註檔 v3（v2 無 groups）：與截圖同目錄的伴隨檔（shot.png.screencut.json），
  * 存全部物件；截圖本身是 fileRef 圖片物件（不內嵌 dataUrl，載入時填回）。
  * parseSidecar 仍接受 v1（width/height/annotations/baseTorn/baseSeed）並遷移。
  */
 export interface SidecarFile {
   format: "screencuta-sidecar";
-  version: 2;
+  version: 3;
   annotations: Annotation[];
+  groups: Group[];
 }
 
-export function serializeSidecar(s: { annotations: readonly Annotation[] }): string {
+export function serializeSidecar(s: {
+  annotations: readonly Annotation[];
+  groups?: readonly Group[];
+}): string {
+  const normalized = normalizeGroups(s.annotations, s.groups ?? []);
   return JSON.stringify({
     format: "screencuta-sidecar",
-    version: 2,
-    annotations: stripForSave(s.annotations, true),
+    version: 3,
+    annotations: stripForSave(normalized.annotations, true),
+    groups: normalized.groups,
   });
 }
 
@@ -888,19 +1213,21 @@ export function parseSidecar(text: string): SidecarFile {
   try { raw = JSON.parse(text); } catch { throw new Error("標註檔不是有效的 JSON"); }
   if (!raw || typeof raw !== "object") throw new Error("標註檔格式不正確");
   const r = raw as Record<string, unknown>;
-  if (r.format !== "screencuta-sidecar" || (r.version !== 1 && r.version !== 2)) {
+  if (r.format !== "screencuta-sidecar" || (r.version !== 1 && r.version !== 2 && r.version !== 3)) {
     throw new Error("不是 ScreenCutA 標註檔（sidecar）");
   }
   const annotations = sanitizeAnnotations(r.annotations, "標註檔標註數量不合法");
-  if (r.version === 2) {
-    return { format: "screencuta-sidecar", version: 2, annotations };
+  if (r.version === 2 || r.version === 3) {
+    const normalized = normalizeGroups(annotations, sanitizeGroups(r.groups));
+    return { format: "screencuta-sidecar", version: 3, ...normalized };
   }
   // v1 遷移：底圖尺寸/baseTorn/baseSeed → fileRef 圖片物件 (0,0)，標註座標不變
   const width = typeof r.width === "number" ? Math.round(r.width) : 0;
   const height = typeof r.height === "number" ? Math.round(r.height) : 0;
   if (width < 1 || height < 1 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) throw new Error("標註檔圖片尺寸不合法");
   const base = migratedBaseImage("", width, height, r.baseTorn, r.baseSeed, true);
-  return { format: "screencuta-sidecar", version: 2, annotations: [base, ...annotations] };
+  const normalized = normalizeGroups([base, ...annotations], []);
+  return { format: "screencuta-sidecar", version: 3, ...normalized };
 }
 
 /** 每工具的預設樣式（切換工具時套用；由 UI 持久化，讀回時走 sanitizeToolDefaults）。 */
@@ -1077,8 +1404,9 @@ export function buildCompositeSvg(
   items: readonly Annotation[],
   bounds: Bounds,
   background?: "transparent" | "white",
+  groups: readonly Group[] = [],
 ): string {
-  const body = visibleAnnotations(items)
+  const body = visibleAnnotations(items, groups)
     .map((a, i) => annotationSvg(a, i)).join("");
   const bg = background === "white"
     ? `<rect x="${num(bounds.x)}" y="${num(bounds.y)}" width="${num(bounds.width)}" height="${num(bounds.height)}" fill="#ffffff"/>`
@@ -1101,13 +1429,71 @@ export interface ExportResult {
 export function buildExportSvg(
   items: readonly Annotation[],
   opts: ExportOptions = {},
+  groups: readonly Group[] = [],
 ): ExportResult | null {
-  const bounds = exportBounds(items, opts);
+  const bounds = exportBounds(items, opts, groups);
   if (!bounds) return null;
   return {
-    svg: buildCompositeSvg(items, bounds, opts.background ?? "transparent"),
+    svg: buildCompositeSvg(items, bounds, opts.background ?? "transparent", groups),
     bounds,
     width: bounds.width,
     height: bounds.height,
   };
+}
+
+/**
+ * 貼上整包準備：複製的物件貼到（另一個）編輯器時，
+ * 多物件自動成為一個群組（已是單一完整群組則保持該群組、新 groupId）；
+ * 單一物件維持單一。圖片 fileRef 轉可攜（去掉旗標、保留 dataUrl），
+ * 馬賽克衍生 dataUrl 清空（貼上後依目標下層合成重算）。
+ */
+export function preparePastePackage(
+  copied: readonly Annotation[],
+  sourceGroups: readonly Group[],
+  groupName = "",
+): { annotations: Annotation[]; groups: Group[] } {
+  const portable = copied.map((a) => {
+    if (a.kind === "image" && a.fileRef) {
+      const { fileRef: _drop, ...rest } = a;
+      return rest as Annotation;
+    }
+    if (a.kind === "mosaic") return { ...a, dataUrl: "" };
+    return a;
+  });
+  const { annotations, groups } = cloneForPaste(portable, sourceGroups, copied, 0);
+  if (annotations.length < 2) return { annotations, groups };
+  const covering = groups.length === 1
+    && annotations.every((a) => a.groupId === groups[0].id);
+  if (covering) return { annotations, groups };
+  const groupId = newId();
+  return {
+    annotations: annotations.map((a) => ({ ...a, groupId })),
+    groups: [{ id: groupId, name: groupName.slice(0, 80), visible: true, locked: false }],
+  };
+}
+
+/**
+ * 內部剪貼簿 payload 防護：物件數/總點數/圖片 dataUrl 總量上限，
+ * 逐物件 sanitize（同專案檔），群組完整性 normalize。
+ * 不合法回 null（呼叫端改走系統剪貼簿圖片）。
+ */
+export function sanitizePastePackage(
+  rawAnnotations: unknown,
+  rawGroups: unknown,
+): { annotations: Annotation[]; groups: Group[] } | null {
+  try {
+    if (!Array.isArray(rawAnnotations) || rawAnnotations.length === 0
+      || rawAnnotations.length > MAX_ANNOTATIONS) return null;
+    let dataUrlBytes = 0;
+    for (const a of rawAnnotations) {
+      const d = (a as Record<string, unknown>)?.dataUrl;
+      if (typeof d === "string") dataUrlBytes += d.length;
+      if (dataUrlBytes > 64_000_000) return null;
+    }
+    const annotations = sanitizeAnnotations(rawAnnotations, "貼上物件數量不合法");
+    if (!annotations.length) return null;
+    return normalizeGroups(annotations, sanitizeGroups(rawGroups));
+  } catch {
+    return null;
+  }
 }

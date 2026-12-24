@@ -10,20 +10,25 @@
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
-    type Annotation, type Bounds, type ExportOptions, type Handle, type Point, type Tool,
-    type TextAnnotation, type ToolDefault,
+    createGroup, ungroup, normalizeGroups, expandSelectionToGroups, groupMembers,
+    scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
+    selectedGroupIds, preparePastePackage, sanitizePastePackage,
+    type Annotation, type Bounds, type ExportOptions, type Group, type Handle,
+    type Point, type Tool, type TextAnnotation, type ToolDefault,
   } from "$lib/editor-model";
 
   type CurveAnnotation = Extract<Annotation, { kind: "curve" }>;
   type ElbowAnnotation = Extract<Annotation, { kind: "elbow" }>;
   type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
   import { open } from "@tauri-apps/plugin-dialog";
+  import { setInternalClipboard, getInternalClipboard } from "$lib/clipboard";
   import {
     Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
     Undo2, Redo2, Copy, BringToFront, SendToBack, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, Trash2, StickyNote,
-    Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw,
+    Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon, Ungroup,
+    ChevronRight, ChevronDown,
   } from "@lucide/svelte";
 
   // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
@@ -76,13 +81,19 @@
   }
 
   let annotations = $state<Annotation[]>([]);
+  let groups = $state<Group[]>([]);
+  /** 進群組編輯模式：成員可單獨選取，群組外物件淡顯不可選；Esc 退出。 */
+  let enteredGroupId = $state<string | null>(null);
+  let collapsedGroupIds = $state<string[]>([]);
+  let renamingGroupId = $state<string | null>(null);
+  let renameGroupValue = $state("");
   let selectedIds = $state<string[]>([]);
   let tool = $state<Tool>("rect");
   let scale = $state(1);
   let pan = $state<Point>({ x: 0, y: 0 });
   let fitMode = true;
   let layersOpen = $state(true);
-  let dragLayerId: string | null = null;
+  let dragLayer: { type: "group" | "member"; id: string } | null = null;
 
   // per-tool 預設值：屬性列修改自動記住（debounce 回報父層持久化到 settings）。
   // 選取物件時屬性列顯示物件值，修改同時套物件＋同步該物件工具的預設。
@@ -180,7 +191,7 @@
     toolDefaultsState = sanitizeToolDefaults(toolDefaultsProp ?? DEFAULT_TOOL_DEFAULTS);
   });
 
-  const history = new History();
+  const history = new History<{ annotations: Annotation[]; groups: Group[] }>();
   let canUndo = $state(false);
   let canRedo = $state(false);
   const EMPTY_SIG = "[]";
@@ -191,9 +202,6 @@
   let dirty = false;
   let cancelled = false;
   let timers: ReturnType<typeof setTimeout>[] = [];
-  let clipboard: Annotation[] = [];
-  // 剛 copySelected 時 Ctrl+V 優先貼物件；貼過一次後改貼系統剪貼簿圖片。
-  let clipboardFresh = false;
   let spaceDown = false;
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
@@ -202,7 +210,7 @@
   type Drag =
     | { type: "draw"; id: string; start: Point; tool: Tool }
     | { type: "move"; ids: string[]; start: Point; origs: Annotation[]; pushed: boolean }
-    | { type: "resize"; id: string; handle: Handle; start: Point; orig: Annotation; origBounds: Bounds; pushed: boolean }
+    | { type: "resize"; ids: string[]; handle: Handle; start: Point; origs: Annotation[]; origBounds: Bounds; pushed: boolean }
     | { type: "elbowMid"; id: string; orig: ElbowAnnotation; pushed: boolean }
     | { type: "pan"; startClient: Point; origPan: Point };
   let drag: Drag | null = null;
@@ -211,10 +219,24 @@
   const selected = $derived(
     annotations.find((a) => a.id === selectedIds[selectedIds.length - 1]) ?? null,
   );
-  const selectedBounds = $derived(
-    selectedIds.length === 1 && selected ? boundsOf(selected) : null,
-  );
-  const layerRows = $derived([...annotations].reverse());
+  const selectedBounds = $derived.by(() => {
+    if (!selectedList.length) return null;
+    let result: Bounds | null = null;
+    for (const a of selectedList) {
+      const b = boundsOf(a);
+      result = result
+        ? {
+            x: Math.min(result.x, b.x), y: Math.min(result.y, b.y),
+            width: Math.max(result.x + result.width, b.x + b.width) - Math.min(result.x, b.x),
+            height: Math.max(result.y + result.height, b.y + b.height) - Math.min(result.y, b.y),
+          }
+        : b;
+    }
+    return result;
+  });
+  const selectionGroupIds = $derived(selectedGroupIds(annotations, selectedIds));
+  const canGroup = $derived(selectedIds.length >= 2 && !enteredGroupId);
+  const canUngroup = $derived(selectionGroupIds.length > 0);
   const tools: Array<{ id: Tool; icon: any; label: () => string }> = [
     { id: "select", icon: MousePointer2, label: () => $t.editor.toolSelect },
     { id: "rect", icon: Square, label: () => $t.editor.toolRect },
@@ -235,7 +257,7 @@
     timers.push(id);
   }
   function syncHistoryFlags() { canUndo = history.canUndo; canRedo = history.canRedo; }
-  function pushHistory() { history.push(annotations); syncHistoryFlags(); }
+  function pushHistory() { history.push({ annotations, groups }); syncHistoryFlags(); }
   function setDirty(next: boolean) {
     if (dirty === next) return;
     dirty = next;
@@ -243,8 +265,10 @@
   }
   function currentSig(): string {
     // mosaic dataUrl 是衍生快取，不計入 dirty/autosave 簽名（避免刷新迴圈）
-    return JSON.stringify(annotations.map((a) =>
-      a.kind === "mosaic" ? { ...a, dataUrl: "" } : a));
+    return JSON.stringify({
+      annotations: annotations.map((a) => a.kind === "mosaic" ? { ...a, dataUrl: "" } : a),
+      groups,
+    });
   }
   function refreshDirty() {
     const sig = currentSig();
@@ -272,7 +296,7 @@
     if (sig === sidecarSig) return;
     try {
       await api.writeSidecar(imagePath, serializeSidecar({
-        annotations: cloneAnnotations(annotations),
+        annotations: cloneAnnotations(annotations), groups,
       }));
       sidecarSig = sig;
       setDirty(currentSig() !== sidecarSig);
@@ -284,8 +308,20 @@
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
   }
-  function setSelection(ids: string[]) {
-    selectedIds = ids.filter((id) => annotations.some((a) => a.id === id));
+  function setSelection(ids: string[], expand = true) {
+    const valid = ids.filter((id) => annotations.some((a) => a.id === id));
+    selectedIds = expand
+      ? expandSelectionToGroups(annotations, valid, enteredGroupId)
+      : valid;
+  }
+  function lockedOf(a: Annotation): boolean { return isLocked(a, groups); }
+  function visibleOf(a: Annotation): boolean { return isVisible(a, groups); }
+  /** 操作後整理群組完整性（刪到剩 1 成員自動解散等），並清掉失效的 entered。 */
+  function normalizeDoc() {
+    const n = normalizeGroups(annotations, groups);
+    annotations = n.annotations;
+    groups = n.groups;
+    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
   }
   function fileNameOf(path: string): string {
     const name = path.split(/[\\/]/).pop() ?? "screencut";
@@ -316,6 +352,7 @@
         const project = parseProject(await api.readTextFile(scenePath));
         if (cancelled) return;
         annotations = project.annotations;
+        groups = project.groups;
       } else if (imagePath) {
         baseName = fileNameOf(imagePath);
         const base64 = await api.readFileBase64(imagePath);
@@ -338,6 +375,7 @@
             const sidecar = parseSidecar(sidecarText);
             annotations = sidecar.annotations.map((a) =>
               a.kind === "image" && a.fileRef ? { ...a, dataUrl } : a);
+            groups = sidecar.groups;
           }
         } catch { /* sidecar 損壞不擋開啟圖片 */ }
       }
@@ -374,7 +412,7 @@
     if (!viewport) return;
     syncViewportSize();
     if (viewportW < 10 || viewportH < 10) return;
-    const camera = fitCamera(contentBounds(annotations), viewportW, viewportH);
+    const camera = fitCamera(contentBounds(annotations, groups), viewportW, viewportH);
     scale = camera.scale;
     pan = camera.pan;
     fitMode = true;
@@ -382,7 +420,7 @@
   function zoom100() {
     if (!viewport) return;
     syncViewportSize();
-    const bounds = contentBounds(annotations);
+    const bounds = contentBounds(annotations, groups);
     const cx = bounds ? bounds.x + bounds.width / 2 : 0;
     const cy = bounds ? bounds.y + bounds.height / 2 : 0;
     scale = 1;
@@ -415,8 +453,15 @@
       const key = e.key.toLowerCase();
       if (mod && key === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
       else if (mod && (key === "y" || (key === "z" && e.shiftKey))) { e.preventDefault(); redo(); }
-      else if (mod && key === "a") { e.preventDefault(); setSelection(annotations.map((a) => a.id)); }
-      else if (mod && key === "c" && selectedList.length) { e.preventDefault(); copySelected(); }
+      else if (mod && key === "g" && e.shiftKey) { e.preventDefault(); ungroupSelected(); }
+      else if (mod && key === "g") { e.preventDefault(); groupSelected(); }
+      else if (mod && key === "a") {
+        e.preventDefault();
+        setSelection(enteredGroupId
+          ? groupMembers(annotations, enteredGroupId).map((a) => a.id)
+          : annotations.map((a) => a.id), false);
+      }
+      else if (mod && key === "c" && selectedList.length) { e.preventDefault(); void copySelected(); }
       else if (mod && key === "v") { e.preventDefault(); void pasteAny(); }
       else if (mod && key === "d" && selectedList.length) { e.preventDefault(); duplicateSelected(); }
       else if ((e.key === "Delete" || e.key === "Backspace") && selectedList.length) { e.preventDefault(); deleteSelected(); }
@@ -425,7 +470,7 @@
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        const movable = selectedList.filter((a) => !a.locked);
+        const movable = selectedList.filter((a) => !lockedOf(a));
         if (!movable.length) return;
         pushHistory();
         const ids = new Set(movable.map((a) => a.id));
@@ -434,7 +479,11 @@
       } else if (!mod) {
         const map: Record<string, Tool> = { v: "select", r: e.shiftKey ? "rectFill" : "rect", o: e.shiftKey ? "ellipseFill" : "ellipse", t: "text", a: "arrow", s: "step", p: "pen", c: "curve", l: "elbow", m: "mosaic" };
         if (map[key]) tool = map[key];
-        if (e.key === "Escape") { ctxMenu = null; setSelection([]); tool = "select"; }
+        if (e.key === "Escape") {
+          ctxMenu = null;
+          if (enteredGroupId) { enteredGroupId = null; setSelection(selectedIds); }
+          else { setSelection([]); tool = "select"; }
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => { if (e.code === "Space") spaceDown = false; };
@@ -529,11 +578,11 @@
     try {
       for (let i = 0; i < annotations.length; i++) {
         const a = annotations[i];
-        if (a.kind !== "mosaic" || a.visible === false || a.width < 1 || a.height < 1) continue;
+        if (a.kind !== "mosaic" || !visibleOf(a) || a.width < 1 || a.height < 1) continue;
         const sig = mosaicSignature(i);
         if (mosaicCache.get(a.id) === sig && a.dataUrl) continue;
         const below = annotations.slice(0, i);
-        const svg = buildCompositeSvg(below, { x: a.x, y: a.y, width: a.width, height: a.height });
+        const svg = buildCompositeSvg(below, { x: a.x, y: a.y, width: a.width, height: a.height }, undefined, groups);
         const { cols, rows } = mosaicGrid(a.width, a.height, a.blockSize);
         const full = await svgToCanvas(svg, a.width, a.height);
         const small = document.createElement("canvas");
@@ -649,21 +698,28 @@
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
     const point = clampPoint(toImagePoint(e));
-    if (handleEl && selected && selectedIds.length === 1 && !selected.locked) {
+    if (handleEl && selectedBounds && selectedList.some((a) => !lockedOf(a))) {
+      const targets = selectedList.filter((a) => !lockedOf(a));
       drag = {
-        type: "resize", id: selected.id, handle: handleEl.dataset.handle as Handle,
-        start: point, orig: cloneAnnotations([selected])[0], origBounds: boundsOf(selected), pushed: false,
+        type: "resize", ids: targets.map((a) => a.id),
+        handle: handleEl.dataset.handle as Handle,
+        start: point, origs: cloneAnnotations(targets), origBounds: selectedBounds, pushed: false,
       };
       return;
     }
     if (tool === "select") {
       const hit = hitAnnotation(e);
-      // elbow 中段拖曳調整 midRatio：優先已選取的 elbow，其次點到的 elbow。
-      const elbowTarget =
-        (selected?.kind === "elbow" && !selected.locked && nearElbowMid(selected, point) ? selected : null)
-        ?? (hit?.kind === "elbow" && !hit.locked && nearElbowMid(hit, point) ? hit : null);
-      if (elbowTarget && !e.shiftKey) {
-        setSelection([elbowTarget.id]);
+      // 進群組模式：點群組外物件先退出模式
+      if (enteredGroupId && hit && hit.groupId !== enteredGroupId) {
+        enteredGroupId = null;
+      }
+      // elbow 中段拖曳調整 midRatio（群組模式外整組優先，不搶中段）
+      const elbowTarget = !hit?.groupId || enteredGroupId
+        ? ((selected?.kind === "elbow" && !lockedOf(selected) && nearElbowMid(selected, point) ? selected : null)
+          ?? (hit?.kind === "elbow" && !lockedOf(hit) && nearElbowMid(hit, point) ? hit : null))
+        : null;
+      if (elbowTarget && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        setSelection([elbowTarget.id], false);
         drag = {
           type: "elbowMid", id: elbowTarget.id,
           orig: cloneAnnotations([elbowTarget])[0] as ElbowAnnotation, pushed: false,
@@ -671,21 +727,26 @@
         return;
       }
       if (hit) {
-        if (e.shiftKey) {
-          setSelection(selectedIds.includes(hit.id)
-            ? selectedIds.filter((id) => id !== hit.id)
-            : [...selectedIds, hit.id]);
+        const hitIds = enteredGroupId
+          ? [hit.id]
+          : expandSelectionToGroups(annotations, [hit.id]);
+        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+          const allIn = hitIds.every((id) => selectedIds.includes(id));
+          setSelection(allIn
+            ? selectedIds.filter((id) => !hitIds.includes(id))
+            : [...selectedIds, ...hitIds], false);
           drag = null;
           return;
         }
-        if (!selectedIds.includes(hit.id)) setSelection([hit.id]);
-        const movable = annotations.filter((a) => selectedIds.includes(a.id) && !a.locked);
-        // setSelection 剛更新時 selectedIds 仍是舊值，用 hit 判斷
-        const group = selectedIds.includes(hit.id) ? movable : (hit.locked ? [] : [hit]);
-        drag = group.length
-          ? { type: "move", ids: group.map((a) => a.id), start: point, origs: cloneAnnotations(group), pushed: false }
+        const wasSelected = hitIds.every((id) => selectedIds.includes(id));
+        if (!wasSelected) setSelection(hitIds, false);
+        const effectiveIds = wasSelected ? selectedIds : hitIds;
+        const movable = annotations.filter((a) => effectiveIds.includes(a.id) && !lockedOf(a));
+        drag = movable.length
+          ? { type: "move", ids: movable.map((a) => a.id), start: point, origs: cloneAnnotations(movable), pushed: false }
           : null;
       } else {
+        if (enteredGroupId) enteredGroupId = null;
         setSelection([]);
         drag = { type: "pan", startClient: { x: e.clientX, y: e.clientY }, origPan: { ...pan } };
       }
@@ -762,7 +823,10 @@
       const dy = point.y - drag.start.y;
       if (!drag.pushed && Math.hypot(dx, dy) > 0.5) { pushHistory(); drag.pushed = true; }
       if (drag.pushed) {
-        replaceAnnotation(resizeAnnotation(drag.orig, drag.origBounds, resizeBounds(drag.origBounds, drag.handle, dx, dy)));
+        const newBounds = resizeBounds(drag.origBounds, drag.handle, dx, dy);
+        const scaled = scaleAnnotations(drag.origs, drag.ids, drag.origBounds, newBounds);
+        const byId = new Map(scaled.map((a) => [a.id, a]));
+        annotations = annotations.map((a) => byId.get(a.id) ?? a);
       }
     }
   }
@@ -797,15 +861,15 @@
   }
 
   function beginTextEdit(hit: TextAnnotation) {
-    if (hit.locked) return;
+    if (lockedOf(hit)) return;
     pushHistory();
-    setSelection([hit.id]);
+    if (hit.groupId) enteredGroupId = hit.groupId;
+    setSelection([hit.id], false);
     tool = "select";
     editing = { id: hit.id, value: hit.text, original: hit.text };
   }
   function onDblClick(e: MouseEvent) {
     if (!loaded || !viewport) return;
-    // 手動 hit-test：由上層往下找 bounds 含點的 text，不受 tool/pointer-events 影響。
     const rect = viewport.getBoundingClientRect();
     const point = {
       x: (e.clientX - rect.left - pan.x) / scale,
@@ -813,12 +877,18 @@
     };
     for (let i = annotations.length - 1; i >= 0; i--) {
       const a = annotations[i];
-      if (a.kind !== "text" || a.visible === false || a.locked) continue;
+      if (!visibleOf(a) || lockedOf(a)) continue;
       const b = boundsOf(a);
-      if (point.x >= b.x && point.x <= b.x + b.width && point.y >= b.y && point.y <= b.y + b.height) {
-        beginTextEdit(a);
+      if (point.x < b.x || point.x > b.x + b.width || point.y < b.y || point.y > b.y + b.height) continue;
+      if (a.kind === "text") { beginTextEdit(a); return; }
+      // 雙擊群組成員：進群組編輯模式單獨選取該成員
+      if (a.groupId && enteredGroupId !== a.groupId) {
+        enteredGroupId = a.groupId;
+        setSelection([a.id], false);
+        tool = "select";
         return;
       }
+      return;
     }
   }
   function focusTextEditor(node: HTMLTextAreaElement) {
@@ -865,62 +935,149 @@
   }
 
   function undo() {
-    const prev = history.undo(annotations);
+    const prev = history.undo({ annotations, groups });
     if (!prev) return;
-    annotations = prev;
+    annotations = prev.annotations;
+    groups = prev.groups;
+    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
     setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
   }
   function redo() {
-    const next = history.redo(annotations);
+    const next = history.redo({ annotations, groups });
     if (!next) return;
-    annotations = next;
+    annotations = next.annotations;
+    groups = next.groups;
+    if (enteredGroupId && !groups.some((g) => g.id === enteredGroupId)) enteredGroupId = null;
     setSelection(selectedIds);
     syncHistoryFlags();
     refreshDirty();
   }
+  function groupSelected() {
+    if (!canGroup) return;
+    pushHistory();
+    const name = `${$t.editor.group} ${groups.length + 1}`;
+    const result = createGroup(annotations, groups, selectedIds, name);
+    if (!result.groupId) return;
+    annotations = result.annotations;
+    groups = result.groups;
+    setSelection(groupMembers(annotations, result.groupId).map((a) => a.id), false);
+    refreshDirty();
+  }
+  function ungroupSelected() {
+    if (!canUngroup) return;
+    pushHistory();
+    const result = ungroup(annotations, groups, selectionGroupIds);
+    annotations = result.annotations;
+    groups = result.groups;
+    if (enteredGroupId && selectionGroupIds.includes(enteredGroupId)) enteredGroupId = null;
+    refreshDirty();
+  }
+  function toggleGroupFlag(groupId: string, flag: "visible" | "locked") {
+    pushHistory();
+    groups = groups.map((g) => g.id === groupId ? { ...g, [flag]: !g[flag] } : g);
+    refreshDirty();
+  }
+  function renameGroup(groupId: string, name: string) {
+    pushHistory();
+    groups = groups.map((g) => g.id === groupId ? { ...g, name: name.slice(0, 80) } : g);
+    renamingGroupId = null;
+    refreshDirty();
+  }
   function deleteSelected() {
-    const deletable = selectedList.filter((a) => !a.locked);
+    const deletable = selectedList.filter((a) => !lockedOf(a));
     if (!deletable.length) return;
     pushHistory();
     const ids = new Set(deletable.map((a) => a.id));
     annotations = annotations.filter((a) => !ids.has(a.id));
-    setSelection(selectedIds.filter((id) => !ids.has(id)));
+    normalizeDoc();
+    setSelection(selectedIds.filter((id) => !ids.has(id)), false);
     refreshDirty();
   }
-  function copySelected() {
-    if (selectedList.length) {
-      clipboard = cloneAnnotations(selectedList);
-      clipboardFresh = true;
+  /**
+   * 複製選取整包：內部剪貼簿存可編輯物件 payload（跨分頁共享），
+   * 同時渲染 PNG 寫系統剪貼簿供外部 app 貼圖，並記系統圖片指紋。
+   */
+  async function copySelected() {
+    if (!selectedList.length) return;
+    const payload = {
+      annotations: cloneAnnotations(selectedList),
+      groups: JSON.parse(JSON.stringify(groups)) as Group[],
+    };
+    setInternalClipboard({ ...payload, imageFingerprint: null, copiedAt: Date.now() });
+    try {
+      const current = await refreshMosaics();
+      const selectedNow = current.filter((a) => selectedIds.includes(a.id));
+      const result = buildExportSvg(selectedNow, {}, groups);
+      if (result && exportSizeOk(result.bounds)) {
+        const canvas = await svgToCanvas(result.svg, result.width, result.height);
+        const blob = await new Promise<Blob>((resolve, reject) =>
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png"));
+        await api.copyImageBase64(await blobToBase64(blob));
+        const fingerprint = await api.clipboardImageFingerprint().catch(() => null);
+        const internal = getInternalClipboard();
+        if (internal && internal.annotations === payload.annotations) {
+          setInternalClipboard({ ...internal, imageFingerprint: fingerprint });
+        }
+      }
+    } catch {
+      // 系統剪貼簿寫入失敗不影響內部整包複製
     }
   }
-  function pasteClipboard() {
-    if (!clipboard.length) return;
-    clipboardFresh = false;
+  /** 貼上內部整包：多物件自動群組，置於目前視野中央，自動選取整組。 */
+  function pastePackage(): boolean {
+    const internal = getInternalClipboard();
+    if (!internal) return false;
+    const sanitized = sanitizePastePackage(internal.annotations, internal.groups);
+    if (!sanitized) return false;
+    const pkg = preparePastePackage(
+      sanitized.annotations, sanitized.groups, $t.editor.pasteGroup);
+    if (!pkg.annotations.length) return false;
     pushHistory();
-    const copies = clipboard.map((a) => {
-      const copy = translateAnnotation(cloneAnnotations([a])[0], 16, 16);
-      copy.id = newId();
-      copy.locked = false;
-      return copy;
-    });
-    annotations = [...annotations, ...copies];
-    setSelection(copies.map((a) => a.id));
+    syncViewportSize();
+    const bounds = contentBounds(pkg.annotations, pkg.groups);
+    const centerX = ((viewportW || 960) / 2 - pan.x) / scale;
+    const centerY = ((viewportH || 640) / 2 - pan.y) / scale;
+    const dx = bounds ? centerX - (bounds.x + bounds.width / 2) : 0;
+    const dy = bounds ? centerY - (bounds.y + bounds.height / 2) : 0;
+    const placed = pkg.annotations.map((a) => translateAnnotation(a, dx, dy));
+    annotations = [...annotations, ...placed];
+    groups = [...groups, ...pkg.groups];
+    enteredGroupId = null;
+    setSelection(placed.map((a) => a.id), false);
     tool = "select";
     refreshDirty();
+    return true;
   }
   function duplicateSelected() {
     if (!selectedList.length) return;
-    clipboard = cloneAnnotations(selectedList);
-    clipboardFresh = false;
-    pasteClipboard();
+    pushHistory();
+    const { annotations: copies, groups: newGroups } = cloneForPaste(
+      selectedList, groups, annotations);
+    annotations = [...annotations, ...copies];
+    groups = [...groups, ...newGroups];
+    enteredGroupId = null;
+    setSelection(copies.map((a) => a.id), false);
+    tool = "select";
+    refreshDirty();
   }
-  /** Ctrl+V/貼上按鈕：剛複製物件時優先貼物件，否則貼系統剪貼簿圖片成 image 物件。 */
+  /**
+   * Ctrl+V/貼上按鈕優先序：內部整包 payload（系統剪貼簿指紋未被外部
+   * 內容取代時）→ 系統剪貼簿圖片物件 → 無內容提示。
+   */
   async function pasteAny() {
-    if (clipboardFresh && clipboard.length) {
-      pasteClipboard();
-      return;
+    if (!loaded) return;
+    const internal = getInternalClipboard();
+    if (internal) {
+      const fingerprint = await api.clipboardImageFingerprint().catch(() => null);
+      const externalReplaced = fingerprint !== null
+        && fingerprint !== internal.imageFingerprint;
+      if (!externalReplaced && pastePackage()) return;
+      if (!externalReplaced) {
+        onToast($t.editor.noClipboardImage);
+        return;
+      }
     }
     await pasteImageFromClipboard();
   }
@@ -962,7 +1119,7 @@
   function toggleArrowHead() {
     const targets = selectedList.filter(
       (a): a is CurveAnnotation | ElbowAnnotation =>
-        (a.kind === "curve" || a.kind === "elbow") && !a.locked,
+        (a.kind === "curve" || a.kind === "elbow") && !lockedOf(a),
     );
     if (targets.length) {
       const next = !targets[0].arrowHead;
@@ -979,7 +1136,7 @@
     }
   }
   function toggleTornImage(a: ImageAnnotation) {
-    if (a.locked) return;
+    if (lockedOf(a)) return;
     pushHistory();
     replaceAnnotation({ ...a, torn: !a.torn, seed: a.seed || Math.floor(Math.random() * 2 ** 31) });
     refreshDirty();
@@ -987,24 +1144,7 @@
   function moveLayerDir(dir: "front" | "back" | "up" | "down") {
     if (!selectedList.length) return;
     pushHistory();
-    const sel = new Set(selectedIds);
-    if (dir === "front") {
-      annotations = [...annotations.filter((a) => !sel.has(a.id)), ...annotations.filter((a) => sel.has(a.id))];
-    } else if (dir === "back") {
-      annotations = [...annotations.filter((a) => sel.has(a.id)), ...annotations.filter((a) => !sel.has(a.id))];
-    } else if (dir === "up") {
-      const arr = [...annotations];
-      for (let i = arr.length - 2; i >= 0; i--) {
-        if (sel.has(arr[i].id) && !sel.has(arr[i + 1].id)) [arr[i], arr[i + 1]] = [arr[i + 1], arr[i]];
-      }
-      annotations = arr;
-    } else {
-      const arr = [...annotations];
-      for (let i = 1; i < arr.length; i++) {
-        if (sel.has(arr[i].id) && !sel.has(arr[i - 1].id)) [arr[i], arr[i - 1]] = [arr[i - 1], arr[i]];
-      }
-      annotations = arr;
-    }
+    annotations = moveSelectionLayer(annotations, selectedIds, dir);
     refreshDirty();
   }
   function toggleVisible(a: Annotation) {
@@ -1021,8 +1161,8 @@
     if (!selectedList.length) return;
     pushHistory();
     const target = flag === "visible"
-      ? selectedList.some((a) => a.visible === false)
-      : selectedList.some((a) => !a.locked);
+      ? selectedList.some((a) => !visibleOf(a))
+      : selectedList.some((a) => !lockedOf(a));
     const ids = new Set(selectedIds);
     annotations = annotations.map((a) =>
       ids.has(a.id) ? ({ ...a, [flag]: target } as Annotation) : a);
@@ -1035,7 +1175,7 @@
   function endPropEdit() { propEditCaptured = false; refreshDirty(); }
   function applyProp(patch: Partial<Annotation>) {
     syncDefaultsFromPatch(patch as Partial<Annotation> & Record<string, unknown>);
-    const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
+    const ids = new Set(selectedList.filter((a) => !lockedOf(a)).map((a) => a.id));
     if (!ids.size) return;
     annotations = annotations.map((a) => {
       if (!ids.has(a.id)) return a;
@@ -1060,7 +1200,7 @@
   }
   function pickColor(color: string) {
     syncDefaultsFromPatch({ color });
-    const ids = new Set(selectedList.filter((a) => !a.locked).map((a) => a.id));
+    const ids = new Set(selectedList.filter((a) => !lockedOf(a)).map((a) => a.id));
     if (ids.size) {
       pushHistory();
       annotations = annotations.map((a) => ids.has(a.id) ? ({ ...a, color } as Annotation) : a);
@@ -1069,7 +1209,7 @@
   }
   function applyTextStyle(style: "outline" | "torn") {
     syncDefaultsFromPatch({ style });
-    const texts = selectedList.filter((a): a is TextAnnotation => a.kind === "text" && !a.locked);
+    const texts = selectedList.filter((a): a is TextAnnotation => a.kind === "text" && !lockedOf(a));
     if (!texts.length) return;
     pushHistory();
     const ids = new Set(texts.map((a) => a.id));
@@ -1083,7 +1223,7 @@
   }
   function pickPaperColor(color: string) {
     syncDefaultsFromPatch({ paperColor: color });
-    const ids = new Set(selectedList.filter((a) => a.kind === "text" && !a.locked).map((a) => a.id));
+    const ids = new Set(selectedList.filter((a) => a.kind === "text" && !lockedOf(a)).map((a) => a.id));
     if (!ids.size) return;
     pushHistory();
     annotations = annotations.map((a) =>
@@ -1098,7 +1238,7 @@
     e.preventDefault();
     if (editing) commitText();
     const hit = hitAnnotation(e);
-    if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id]);
+    if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id], !enteredGroupId);
     const wrapRect = wrapEl?.getBoundingClientRect();
     const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
     const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
@@ -1113,14 +1253,14 @@
       ? annotations.find((a) => a.id === ctxMenu!.targetId) ?? null
       : null;
     const hasSel = selectedList.length > 0;
-    const anyUnlocked = selectedList.some((a) => !a.locked);
-    const allLocked = hasSel && selectedList.every((a) => a.locked);
-    const anyHidden = selectedList.some((a) => a.visible === false);
+    const anyUnlocked = selectedList.some((a) => !lockedOf(a));
+    const allLocked = hasSel && selectedList.every((a) => lockedOf(a));
+    const anyHidden = selectedList.some((a) => !visibleOf(a));
     const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
     if (!target) {
       return [
         { label: $t.editor.pasteFromClipboard, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
-        { label: $t.editor.pasteObject, disabled: !clipboard.length, action: close(pasteClipboard) },
+        { label: $t.editor.pasteObject, disabled: !getInternalClipboard(), action: close(() => { pastePackage(); }) },
         { label: $t.editor.selectAll, shortcut: "Ctrl+A", disabled: !annotations.length, action: close(() => setSelection(annotations.map((a) => a.id))) },
         "sep",
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
@@ -1133,20 +1273,23 @@
     }
     const items: Array<CtxItem | "sep"> = [];
     if (target.kind === "text") {
-      items.push({ label: $t.editor.editText, disabled: target.locked, action: close(() => beginTextEdit(target)) });
+      items.push({ label: $t.editor.editText, disabled: lockedOf(target), action: close(() => beginTextEdit(target)) });
       items.push("sep");
     }
     if (target.kind === "image") {
-      items.push({ label: $t.editor.tornImage, disabled: target.locked, action: close(() => toggleTornImage(target)) });
+      items.push({ label: $t.editor.tornImage, disabled: lockedOf(target), action: close(() => toggleTornImage(target)) });
       items.push("sep");
     }
     if (target.kind === "curve" || target.kind === "elbow") {
-      items.push({ label: $t.editor.arrowHead, disabled: target.locked, action: close(toggleArrowHead) });
+      items.push({ label: $t.editor.arrowHead, disabled: lockedOf(target), action: close(toggleArrowHead) });
       items.push("sep");
     }
     items.push(
-      { label: $t.editor.copyObject, shortcut: "Ctrl+C", disabled: !hasSel, action: close(copySelected) },
-      { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !clipboard.length, action: close(pasteClipboard) },
+      { label: $t.editor.group, shortcut: "Ctrl+G", disabled: !canGroup, action: close(groupSelected) },
+      { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: close(ungroupSelected) },
+      "sep",
+      { label: $t.editor.copyObject, shortcut: "Ctrl+C", disabled: !hasSel, action: close(() => void copySelected()) },
+      { label: $t.editor.pasteObject, shortcut: "Ctrl+V", disabled: !getInternalClipboard(), action: close(() => { pastePackage(); }) },
       { label: $t.editor.duplicate, shortcut: "Ctrl+D", disabled: !hasSel, action: close(duplicateSelected) },
       "sep",
       { label: $t.editor.bringFront, disabled: !hasSel, action: close(() => moveLayerDir("front")) },
@@ -1174,15 +1317,120 @@
     const summary = annotationSummary(a);
     return summary && summary !== a.kind ? `${kindLabel} · ${summary}` : kindLabel;
   }
-  function onLayerDrop(e: DragEvent, target: Annotation) {
+  type LayerRow =
+    | { type: "group"; group: Group; members: Annotation[] }
+    | { type: "member"; annotation: Annotation; inGroup: boolean };
+  const layerPanelRows = $derived.by((): LayerRow[] => {
+    const rows: LayerRow[] = [];
+    const seenGroups = new Set<string>();
+    for (let i = annotations.length - 1; i >= 0; i--) {
+      const a = annotations[i];
+      if (a.groupId) {
+        if (seenGroups.has(a.groupId)) continue;
+        seenGroups.add(a.groupId);
+        const group = groups.find((g) => g.id === a.groupId);
+        if (!group) { rows.push({ type: "member", annotation: a, inGroup: false }); continue; }
+        const members = groupMembers(annotations, group.id).reverse();
+        rows.push({ type: "group", group, members });
+        if (!collapsedGroupIds.includes(group.id)) {
+          for (const m of members) rows.push({ type: "member", annotation: m, inGroup: true });
+        }
+      } else {
+        rows.push({ type: "member", annotation: a, inGroup: false });
+      }
+    }
+    return rows;
+  });
+  function toggleGroupCollapsed(groupId: string) {
+    collapsedGroupIds = collapsedGroupIds.includes(groupId)
+      ? collapsedGroupIds.filter((id) => id !== groupId)
+      : [...collapsedGroupIds, groupId];
+  }
+  function onGroupRowClick(e: MouseEvent, group: Group) {
+    const memberIds = groupMembers(annotations, group.id).map((a) => a.id);
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      const allIn = memberIds.every((id) => selectedIds.includes(id));
+      setSelection(allIn
+        ? selectedIds.filter((id) => !memberIds.includes(id))
+        : [...selectedIds, ...memberIds], false);
+    } else {
+      enteredGroupId = null;
+      setSelection(memberIds, false);
+    }
+    tool = "select";
+  }
+  function onMemberRowClick(e: MouseEvent, a: Annotation) {
+    if (a.groupId && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
+      // 點成員列：進群組模式單獨選取
+      enteredGroupId = a.groupId;
+      setSelection([a.id], false);
+    } else if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      const ids = a.groupId && enteredGroupId !== a.groupId
+        ? groupMembers(annotations, a.groupId).map((m) => m.id)
+        : [a.id];
+      const allIn = ids.every((id) => selectedIds.includes(id));
+      setSelection(allIn
+        ? selectedIds.filter((id) => !ids.includes(id))
+        : [...selectedIds, ...ids], false);
+    } else {
+      enteredGroupId = null;
+      setSelection([a.id], false);
+    }
+    tool = "select";
+  }
+  /**
+   * 圖層拖曳放下：target 為群組列或成員列，upperHalf=面板上半（較前層）。
+   * - 拖群組：整組移到目標單位前/後。
+   * - 拖成員到群組列：加入該群組（移到群組區段邊緣）。
+   * - 拖成員到成員列：同群組內排序；目標在群組內＝加入該群組該位置；
+   *   目標未群組＝移出群組放到該位置。
+   */
+  function onLayerDrop(e: DragEvent, target: LayerRow) {
     e.preventDefault();
-    if (!dragLayerId || dragLayerId === target.id) return;
+    if (!dragLayer) return;
     const row = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const upperHalf = e.clientY - row.top < row.height / 2;
+    const drag = dragLayer;
+    dragLayer = null;
     pushHistory();
-    // 面板由上而下＝前到後：放到列上半＝目標之前（陣列之後），下半＝陣列之前
-    annotations = reorderAnnotations(annotations, dragLayerId, target.id, upperHalf);
-    dragLayerId = null;
+    if (drag.type === "group") {
+      const memberIds = groupMembers(annotations, drag.id).map((a) => a.id);
+      const targetId = target.type === "group"
+        ? groupMembers(annotations, target.group.id).at(-1)?.id
+        : target.annotation.id;
+      if (!targetId || memberIds.includes(targetId)) { refreshDirty(); return; }
+      const rest = annotations.filter((a) => !memberIds.includes(a.id));
+      const members = annotations.filter((a) => memberIds.includes(a.id));
+      let insertAt = rest.findIndex((a) => a.id === targetId);
+      if (upperHalf) insertAt += 1;
+      // 目標是群組時整段跨過該群組
+      if (target.type === "group" && !upperHalf) {
+        insertAt = rest.findIndex((a) => a.groupId === target.group.id);
+      }
+      annotations = [...rest.slice(0, insertAt), ...members, ...rest.slice(insertAt)];
+    } else {
+      const moving = annotations.find((a) => a.id === drag.id);
+      if (!moving) { refreshDirty(); return; }
+      if (target.type === "group") {
+        if (moving.groupId === target.group.id) { refreshDirty(); return; }
+        const rest = annotations.filter((a) => a.id !== moving.id);
+        const joined = { ...moving, groupId: target.group.id };
+        const groupIdx = rest.map((a, i) => (a.groupId === target.group.id ? i : -1)).filter((i) => i >= 0);
+        const insertAt = upperHalf ? Math.max(...groupIdx) + 1 : Math.min(...groupIdx);
+        annotations = [...rest.slice(0, insertAt), joined, ...rest.slice(insertAt)];
+      } else {
+        const targetAnn = target.annotation;
+        if (targetAnn.id === moving.id) { refreshDirty(); return; }
+        const rest = annotations.filter((a) => a.id !== moving.id);
+        let moved: Annotation = { ...moving };
+        if (targetAnn.groupId) moved = { ...moved, groupId: targetAnn.groupId };
+        else delete moved.groupId;
+        let insertAt = rest.findIndex((a) => a.id === targetAnn.id);
+        if (upperHalf) insertAt += 1;
+        annotations = [...rest.slice(0, insertAt), moved, ...rest.slice(insertAt)];
+      }
+      normalizeDoc();
+    }
     refreshDirty();
   }
 
@@ -1191,7 +1439,7 @@
     const current = await refreshMosaics();
     const result = buildExportSvg(current, {
       scope: exportScope, padding: exportPadding, background: exportBackground,
-    });
+    }, groups);
     if (!result) throw new Error($t.editor.exportEmpty);
     if (!exportSizeOk(result.bounds)) {
       throw new Error(fmt($t.editor.exportTooLarge, {
@@ -1231,7 +1479,7 @@
   async function doSaveScene() {
     busy = true;
     try {
-      const path = await api.saveTextFile(serializeProject({ annotations }), `${baseName}.screencut.json`);
+      const path = await api.saveTextFile(serializeProject({ annotations, groups }), `${baseName}.screencut.json`);
       markSaved();
       onToast(fmt($t.editor.sceneSaved, { path }));
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
@@ -1301,6 +1549,13 @@
     </button>
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => (layersOpen = !layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
+    {#if enteredGroupId}
+      <span class="entered-badge">
+        {$t.editor.inGroup}: {groups.find((g) => g.id === enteredGroupId)?.name || $t.editor.group}
+        <button class="layer-btn" onclick={() => { enteredGroupId = null; setSelection(selectedIds); }}
+          title={$t.editor.exitGroup} aria-label={$t.editor.exitGroup}>✕</button>
+      </span>
+    {/if}
     <span class="spacer"></span>
     <label class="export-opt">{$t.editor.exportScope}
       <select bind:value={exportScope} aria-label={$t.editor.exportScope}>
@@ -1386,8 +1641,8 @@
             </defs>
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
-                  opacity={a.visible === false ? a.opacity * 0.18 : a.opacity}
-                  style="pointer-events:{tool === 'select' && a.visible !== false ? 'auto' : 'none'};cursor:{a.locked ? 'not-allowed' : 'move'}">
+                  opacity={!visibleOf(a) ? a.opacity * 0.18 : enteredGroupId && a.groupId !== enteredGroupId ? a.opacity * 0.35 : a.opacity}
+                  style="pointer-events:{tool === 'select' && visibleOf(a) && (!enteredGroupId || a.groupId === enteredGroupId) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'not-allowed' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
@@ -1467,7 +1722,7 @@
                   fill="none" stroke="#2563eb" stroke-width={1.5 / scale} stroke-dasharray="{6 / scale} {4 / scale}"
                   style="pointer-events:none" />
               {/each}
-              {#if selectedBounds && selected && !selected.locked && !editing}
+              {#if selectedBounds && selectedList.some((a) => !lockedOf(a)) && !editing}
                 {#each HANDLES as handle (handle)}
                   {const pos = $derived(handlePos(selectedBounds, handle))}
                   <rect data-handle={handle} x={pos.x - 5 / scale} y={pos.y - 5 / scale}
@@ -1505,40 +1760,85 @@
         <div class="layer-panel" aria-label={$t.editor.layers}>
           <div class="layer-head"><Layers size={14} />{$t.editor.layers}</div>
           <div class="layer-list">
-            {#each layerRows as a (a.id)}
-              <div
-                class={["layer-row", selectedIds.includes(a.id) && "selected", a.visible === false && "hidden-layer"]}
-                role="button"
-                tabindex="0"
-                draggable="true"
-                title={layerLabel(a)}
-                onclick={(e) => {
-                  if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                    setSelection(selectedIds.includes(a.id)
-                      ? selectedIds.filter((id) => id !== a.id)
-                      : [...selectedIds, a.id]);
-                  } else setSelection([a.id]);
-                  tool = "select";
-                }}
-                ondblclick={() => { if (a.kind === "text") beginTextEdit(a); }}
-                onkeydown={(e) => { if (e.key === "Enter") setSelection([a.id]); }}
-                ondragstart={(e) => { dragLayerId = a.id; e.dataTransfer?.setData("text/plain", a.id); }}
-                ondragover={(e) => e.preventDefault()}
-                ondrop={(e) => onLayerDrop(e, a)}
-              >
-                <GripVertical size={13} class="grip" />
-                <span class="layer-name">{layerLabel(a)}</span>
-                <button class="layer-btn" title={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
-                  aria-label={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
-                  onclick={(e) => { e.stopPropagation(); toggleVisible(a); }}>
-                  {#if a.visible === false}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
-                </button>
-                <button class="layer-btn" title={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
-                  aria-label={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
-                  onclick={(e) => { e.stopPropagation(); toggleLocked(a); }}>
-                  {#if a.locked}<Lock size={14} />{:else}<LockOpen size={14} />{/if}
-                </button>
-              </div>
+            {#each layerPanelRows as row (row.type === "group" ? `g:${row.group.id}` : row.annotation.id)}
+              {#if row.type === "group"}
+                {const group = $derived(row.group)}
+                {const memberIds = $derived(row.members.map((m) => m.id))}
+                <div
+                  class={["layer-row", "group-row",
+                    memberIds.length && memberIds.every((id) => selectedIds.includes(id)) && "selected",
+                    !group.visible && "hidden-layer",
+                    enteredGroupId === group.id && "entered"]}
+                  role="button" tabindex="0" draggable="true"
+                  title={group.name || $t.editor.group}
+                  onclick={(e) => onGroupRowClick(e, group)}
+                  ondblclick={() => { enteredGroupId = group.id; setSelection(memberIds.slice(0, 1), false); }}
+                  onkeydown={(e) => { if (e.key === "Enter") onGroupRowClick(e as unknown as MouseEvent, group); }}
+                  ondragstart={(e) => { dragLayer = { type: "group", id: group.id }; e.dataTransfer?.setData("text/plain", group.id); }}
+                  ondragover={(e) => e.preventDefault()}
+                  ondrop={(e) => onLayerDrop(e, row)}
+                >
+                  <button class="layer-btn" title={collapsedGroupIds.includes(group.id) ? $t.editor.expandGroup : $t.editor.collapseGroup}
+                    aria-label={collapsedGroupIds.includes(group.id) ? $t.editor.expandGroup : $t.editor.collapseGroup}
+                    onclick={(e) => { e.stopPropagation(); toggleGroupCollapsed(group.id); }}>
+                    {#if collapsedGroupIds.includes(group.id)}<ChevronRight size={14} />{:else}<ChevronDown size={14} />{/if}
+                  </button>
+                  <GroupIcon size={14} />
+                  {#if renamingGroupId === group.id}
+                    <input class="rename-input" bind:value={renameGroupValue}
+                      onclick={(e) => e.stopPropagation()}
+                      onkeydown={(e) => {
+                        if (e.key === "Enter") renameGroup(group.id, renameGroupValue);
+                        if (e.key === "Escape") renamingGroupId = null;
+                        e.stopPropagation();
+                      }}
+                      onblur={() => renameGroup(group.id, renameGroupValue)} />
+                  {:else}
+                    <button class="layer-name rename-btn"
+                      title={$t.editor.renameGroup}
+                      ondblclick={(e) => { e.stopPropagation(); renamingGroupId = group.id; renameGroupValue = group.name; }}>
+                      {group.name || $t.editor.group} ({row.members.length})
+                    </button>
+                  {/if}
+                  <button class="layer-btn" title={group.visible ? $t.editor.hideLayer : $t.editor.showLayer}
+                    aria-label={group.visible ? $t.editor.hideLayer : $t.editor.showLayer}
+                    onclick={(e) => { e.stopPropagation(); toggleGroupFlag(group.id, "visible"); }}>
+                    {#if group.visible}<Eye size={14} />{:else}<EyeOff size={14} />{/if}
+                  </button>
+                  <button class="layer-btn" title={group.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                    aria-label={group.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                    onclick={(e) => { e.stopPropagation(); toggleGroupFlag(group.id, "locked"); }}>
+                    {#if group.locked}<Lock size={14} />{:else}<LockOpen size={14} />{/if}
+                  </button>
+                </div>
+              {:else}
+                {const a = $derived(row.annotation)}
+                <div
+                  class={["layer-row", row.inGroup && "in-group",
+                    selectedIds.includes(a.id) && "selected", !visibleOf(a) && "hidden-layer"]}
+                  role="button" tabindex="0" draggable="true"
+                  title={layerLabel(a)}
+                  onclick={(e) => onMemberRowClick(e, a)}
+                  ondblclick={() => { if (a.kind === "text") beginTextEdit(a); }}
+                  onkeydown={(e) => { if (e.key === "Enter") onMemberRowClick(e as unknown as MouseEvent, a); }}
+                  ondragstart={(e) => { dragLayer = { type: "member", id: a.id }; e.dataTransfer?.setData("text/plain", a.id); }}
+                  ondragover={(e) => e.preventDefault()}
+                  ondrop={(e) => onLayerDrop(e, row)}
+                >
+                  <GripVertical size={13} class="grip" />
+                  <span class="layer-name">{layerLabel(a)}</span>
+                  <button class="layer-btn" title={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
+                    aria-label={a.visible === false ? $t.editor.showLayer : $t.editor.hideLayer}
+                    onclick={(e) => { e.stopPropagation(); toggleVisible(a); }}>
+                    {#if a.visible === false}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+                  </button>
+                  <button class="layer-btn" title={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                    aria-label={a.locked ? $t.editor.unlockLayer : $t.editor.lockLayer}
+                    onclick={(e) => { e.stopPropagation(); toggleLocked(a); }}>
+                    {#if a.locked}<Lock size={14} />{:else}<LockOpen size={14} />{/if}
+                  </button>
+                </div>
+              {/if}
             {/each}
           </div>
         </div>
@@ -1594,7 +1894,7 @@
       {/if}
       {#if selectedImage}
         <button class={["prop-toggle", selectedImage.torn && "active"]} aria-pressed={selectedImage.torn}
-          disabled={selectedImage.locked} onclick={() => toggleTornImage(selectedImage)}>{$t.editor.tornImage}</button>
+          disabled={lockedOf(selectedImage)} onclick={() => toggleTornImage(selectedImage)}>{$t.editor.tornImage}</button>
       {/if}
       {#if showBlockSize}
         <label>{$t.editor.blockSize}
@@ -1611,10 +1911,12 @@
         <RotateCcw size={14} />{$t.editor.resetDefaults}
       </button>
       <span class="spacer"></span>
+      <button class="icon" disabled={!canGroup} onclick={groupSelected} title="{$t.editor.group} (Ctrl+G)" aria-label={$t.editor.group}><GroupIcon size={16} /></button>
+      <button class="icon" disabled={!canUngroup} onclick={ungroupSelected} title="{$t.editor.ungroup} (Ctrl+Shift+G)" aria-label={$t.editor.ungroup}><Ungroup size={16} /></button>
       <button class="icon" disabled={!selectedList.length} onclick={duplicateSelected} title={$t.editor.duplicate} aria-label={$t.editor.duplicate}><Copy size={16} /></button>
       <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("front")} title={$t.editor.bringFront} aria-label={$t.editor.bringFront}><BringToFront size={16} /></button>
       <button class="icon" disabled={!selectedList.length} onclick={() => moveLayerDir("back")} title={$t.editor.sendBack} aria-label={$t.editor.sendBack}><SendToBack size={16} /></button>
-      <button class="icon danger-ghost" disabled={!selectedList.some((a) => !a.locked)} onclick={deleteSelected} title={$t.editor.delete} aria-label={$t.editor.delete}><Trash2 size={16} /></button>
+      <button class="icon danger-ghost" disabled={!selectedList.some((a) => !lockedOf(a))} onclick={deleteSelected} title={$t.editor.delete} aria-label={$t.editor.delete}><Trash2 size={16} /></button>
     </div>
     <p class="muted small hint">{$t.editor.hint}</p>
   {/if}
@@ -1688,6 +1990,16 @@
   .layer-row:hover { background: var(--surface-2); }
   .layer-row.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .layer-row.hidden-layer .layer-name { opacity: 0.45; }
+  .layer-row.group-row { font-weight: 650; background: var(--surface-2); }
+  .layer-row.group-row.selected { background: var(--accent-soft); }
+  .layer-row.group-row.entered { outline: 1.5px solid var(--accent); }
+  .layer-row.in-group { margin-left: 18px; }
+  .rename-input { flex: 1; min-width: 0; padding: 2px 6px; font-size: 12.5px; }
+  .rename-btn { border: none; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; }
+  .entered-badge {
+    display: inline-flex; gap: 4px; align-items: center; padding: 4px 8px;
+    background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 12.5px;
+  }
   .layer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .layer-btn {
     border: none; background: transparent; padding: 3px; border-radius: 5px;
