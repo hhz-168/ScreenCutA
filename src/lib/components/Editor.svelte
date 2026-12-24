@@ -59,7 +59,7 @@
     /** 圖層面板開關（父層持有，session 內跨分頁記住；預設關閉不 selected）。 */
     layersOpen?: boolean;
     onLayersOpenChange?: (open: boolean) => void;
-    /** 工具列「截取」cut 框選完成：框選區域壓平成新圖存檔，父層開新分頁。 */
+    /** 工具列「裁切」框選完成：框選區域壓平成新圖存檔，父層開新分頁。 */
     onCaptureEditor?: (path: string) => void;
     onToast: (msg: string, isError?: boolean) => void;
     onOpenImage?: (path: string) => void;
@@ -108,7 +108,7 @@
   // Ken 要求：截完圖進編輯器預設選取工具（新分頁新 Editor 實例即選取；切既有分頁保留該分頁工具）
   let tool = $state<Tool>("select");
   /**
-   * cut 框選模式（工具列「截取」）：畫布拖拉框選編輯器內區域，框選期間
+   * cut 框選模式（工具列「裁切」）：畫布拖拉框選編輯器內區域，框選期間
    * 群組範圍框/tab 與選取輔助隱藏；放開完成擷取開新分頁，Esc/右鍵取消。
    */
   let cutMode = $state(false);
@@ -1752,7 +1752,7 @@
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
   /**
-   * 工具列「截取」cut 框選（Ken 第三次定義）：按了進入框選模式，在編輯器
+   * 工具列「裁切」框選（Ken 定義）：按了進入框選模式，在編輯器
    * 畫面內拖拉框選，只對編輯器內的圖有效；框選期間群組框/tab 與選取輔助
    * 隱藏。放開完成把框選區域內容壓平成新圖存截圖目錄、父層開新分頁，
    * 原分頁保留；Esc/右鍵/再按一次按鈕取消。

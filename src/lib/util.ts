@@ -39,7 +39,7 @@ export function clampSidebarWidth(v: number): number {
   return clampPanelWidth(v, SIDEBAR_MIN_W, SIDEBAR_MAX_W, SIDEBAR_DEFAULT_W);
 }
 
-/** 編輯器「截取」壓平新圖的檔名：capture-YYYYMMDD-HHMMSS.png（本地時間）。 */
+/** 編輯器「裁切」壓平新圖的檔名：capture-YYYYMMDD-HHMMSS.png（本地時間）。 */
 export function captureFileName(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `capture-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
