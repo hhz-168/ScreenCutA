@@ -27,6 +27,16 @@ export function clearInternalClipboard(): void {
 }
 
 export type PasteDecision = "package" | "image";
+export type CopyDecision = "package" | "image";
+
+/**
+ * 統一複製準則（Ctrl+C/工具列「複製」按鈕/右鍵共用，單一按鈕）：
+ * - 有選取物件 → 複製物件整包（內部剪貼簿＋渲染 PNG 進系統剪貼簿）；
+ * - 沒選取 → 複製整張畫面圖到系統剪貼簿（清內部整包，貼上貼該圖）。
+ */
+export function decideCopy(selectedCount: number): CopyDecision {
+  return selectedCount > 0 ? "package" : "image";
+}
 
 /**
  * 統一貼上準則（快捷鍵/按鈕/右鍵/主畫面共用）：

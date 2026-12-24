@@ -11,7 +11,7 @@
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
-    createGroup, ungroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
+    createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
     scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
     selectedGroupIds, preparePastePackage, sanitizePastePackage,
     type Annotation, type Bounds, type ExportOptions, type Group, type Handle,
@@ -23,10 +23,10 @@
   type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
   import { open } from "@tauri-apps/plugin-dialog";
   import {
-    setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste,
+    setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste, decideCopy,
   } from "$lib/clipboard";
   import {
-    Download, ClipboardCopy, Save, ImagePlus, FolderOpen, MousePointer2, Square,
+    Download, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
     Undo2, Redo2, Copy, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, StickyNote,
@@ -357,12 +357,21 @@
     return groupIsLocked(groupId) ? [] : groupMembers(annotations, groupId);
   }
   /**
-   * 目前選取可移動/縮放/套屬性的物件：選群組圖層時全成員（含鎖定成員），
-   * 一般選取時只有未鎖定者（鎖定擋單獨操作）。
+   * 目前選取可位移（拖拉/方向鍵/縮放把手）的物件：選群組圖層時全成員
+   * （含鎖定成員，隨整組相對位移），一般選取時只有未鎖定者。
+   * 鎖定=位置鎖定，只擋單獨位移與單獨刪除。
    */
-  function selectionOperable(): Annotation[] {
+  function selectionMovable(): Annotation[] {
     if (selectedGroupId) return groupMovable(selectedGroupId);
     return selectedList.filter((a) => !lockedOf(a));
+  }
+  /**
+   * 目前選取可改樣式（顏色/線寬/字級/透明度/手撕邊/箭頭頭/文字內容）的物件：
+   * 鎖定不擋樣式，鎖定成員照樣可改；選群組圖層時全成員。
+   */
+  function selectionStyleable(): Annotation[] {
+    if (selectedGroupId) return groupMembers(annotations, selectedGroupId);
+    return selectedList;
   }
   function visibleOf(a: Annotation): boolean { return isVisible(a, groups); }
   /** 操作後整理群組完整性（刪到剩 1 成員自動解散等），並清掉失效的 entered。 */
@@ -509,7 +518,7 @@
         selectedGroupId = null;
         setSelection(annotations.map((a) => a.id));
       }
-      else if (mod && key === "c" && selectedList.length) { e.preventDefault(); void copySelected(); }
+      else if (mod && key === "c") { e.preventDefault(); void copyUnified(); }
       else if (mod && key === "v") { e.preventDefault(); void pasteAny(); }
       else if (mod && key === "d" && selectedList.length) { e.preventDefault(); duplicateSelected(); }
       else if ((e.key === "Delete" || e.key === "Backspace") && selectedList.length) { e.preventDefault(); deleteSelected(); }
@@ -518,7 +527,7 @@
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-        const movable = selectionOperable();
+        const movable = selectionMovable();
         if (!movable.length) return;
         pushHistory();
         const ids = new Set(movable.map((a) => a.id));
@@ -754,8 +763,8 @@
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
     const point = clampPoint(toImagePoint(e));
-    if (handleEl && selectedBounds && selectionOperable().length) {
-      const targets = selectionOperable();
+    if (handleEl && selectedBounds && selectionMovable().length) {
+      const targets = selectionMovable();
       drag = {
         type: "resize", ids: targets.map((a) => a.id),
         handle: handleEl.dataset.handle as Handle,
@@ -919,7 +928,7 @@
   }
 
   function beginTextEdit(hit: TextAnnotation) {
-    if (lockedOf(hit)) return;
+    // 鎖定=位置鎖定，文字內容編輯照樣開放
     pushHistory();
     setSelection([hit.id]);
     tool = "select";
@@ -935,7 +944,7 @@
     };
     for (let i = annotations.length - 1; i >= 0; i--) {
       const a = annotations[i];
-      if (!visibleOf(a) || lockedOf(a)) continue;
+      if (!visibleOf(a)) continue;
       const b = boundsOf(a);
       if (point.x < b.x || point.x > b.x + b.width || point.y < b.y || point.y > b.y + b.height) continue;
       if (a.kind === "text") { beginTextEdit(a); return; }
@@ -1040,6 +1049,18 @@
     setSelection(memberIds);
     refreshDirty();
   }
+  /** 子元件離開群組（右鍵選單）：該元件獨立+解鎖，群組剩 1 成員自動解除。 */
+  function leaveGroupMember(id: string) {
+    const target = annotations.find((a) => a.id === id);
+    if (!target?.groupId) return;
+    pushHistory();
+    const result = leaveGroup(annotations, groups, id);
+    annotations = result.annotations;
+    groups = result.groups;
+    selectedGroupId = null;
+    setSelection([id]);
+    refreshDirty();
+  }
   function toggleGroupFlag(groupId: string, flag: "visible" | "locked") {
     pushHistory();
     groups = groups.map((g) => g.id === groupId ? { ...g, [flag]: !g[flag] } : g);
@@ -1063,6 +1084,18 @@
     normalizeDoc();
     setSelection(selectedIds.filter((id) => !ids.has(id)));
     refreshDirty();
+  }
+  /**
+   * 統一複製（Ctrl+C/工具列「複製」按鈕/右鍵同一入口，單一按鈕）：
+   * 有選取物件複製物件整包，沒選取複製整張畫面圖（準則見 clipboard.ts decideCopy）。
+   */
+  async function copyUnified() {
+    if (!loaded || busy) return;
+    if (decideCopy(selectedList.length) === "package") {
+      await copySelected();
+    } else {
+      await copyWholeImage();
+    }
   }
   /**
    * 複製選取整包：內部剪貼簿存可編輯物件 payload（跨分頁共享），
@@ -1194,7 +1227,7 @@
     }
   }
   function toggleArrowHead() {
-    const targets = selectionOperable().filter(
+    const targets = selectionStyleable().filter(
       (a): a is CurveAnnotation | ElbowAnnotation =>
         a.kind === "curve" || a.kind === "elbow",
     );
@@ -1213,7 +1246,7 @@
     }
   }
   function toggleTornImage(a: ImageAnnotation) {
-    if (lockedOf(a)) return;
+    // 手撕邊是樣式，鎖定不擋
     pushHistory();
     const sides = a.torn ? { ...NO_TORN_SIDES } : { ...ALL_TORN_SIDES };
     replaceAnnotation({
@@ -1224,7 +1257,7 @@
   }
   /** 手撕邊單邊切換：套用到選取的圖片/手撕文字，並同步工具預設。 */
   function toggleTornSide(side: keyof TornSides) {
-    const targets = selectionOperable().filter(
+    const targets = selectionStyleable().filter(
       (a) => a.kind === "image" || (a.kind === "text" && a.style === "torn"),
     );
     if (targets.length) {
@@ -1292,7 +1325,7 @@
   function endPropEdit() { propEditCaptured = false; refreshDirty(); }
   function applyProp(patch: Partial<Annotation>) {
     syncDefaultsFromPatch(patch as Partial<Annotation> & Record<string, unknown>);
-    const ids = new Set(selectionOperable().map((a) => a.id));
+    const ids = new Set(selectionStyleable().map((a) => a.id));
     if (!ids.size) return;
     annotations = annotations.map((a) => {
       if (!ids.has(a.id)) return a;
@@ -1317,7 +1350,7 @@
   }
   function pickColor(color: string) {
     syncDefaultsFromPatch({ color });
-    const ids = new Set(selectionOperable().map((a) => a.id));
+    const ids = new Set(selectionStyleable().map((a) => a.id));
     if (ids.size) {
       pushHistory();
       annotations = annotations.map((a) => ids.has(a.id) ? ({ ...a, color } as Annotation) : a);
@@ -1326,7 +1359,7 @@
   }
   function applyTextStyle(style: "outline" | "torn") {
     syncDefaultsFromPatch({ style });
-    const texts = selectionOperable().filter((a): a is TextAnnotation => a.kind === "text");
+    const texts = selectionStyleable().filter((a): a is TextAnnotation => a.kind === "text");
     if (!texts.length) return;
     pushHistory();
     const ids = new Set(texts.map((a) => a.id));
@@ -1340,7 +1373,7 @@
   }
   function pickPaperColor(color: string) {
     syncDefaultsFromPatch({ paperColor: color });
-    const ids = new Set(selectionOperable().filter((a) => a.kind === "text").map((a) => a.id));
+    const ids = new Set(selectionStyleable().filter((a) => a.kind === "text").map((a) => a.id));
     if (!ids.size) return;
     pushHistory();
     annotations = annotations.map((a) =>
@@ -1401,7 +1434,7 @@
     if (ctxMenu?.groupId) {
       return [
         { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", action: close(ungroupSelected) },
-        { label: $t.editor.copyObject, shortcut: "Ctrl+C", action: close(() => void copySelected()) },
+        { label: $t.editor.copy, shortcut: "Ctrl+C", action: close(() => void copyUnified()) },
         "sep",
         { label: $t.editor.delete, shortcut: "Delete", danger: true, action: close(deleteSelected) },
       ];
@@ -1415,28 +1448,32 @@
         { label: $t.editor.redo, shortcut: "Ctrl+Y", disabled: !canRedo, action: close(redo) },
         "sep",
         { label: $t.editor.exportPng, disabled: busy, action: close(() => void doExportPng()) },
-        { label: $t.editor.copyPng, disabled: busy, action: close(() => void doCopyPng()) },
+        { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: busy, action: close(() => void copyUnified()) },
         { label: $t.editor.saveScene, disabled: busy, action: close(() => void doSaveScene()) },
       ];
     }
     const items: Array<CtxItem | "sep"> = [];
+    // 鎖定=位置鎖定：編輯文字/手撕邊/箭頭頭等樣式項目不因鎖定 disable
     if (target.kind === "text") {
-      items.push({ label: $t.editor.editText, disabled: lockedOf(target), action: close(() => beginTextEdit(target)) });
+      items.push({ label: $t.editor.editText, action: close(() => beginTextEdit(target)) });
       items.push("sep");
     }
     if (target.kind === "image") {
-      items.push({ label: $t.editor.tornImage, disabled: lockedOf(target), action: close(() => toggleTornImage(target)) });
+      items.push({ label: $t.editor.tornImage, action: close(() => toggleTornImage(target)) });
       items.push("sep");
     }
     if (target.kind === "curve" || target.kind === "elbow") {
-      items.push({ label: $t.editor.arrowHead, disabled: lockedOf(target), action: close(toggleArrowHead) });
+      items.push({ label: $t.editor.arrowHead, action: close(toggleArrowHead) });
       items.push("sep");
     }
     items.push(
       { label: $t.editor.group, shortcut: "Ctrl+G", disabled: !canGroup, action: close(groupSelected) },
-      { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: close(ungroupSelected) },
+      // 子元件右鍵是「離開群組」（只退出自己），解除整個群組在群組標籤右鍵
+      target.groupId
+        ? { label: $t.editor.leaveGroup, action: close(() => leaveGroupMember(target.id)) }
+        : { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: close(ungroupSelected) },
       "sep",
-      { label: $t.editor.copyObject, shortcut: "Ctrl+C", disabled: !hasSel, action: close(() => void copySelected()) },
+      { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: !hasSel, action: close(() => void copyUnified()) },
       { label: $t.editor.paste, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
       { label: $t.editor.duplicate, shortcut: "Ctrl+D", disabled: !hasSel, action: close(duplicateSelected) },
       "sep",
@@ -1514,6 +1551,28 @@
         : [...selectedIds, a.id]);
     } else {
       setSelection([a.id]);
+    }
+    tool = "select";
+  }
+  /** 圖層面板右鍵：成員列開物件選單（含離開群組），群組列開群組選單。 */
+  function onLayerRowContextMenu(e: MouseEvent, row: LayerRow) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!loaded) return;
+    if (editing) commitText();
+    const wrapRect = wrapEl?.getBoundingClientRect();
+    const x = wrapRect ? e.clientX - wrapRect.left : e.clientX;
+    const y = wrapRect ? e.clientY - wrapRect.top : e.clientY;
+    const pos = {
+      x: Math.max(0, Math.min(x, (wrapRect?.width ?? 800) - 230)),
+      y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
+    };
+    if (row.type === "group") {
+      selectGroup(row.group.id);
+      ctxMenu = { ...pos, targetId: null, groupId: row.group.id };
+    } else {
+      if (!selectedIds.includes(row.annotation.id)) setSelection([row.annotation.id]);
+      ctxMenu = { ...pos, targetId: row.annotation.id, groupId: null };
     }
     tool = "select";
   }
@@ -1626,7 +1685,8 @@
       onToast(fmt($t.editor.exported, { path }));
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
-  async function doCopyPng() {
+  /** 複製整張畫面圖到系統剪貼簿（無選取時的統一複製；清內部整包）。 */
+  async function copyWholeImage() {
     busy = true;
     try {
       const blob = await exportPngBlob();
@@ -1715,9 +1775,9 @@
     <button class="icon" disabled={!loaded} onclick={fit} title={$t.editor.zoomFit} aria-label={$t.editor.zoomFit}><Maximize size={16} /></button>
     <button disabled={!loaded} onclick={zoom100}>{$t.editor.zoom100}</button>
     <span class="muted small">{Math.round(scale * 100)}%</span>
-    <button disabled={!loaded || !selectedList.length} onclick={() => void copySelected()}
-      title="{$t.editor.copyObject} (Ctrl+C)" aria-label={$t.editor.copyObject}>
-      <Copy size={16} />{$t.editor.copyObject}
+    <button disabled={!loaded || busy} onclick={() => void copyUnified()}
+      title="{$t.editor.copyHint} (Ctrl+C)" aria-label={$t.editor.copy}>
+      <Copy size={16} />{$t.editor.copy}
     </button>
     <button disabled={!loaded} onclick={() => void pasteAny()} title="{$t.editor.paste} (Ctrl+V)" aria-label={$t.editor.paste}>
       <ClipboardPaste size={16} />{$t.editor.paste}
@@ -1754,9 +1814,6 @@
     </label>
     <button class="primary" disabled={!loaded || busy} onclick={doExportPng} aria-label={$t.editor.exportPng}>
       <Download size={16} />{$t.editor.exportPng}
-    </button>
-    <button disabled={!loaded || busy} onclick={doCopyPng} aria-label={$t.editor.copyPng}>
-      <ClipboardCopy size={16} />{$t.editor.copyPng}
     </button>
     <button disabled={!loaded || busy} onclick={doSaveScene} aria-label={$t.editor.saveScene}>
       <Save size={16} />{$t.editor.saveScene}
@@ -1817,7 +1874,7 @@
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
                   opacity={!visibleOf(a) ? a.opacity * 0.18 : a.opacity}
-                  style="pointer-events:{tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'not-allowed' : 'move'}">
+                  style="pointer-events:{tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{lockedOf(a) ? 'default' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
@@ -1906,7 +1963,7 @@
                   fill="none" stroke="#2563eb" stroke-width={1.5 / scale} stroke-dasharray="{6 / scale} {4 / scale}"
                   style="pointer-events:none" />
               {/each}
-              {#if selectedBounds && selectionOperable().length && !editing}
+              {#if selectedBounds && selectionMovable().length && !editing}
                 {#each HANDLES as handle (handle)}
                   {const pos = $derived(handlePos(selectedBounds, handle))}
                   <rect data-handle={handle} x={pos.x - 5 / scale} y={pos.y - 5 / scale}
@@ -1965,6 +2022,7 @@
                   role="button" tabindex="0" draggable="true"
                   title={group.name || $t.editor.group}
                   onclick={(e) => onGroupRowClick(e, group)}
+                  oncontextmenu={(e) => onLayerRowContextMenu(e, row)}
                   ondblclick={() => { renamingGroupId = group.id; renameGroupValue = group.name; }}
                   onkeydown={(e) => { if (e.key === "Enter") onGroupRowClick(e as unknown as MouseEvent, group); }}
                   ondragstart={(e) => { dragLayer = { type: "group", id: group.id }; e.dataTransfer?.setData("text/plain", group.id); }}
@@ -2012,6 +2070,7 @@
                   role="button" tabindex="0" draggable="true"
                   title={layerLabel(a)}
                   onclick={(e) => onMemberRowClick(e, a)}
+                  oncontextmenu={(e) => onLayerRowContextMenu(e, row)}
                   ondblclick={() => { if (a.kind === "text") beginTextEdit(a); }}
                   onkeydown={(e) => { if (e.key === "Enter") onMemberRowClick(e as unknown as MouseEvent, a); }}
                   ondragstart={(e) => { dragLayer = { type: "member", id: a.id }; e.dataTransfer?.setData("text/plain", a.id); }}

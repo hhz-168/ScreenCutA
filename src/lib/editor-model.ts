@@ -609,7 +609,7 @@ export interface GroupResult {
 /**
  * 把選取物件群組化：選取含既有群組成員時整組併入（舊群組解散，維持單層）。
  * 成員收攏為連續區段（位置取選取中最上層者），且預設 locked=true
- * （鎖定只擋單獨操作，整組移動/縮放仍帶著相對位移）。
+ * （鎖定=位置鎖定：單獨不可位移，但樣式可改；整組移動/縮放仍帶著相對位移）。
  * 選取 <2 回 groupId null 不變更。
  */
 export function createGroup(
@@ -659,6 +659,50 @@ export function ungroup(
     }),
     groups: groups.filter((g) => !drop.has(g.id)),
   };
+}
+
+/**
+ * 單一成員離開群組（子元件右鍵「離開群組」，不是解除整個群組）：
+ * 該元件變獨立、自動解鎖，圖層移到群組區段外相鄰處（區段上緣外側）。
+ * 離開後群組只剩 1 成員時自動解除群組（該成員一併解鎖、群組實體移除）。
+ * 物件不存在或不在群組內時原樣回傳。
+ */
+export function leaveGroup(
+  items: readonly Annotation[],
+  groups: readonly Group[],
+  id: string,
+): { annotations: Annotation[]; groups: Group[] } {
+  const leaving = items.find((a) => a.id === id);
+  if (!leaving?.groupId) {
+    return { annotations: [...items], groups: [...groups] };
+  }
+  const gid = leaving.groupId;
+  const { groupId: _drop, ...rest } = leaving;
+  const freed = { ...rest, locked: false } as Annotation;
+  const remaining = items.filter((a) => a.id !== id);
+  const remainingMemberIds = new Set(
+    remaining.filter((a) => a.groupId === gid).map((a) => a.id),
+  );
+  let nextGroups = [...groups];
+  let next = remaining;
+  if (remainingMemberIds.size < 2) {
+    // 剩 1 成員（或 0）：群組自動解除，剩餘成員解鎖
+    next = remaining.map((a) => {
+      if (a.groupId !== gid) return a;
+      const { groupId: _d, ...r } = a;
+      return { ...r, locked: false } as Annotation;
+    });
+    nextGroups = groups.filter((g) => g.id !== gid);
+  }
+  // 插入點：群組區段（或解散後剩餘成員）最上層的外側相鄰處
+  const segmentIdx = next
+    .map((a, i) => (remainingMemberIds.has(a.id) ? i : -1))
+    .filter((i) => i >= 0);
+  const insertAt = segmentIdx.length
+    ? Math.max(...segmentIdx) + 1
+    : Math.min(items.findIndex((a) => a.id === id), next.length);
+  const annotations = [...next.slice(0, insertAt), freed, ...next.slice(insertAt)];
+  return { annotations, groups: nextGroups };
 }
 
 /**
@@ -855,7 +899,12 @@ export function visibleAnnotations(
   return items.filter((a) => a.visible !== false && !(a.groupId && hiddenGroups.has(a.groupId)));
 }
 
-/** 物件有效鎖定（單獨操作）：自身 locked 或所屬群組 locked。整組操作不看成員 locked。 */
+/**
+ * 物件有效鎖定（位置鎖定）：自身 locked 或所屬群組 locked。
+ * 鎖定只擋單獨位移（拖拉/方向鍵/縮放把手）與單獨刪除；
+ * 顏色/線寬/字級/透明度/手撕邊等樣式、文字內容編輯照樣可改。
+ * 整組操作不看成員 locked（鎖定成員隨群組相對位移）。
+ */
 export function isLocked(a: Annotation, groups: readonly Group[] = []): boolean {
   if (a.locked) return true;
   return !!a.groupId && groups.some((g) => g.id === a.groupId && g.locked);

@@ -9,7 +9,7 @@ import {
   DEFAULT_TOOL_DEFAULTS, sanitizeToolDefaults,
   visualBoundsOf, unionBounds, contentBounds, exportBounds, exportSizeOk,
   fitCamera, zoomCameraAt, buildCompositeSvg,
-  createGroup, ungroup, normalizeGroups, expandSelectionToGroups, groupMembers,
+  createGroup, ungroup, leaveGroup, normalizeGroups, expandSelectionToGroups, groupMembers,
   scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
   selectedGroupIds,
 } from "../src/lib/editor-model.ts";
@@ -820,4 +820,36 @@ test("複製貼上準則統一: decidePaste 整包 vs 外部圖片", async () =>
   assert.equal(decidePaste(internal, "fp2"), "image"); // 外部新圖取代 → 外部圖
   // 複製指紋尚未記錄（快速 Ctrl+C→Ctrl+V）仍貼整包，不貼舊系統圖
   assert.equal(decidePaste({ ...internal, imageFingerprint: null }, "fp1"), "package");
+});
+
+test("離開群組: 單一成員退出解鎖移到區段外，剩一成員自動解除", () => {
+  const mk = (id, x) => ({ ...base, id, kind: "rect", x, y: 0, width: 10, height: 10, filled: false, visible: true, locked: false });
+  const items = [mk("bg", -50), mk("a", 0), mk("b", 20), mk("c", 40), mk("top", 90)];
+  const g = createGroup(items, [], ["a", "b", "c"], "G");
+  assert.deepEqual(g.annotations.map((a) => a.id), ["bg", "a", "b", "c", "top"]);
+  // b 離開：獨立+解鎖，移到群組區段外相鄰處（c 之後、top 之前），群組還在
+  const left = leaveGroup(g.annotations, g.groups, "b");
+  assert.deepEqual(left.annotations.map((a) => a.id), ["bg", "a", "c", "b", "top"]);
+  const b = left.annotations.find((a) => a.id === "b");
+  assert.equal(b.groupId, undefined);
+  assert.equal(b.locked, false);
+  assert.equal(left.groups.length, 1);
+  assert.deepEqual(groupMembers(left.annotations, g.groupId).map((a) => a.id), ["a", "c"]);
+  assert.ok(groupMembers(left.annotations, g.groupId).every((a) => a.locked === true));
+  // a 再離開：群組只剩 c → 自動解除，c 解鎖且無 groupId
+  const left2 = leaveGroup(left.annotations, left.groups, "a");
+  assert.equal(left2.groups.length, 0);
+  assert.ok(left2.annotations.every((a) => !a.groupId && a.locked === false));
+  assert.deepEqual(left2.annotations.map((a) => a.id), ["bg", "c", "a", "b", "top"]);
+  // 非成員/不存在：原樣回傳
+  const noop = leaveGroup(left2.annotations, left2.groups, "a");
+  assert.deepEqual(noop.annotations.map((a) => a.id), left2.annotations.map((a) => a.id));
+  assert.equal(leaveGroup(left2.annotations, left2.groups, "nope").groups.length, 0);
+});
+
+test("複製按鈕合一: decideCopy 有選取整包、沒選取整圖", async () => {
+  const { decideCopy } = await import("../src/lib/clipboard.ts");
+  assert.equal(decideCopy(1), "package");
+  assert.equal(decideCopy(5), "package");
+  assert.equal(decideCopy(0), "image");
 });
