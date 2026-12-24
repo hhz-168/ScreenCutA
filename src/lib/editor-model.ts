@@ -735,6 +735,23 @@ export function groupBounds(
   };
 }
 
+/**
+ * 群組右鍵選單動作組裝：解除群組只有左上群組 tab 右鍵才有；
+ * 外框/圖層面板群組列右鍵只有複製/刪除。右鍵選單一律無「複製一份」
+ * （再製只留 Ctrl+D 快捷鍵）。
+ */
+export function groupContextActions(fromTab: boolean): Array<"ungroup" | "copy" | "delete"> {
+  return fromTab ? ["ungroup", "copy", "delete"] : ["copy", "delete"];
+}
+
+/**
+ * 物件右鍵選單的群組動作：子元件是「離開群組」（只退出自己），
+ * 非群組成員無解除群組項目（解除整個群組只在群組 tab 右鍵）。
+ */
+export function objectContextGroupAction(inGroup: boolean): "leaveGroup" | null {
+  return inGroup ? "leaveGroup" : null;
+}
+
 /** 選取是否恰好等於某群組的全部成員（選群組圖層 vs 選單一成員的區別）。 */
 export function isWholeGroupSelected(
   items: readonly Annotation[],

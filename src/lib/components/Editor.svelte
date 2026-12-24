@@ -12,6 +12,7 @@
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
+    groupContextActions, objectContextGroupAction,
     scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
     selectedGroupIds, preparePastePackage, sanitizePastePackage,
     type Annotation, type Bounds, type ExportOptions, type Group, type Handle,
@@ -218,7 +219,7 @@
   let spaceDown = false;
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
-  let ctxMenu = $state<{ x: number; y: number; targetId: string | null; groupId?: string | null } | null>(null);
+  let ctxMenu = $state<{ x: number; y: number; targetId: string | null; groupId?: string | null; fromTab?: boolean } | null>(null);
 
   type Drag =
     | { type: "draw"; id: string; start: Point; tool: Tool }
@@ -333,15 +334,25 @@
     selectedGroupId = groupId;
     selectedIds = groupMembers(annotations, groupId).map((a) => a.id);
   }
-  /** 畫布群組外框：群組被選、或任一成員被選時顯示（拖外框/標籤移整組）。 */
+  /**
+   * 畫布群組範圍框常態顯示：每個群組虛線外框＋左上 tab 一直顯示，
+   * 未選取時淡、成員被選中、群組被選時加深；群組隱藏時更淡（仍可
+   * 從 tab 右鍵解除群組）。拖外框/tab 移整組；匯出不含外框/tab。
+   */
   const groupFrames = $derived.by(() => {
-    const frames: Array<{ group: Group; bounds: Bounds; active: boolean }> = [];
+    const frames: Array<{
+      group: Group; bounds: Bounds; active: boolean; memberSelected: boolean; hidden: boolean;
+    }> = [];
     for (const group of groups) {
       const memberSelected = annotations.some(
         (a) => a.groupId === group.id && selectedIds.includes(a.id));
-      if (selectedGroupId !== group.id && !memberSelected) continue;
       const bounds = groupBounds(annotations, group.id, 8 / scale);
-      if (bounds) frames.push({ group, bounds, active: selectedGroupId === group.id });
+      if (bounds) frames.push({
+        group, bounds,
+        active: selectedGroupId === group.id,
+        memberSelected,
+        hidden: group.visible === false,
+      });
     }
     return frames;
   });
@@ -1394,7 +1405,7 @@
       x: Math.max(0, Math.min(x, (wrapRect?.width ?? 800) - 230)),
       y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
     };
-    // 右鍵點群組外框＝群組選單（解除群組/複製/刪除）
+    // 右鍵點群組外框＝群組選單（複製/刪除；解除群組只有左上 tab 右鍵）
     const frameEl = (e.target as Element)?.closest?.("[data-group-frame]") as HTMLElement | null;
     if (frameEl?.dataset.groupFrame) {
       selectGroup(frameEl.dataset.groupFrame);
@@ -1405,7 +1416,7 @@
     if (hit && !selectedIds.includes(hit.id)) setSelection([hit.id]);
     ctxMenu = { ...pos, targetId: hit?.id ?? null, groupId: null };
   }
-  /** 群組標籤右鍵：選群組圖層並開群組選單（解除群組/複製/刪除）。 */
+  /** 群組 tab 右鍵：選群組圖層並開群組選單（解除群組唯一入口，另含複製/刪除）。 */
   function onGroupLabelContextMenu(e: MouseEvent, groupId: string) {
     e.preventDefault();
     e.stopPropagation();
@@ -1420,6 +1431,7 @@
       y: Math.max(0, Math.min(y, (wrapRect?.height ?? 600) - 380)),
       targetId: null,
       groupId,
+      fromTab: true,
     };
   }
   function ctxItems(): Array<CtxItem | "sep"> {
@@ -1432,12 +1444,18 @@
     const anyHidden = selectedList.some((a) => !visibleOf(a));
     const close = (fn: () => void) => () => { ctxMenu = null; fn(); };
     if (ctxMenu?.groupId) {
-      return [
-        { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", action: close(ungroupSelected) },
+      // 解除群組只有左上群組 tab 右鍵；外框/圖層面板群組列右鍵只有複製/刪除
+      const actions = groupContextActions(!!ctxMenu.fromTab);
+      const items: Array<CtxItem | "sep"> = [];
+      if (actions.includes("ungroup")) {
+        items.push({ label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", action: close(ungroupSelected) });
+      }
+      items.push(
         { label: $t.editor.copy, shortcut: "Ctrl+C", action: close(() => void copyUnified()) },
         "sep",
         { label: $t.editor.delete, shortcut: "Delete", danger: true, action: close(deleteSelected) },
-      ];
+      );
+      return items;
     }
     if (!target) {
       return [
@@ -1467,15 +1485,16 @@
       items.push("sep");
     }
     items.push(
-      { label: $t.editor.group, shortcut: "Ctrl+G", disabled: !canGroup, action: close(groupSelected) },
-      // 子元件右鍵是「離開群組」（只退出自己），解除整個群組在群組標籤右鍵
-      target.groupId
-        ? { label: $t.editor.leaveGroup, action: close(() => leaveGroupMember(target.id)) }
-        : { label: $t.editor.ungroup, shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: close(ungroupSelected) },
+      { label: $t.editor.mergeGroup, shortcut: "Ctrl+G", disabled: !canGroup, action: close(groupSelected) },
+    );
+    // 子元件右鍵是「離開群組」（只退出自己）；解除整個群組只有群組 tab 右鍵
+    if (objectContextGroupAction(!!target.groupId) === "leaveGroup") {
+      items.push({ label: $t.editor.leaveGroup, action: close(() => leaveGroupMember(target.id)) });
+    }
+    items.push(
       "sep",
       { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: !hasSel, action: close(() => void copyUnified()) },
       { label: $t.editor.paste, shortcut: "Ctrl+V", action: close(() => void pasteAny()) },
-      { label: $t.editor.duplicate, shortcut: "Ctrl+D", disabled: !hasSel, action: close(duplicateSelected) },
       "sep",
       { label: $t.editor.bringFront, disabled: !hasSel, action: close(() => moveLayerDir("front")) },
       { label: $t.editor.moveUp, disabled: !hasSel, action: close(() => moveLayerDir("up")) },
@@ -1554,7 +1573,7 @@
     }
     tool = "select";
   }
-  /** 圖層面板右鍵：成員列開物件選單（含離開群組），群組列開群組選單。 */
+  /** 圖層面板右鍵：成員列開物件選單（含離開群組），群組列開群組選單（複製/刪除，無解除群組）。 */
   function onLayerRowContextMenu(e: MouseEvent, row: LayerRow) {
     e.preventDefault();
     e.stopPropagation();
@@ -1952,9 +1971,11 @@
                 <rect data-group-frame={frame.group.id}
                   x={frame.bounds.x} y={frame.bounds.y}
                   width={frame.bounds.width} height={frame.bounds.height}
-                  fill="none" stroke={frame.active ? "#7c3aed" : "#a78bfa"}
-                  stroke-width={(frame.active ? 2 : 1.5) / scale}
+                  fill="none"
+                  stroke={frame.active ? "#7c3aed" : frame.memberSelected ? "#a78bfa" : "#c4b5fd"}
+                  stroke-width={(frame.active ? 2 : frame.memberSelected ? 1.5 : 1.25) / scale}
                   stroke-dasharray="{8 / scale} {5 / scale}"
+                  opacity={frame.hidden ? 0.3 : frame.active || frame.memberSelected ? 1 : 0.65}
                   style="pointer-events:stroke;cursor:move" />
               {/each}
               {#each selectedList as a (a.id)}
@@ -1973,7 +1994,7 @@
               {/if}
           </svg>
           {#each groupFrames as frame (frame.group.id)}
-            <button class={["group-label", frame.active && "active"]}
+            <button class={["group-label", frame.active && "active", frame.hidden && "hidden-group", !frame.active && !frame.memberSelected && "idle"]}
               style="left:{pan.x + frame.bounds.x * scale}px;top:{pan.y + frame.bounds.y * scale}px"
               title={$t.editor.dragGroup}
               onpointerdown={(e) => onGroupLabelPointerDown(e, frame.group.id)}
@@ -2259,6 +2280,8 @@
     max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .group-label.active { color: #fff; background: #7c3aed; border-style: solid; border-color: #7c3aed; }
+  .group-label.idle { opacity: 0.75; }
+  .group-label.hidden-group { opacity: 0.4; }
   .entered-badge {
     display: inline-flex; gap: 4px; align-items: center; padding: 4px 8px;
     background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 12.5px;

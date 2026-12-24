@@ -853,3 +853,17 @@ test("複製按鈕合一: decideCopy 有選取整包、沒選取整圖", async (
   assert.equal(decideCopy(5), "package");
   assert.equal(decideCopy(0), "image");
 });
+
+import { groupContextActions, objectContextGroupAction } from "../src/lib/editor-model.ts";
+
+test("右鍵選單組裝: 解除群組只有群組 tab 右鍵, 無複製一份", () => {
+  // tab 右鍵: 解除群組/複製/刪除
+  assert.deepEqual(groupContextActions(true), ["ungroup", "copy", "delete"]);
+  // 外框/圖層面板群組列右鍵: 只有複製/刪除, 無解除群組
+  assert.deepEqual(groupContextActions(false), ["copy", "delete"]);
+  assert.ok(!groupContextActions(true).includes("duplicate"));
+  assert.ok(!groupContextActions(false).includes("duplicate"));
+  // 子元件右鍵是離開群組; 非群組成員無解除群組項目
+  assert.equal(objectContextGroupAction(true), "leaveGroup");
+  assert.equal(objectContextGroupAction(false), null);
+});
