@@ -11,6 +11,7 @@
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
+    scrollAxisGeometry, clampScrollPos, wheelDeltaPx, type ScrollAxis,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
@@ -118,6 +119,103 @@
   let scale = $state(1);
   let pan = $state<Point>({ x: 0, y: 0 });
   let fitMode = true;
+  // 捲軸：範圍=內容 bounds＋16 螢幕 px 邊距（fit 後內容恰全部可見，捲軸隱藏）；
+  // 與平移/縮放共用 camera（pan/scale），thumb 隨內容/縮放/位置即時更新。
+  const SCROLL_MARGIN_PX = 16;
+  const scrollBounds = $derived(loaded ? contentBounds(annotations, groups) : null);
+  const scrollAxisX = $derived<ScrollAxis>(scrollBounds && viewportW > 0
+    ? scrollAxisGeometry(scrollBounds.x, scrollBounds.width, viewportW / scale,
+        -pan.x / scale, SCROLL_MARGIN_PX / scale)
+    : { visible: false, thumbStart: 0, thumbSize: 1, min: 0, max: 0 });
+  const scrollAxisY = $derived<ScrollAxis>(scrollBounds && viewportH > 0
+    ? scrollAxisGeometry(scrollBounds.y, scrollBounds.height, viewportH / scale,
+        -pan.y / scale, SCROLL_MARGIN_PX / scale)
+    : { visible: false, thumbStart: 0, thumbSize: 1, min: 0, max: 0 });
+  const scrollTrackW = $derived(Math.max(0, viewportW - (scrollAxisY.visible ? 12 : 0)));
+  const scrollTrackH = $derived(Math.max(0, viewportH - (scrollAxisX.visible ? 12 : 0)));
+  const scrollThumbW = $derived(Math.min(scrollTrackW,
+    Math.max(28, scrollAxisX.thumbSize * scrollTrackW)));
+  const scrollThumbH = $derived(Math.min(scrollTrackH,
+    Math.max(28, scrollAxisY.thumbSize * scrollTrackH)));
+  let scrollDrag: {
+    axis: "x" | "y"; startClient: number; startPos: number;
+    min: number; max: number; travelPx: number;
+  } | null = null;
+
+  /** 依螢幕像素捲動（正值往右/下看），clamp 在內容範圍邊界。 */
+  function applyScroll(dxPx: number, dyPx: number) {
+    if (!scrollBounds || scale <= 0) return;
+    const margin = SCROLL_MARGIN_PX / scale;
+    const curX = -pan.x / scale;
+    const curY = -pan.y / scale;
+    const nextX = dxPx
+      ? clampScrollPos(curX + dxPx / scale, curX,
+          scrollBounds.x, scrollBounds.width, viewportW / scale, margin)
+      : curX;
+    const nextY = dyPx
+      ? clampScrollPos(curY + dyPx / scale, curY,
+          scrollBounds.y, scrollBounds.height, viewportH / scale, margin)
+      : curY;
+    if (nextX === curX && nextY === curY) return;
+    pan = { x: -nextX * scale, y: -nextY * scale };
+    fitMode = false;
+  }
+  /** 捲到單軸指定位置（Home/End 用，目標先 clamp 在內容範圍）。 */
+  function scrollAxisTo(axis: "x" | "y", pos: number) {
+    if (!scrollBounds || scale <= 0) return;
+    const margin = SCROLL_MARGIN_PX / scale;
+    const start = axis === "x" ? scrollBounds.x : scrollBounds.y;
+    const size = axis === "x" ? scrollBounds.width : scrollBounds.height;
+    const view = (axis === "x" ? viewportW : viewportH) / scale;
+    const clamped = clampScrollPos(pos, pos, start, size, view, margin);
+    pan = axis === "x"
+      ? { x: -clamped * scale, y: pan.y }
+      : { x: pan.x, y: -clamped * scale };
+    fitMode = false;
+  }
+  function onScrollThumbDown(e: PointerEvent, axis: "x" | "y") {
+    e.preventDefault();
+    e.stopPropagation();
+    const geo = axis === "x" ? scrollAxisX : scrollAxisY;
+    const trackPx = axis === "x" ? scrollTrackW : scrollTrackH;
+    const thumbPx = axis === "x" ? scrollThumbW : scrollThumbH;
+    scrollDrag = {
+      axis,
+      startClient: axis === "x" ? e.clientX : e.clientY,
+      startPos: axis === "x" ? -pan.x / scale : -pan.y / scale,
+      min: geo.min, max: geo.max,
+      travelPx: Math.max(1, trackPx - thumbPx),
+    };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function onScrollThumbMove(e: PointerEvent) {
+    if (!scrollDrag) return;
+    const d = scrollDrag;
+    const delta = (d.axis === "x" ? e.clientX : e.clientY) - d.startClient;
+    const pos = Math.min(d.max, Math.max(d.min,
+      d.startPos + (delta / d.travelPx) * (d.max - d.min)));
+    pan = d.axis === "x"
+      ? { x: -pos * scale, y: pan.y }
+      : { x: pan.x, y: -pos * scale };
+    fitMode = false;
+  }
+  function onScrollThumbUp() {
+    scrollDrag = null;
+  }
+  /** 點 track（thumb 外）跳一頁。 */
+  function onScrollTrackDown(e: PointerEvent, axis: "x" | "y") {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const click = axis === "x" ? e.clientX - rect.left : e.clientY - rect.top;
+    const geo = axis === "x" ? scrollAxisX : scrollAxisY;
+    const trackPx = axis === "x" ? scrollTrackW : scrollTrackH;
+    const thumbPx = axis === "x" ? scrollThumbW : scrollThumbH;
+    const thumbStartPx = geo.thumbStart * Math.max(0, trackPx - thumbPx);
+    const dir = click < thumbStartPx ? -1 : 1;
+    if (axis === "x") applyScroll(dir * viewportW * 0.9, 0);
+    else applyScroll(0, dir * viewportH * 0.9);
+  }
   let dragLayer: { type: "group" | "member"; id: string } | null = null;
 
   // per-tool 預設值：屬性列修改自動記住（debounce 回報父層持久化到 settings）。
@@ -555,6 +653,21 @@
       else if (mod && key === "v") { e.preventDefault(); void pasteAny(); }
       else if (mod && key === "d" && selectedList.length) { e.preventDefault(); duplicateSelected(); }
       else if ((e.key === "Delete" || e.key === "Backspace") && selectedList.length) { e.preventDefault(); deleteSelected(); }
+      else if (e.key === "PageDown" || e.key === "PageUp") {
+        // 捲動一頁（Shift 橫捲）；與方向鍵物件微移不衝突
+        e.preventDefault();
+        const dir = e.key === "PageDown" ? 1 : -1;
+        if (e.shiftKey) applyScroll(dir * viewportW * 0.9, 0);
+        else applyScroll(0, dir * viewportH * 0.9);
+      }
+      else if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        if (scrollBounds) {
+          scrollAxisTo("y", e.key === "Home"
+            ? scrollBounds.y - SCROLL_MARGIN_PX / scale
+            : scrollBounds.y + scrollBounds.height + SCROLL_MARGIN_PX / scale);
+        }
+      }
       else if (e.key.startsWith("Arrow") && selectedList.length) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
@@ -580,10 +693,21 @@
     const onKeyUp = (e: KeyboardEvent) => { if (e.code === "Space") spaceDown = false; };
     const onWheel = (e: WheelEvent) => {
       if (!active || !loaded || !viewport?.contains(e.target as Node)) return;
+      // 文字編輯中讓 textarea 自己捲，不捲畫布
+      if ((e.target as HTMLElement)?.closest?.(".text-editor")) return;
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 1 / 1.12);
+        return;
       }
+      // 裁切框選拖曳中不捲（座標不跳）；未拖曳時可捲動找區域
+      if (cutMode && cutDrag) return;
+      e.preventDefault();
+      const dx = wheelDeltaPx(e.deltaX, e.deltaMode, viewportW);
+      const dy = wheelDeltaPx(e.deltaY, e.deltaMode, viewportH);
+      // Shift+滾輪橫捲（部分瀏覽器已把 deltaY 轉 deltaX，兩者都認）
+      if (e.shiftKey) applyScroll(dx || dy, 0);
+      else applyScroll(dx, dy);
     };
     const onWindowPointerDown = (e: PointerEvent) => {
       if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
@@ -1958,6 +2082,7 @@
         class={["viewport", cutMode && "cut-mode"]}
         style="background-position:{pan.x}px {pan.y}px;background-size:{24 * scale}px {24 * scale}px"
         bind:this={viewport}
+        id="{clipUid}-viewport"
         role="application"
         aria-label={$t.nav.editor}
         onpointerdown={onPointerDown}
@@ -2131,6 +2256,42 @@
                 oncontextmenu={(e) => e.stopPropagation()}
               ></textarea>
             {/if}
+          {/if}
+          {#if scrollAxisY.visible}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="scrollbar scrollbar-y" role="scrollbar" aria-orientation="vertical"
+              aria-label={$t.editor.scrollVertical}
+              aria-valuemin="0" aria-valuemax="100" tabindex="-1" aria-controls="{clipUid}-viewport"
+              aria-valuenow={Math.round(scrollAxisY.thumbStart * 100)}
+              style="bottom:{scrollAxisX.visible ? 12 : 0}px"
+              onpointerdown={(e) => onScrollTrackDown(e, "y")}
+              oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); }}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="scroll-thumb"
+                style="top:{scrollAxisY.thumbStart * Math.max(0, scrollTrackH - scrollThumbH)}px;height:{scrollThumbH}px"
+                onpointerdown={(e) => onScrollThumbDown(e, "y")}
+                onpointermove={onScrollThumbMove}
+                onpointerup={onScrollThumbUp}
+                onpointercancel={onScrollThumbUp}></div>
+            </div>
+          {/if}
+          {#if scrollAxisX.visible}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="scrollbar scrollbar-x" role="scrollbar" aria-orientation="horizontal"
+              aria-label={$t.editor.scrollHorizontal}
+              aria-valuemin="0" aria-valuemax="100" tabindex="-1" aria-controls="{clipUid}-viewport"
+              aria-valuenow={Math.round(scrollAxisX.thumbStart * 100)}
+              style="right:{scrollAxisY.visible ? 12 : 0}px"
+              onpointerdown={(e) => onScrollTrackDown(e, "x")}
+              oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); }}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="scroll-thumb"
+                style="left:{scrollAxisX.thumbStart * Math.max(0, scrollTrackW - scrollThumbW)}px;width:{scrollThumbW}px"
+                onpointerdown={(e) => onScrollThumbDown(e, "x")}
+                onpointermove={onScrollThumbMove}
+                onpointerup={onScrollThumbUp}
+                onpointercancel={onScrollThumbUp}></div>
+            </div>
           {/if}
         {/if}
       </div>
@@ -2345,6 +2506,21 @@
   }
   .stage-svg { position: absolute; left: 0; top: 0; display: block; }
   .viewport.cut-mode, .viewport.cut-mode * { cursor: crosshair !important; }
+  .scrollbar {
+    position: absolute; z-index: 9; background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+    touch-action: none; user-select: none;
+  }
+  .scrollbar-y { right: 0; top: 0; width: 12px; }
+  .scrollbar-x { left: 0; bottom: 0; height: 12px; }
+  .scroll-thumb {
+    position: absolute; border-radius: 999px; background: var(--muted); opacity: 0.55;
+    cursor: default;
+  }
+  .scrollbar-y .scroll-thumb { left: 2px; right: 2px; }
+  .scrollbar-x .scroll-thumb { top: 2px; bottom: 2px; }
+  .scrollbar:hover .scroll-thumb { opacity: 0.8; }
+  .scroll-thumb:active { opacity: 1; background: var(--accent); }
+  .viewport.cut-mode .scrollbar, .viewport.cut-mode .scrollbar * { cursor: default !important; }
   .cut-mask {
     position: absolute; z-index: 6; background: rgba(0,0,0,0.45);
     pointer-events: none;

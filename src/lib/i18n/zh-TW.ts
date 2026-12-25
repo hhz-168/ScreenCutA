@@ -93,6 +93,8 @@ export const zhTW = {
     sendBack: "移到最下層",
     zoomFit: "符合視窗",
     zoom100: "100%",
+    scrollVertical: "垂直捲動",
+    scrollHorizontal: "水平捲動",
     textPlaceholder: "輸入文字，Enter 完成",
     layers: "圖層",
     showLayer: "顯示",

@@ -372,6 +372,84 @@ export function documentPoint(camera: Camera, sx: number, sy: number): Point {
 }
 
 /**
+ * 編輯器捲軸（單軸）幾何。無界畫布沒有文件尺寸，捲動範圍定義為
+ * 內容 bounds 兩端各加 margin（文件單位）：
+ * scrollPos = 視野左/上緣的文件座標（= -pan / scale），
+ * 可捲範圍 [contentStart - margin, contentEnd + margin - viewSize]。
+ * 內容全部可見（範圍反轉）且視野在置中區間內時捲軸隱藏；
+ * 使用者拖曳平移超出範圍時，範圍延伸包含目前位置（thumb 貼邊），
+ * 捲軸出現且可捲回。thumb 以「總長 = 範圍跨度 + viewSize」換算，
+ * 捲動中範圍不隨位置改變，thumb 大小/位置穩定。
+ */
+export interface ScrollAxis {
+  visible: boolean;
+  /** thumb 起點佔 track 比例 0..1。 */
+  thumbStart: number;
+  /** thumb 長度佔 track 比例 0..1（最小長度由 UI 層處理）。 */
+  thumbSize: number;
+  /** 延伸後的可捲範圍（含目前位置），拖 thumb 換算用。 */
+  min: number;
+  max: number;
+}
+
+export function scrollAxisGeometry(
+  contentStart: number,
+  contentSize: number,
+  viewSize: number,
+  scrollPos: number,
+  margin: number,
+): ScrollAxis {
+  const lo = contentStart - margin;
+  const hi = contentStart + contentSize + margin - viewSize;
+  if (!(viewSize > 0) || !(contentSize > 0)) {
+    return { visible: false, thumbStart: 0, thumbSize: 1, min: lo, max: hi };
+  }
+  const fits = hi <= lo + 0.5;
+  if (fits && scrollPos >= hi - 0.5 && scrollPos <= lo + 0.5) {
+    return { visible: false, thumbStart: 0, thumbSize: 1, min: lo, max: hi };
+  }
+  const min = Math.min(lo, hi, scrollPos);
+  const max = Math.max(lo, hi, scrollPos);
+  const total = max - min + viewSize;
+  return {
+    visible: true,
+    thumbStart: (scrollPos - min) / total,
+    thumbSize: Math.min(1, viewSize / total),
+    min,
+    max,
+  };
+}
+
+/**
+ * 捲動目標位置 clamp：不捲出內容範圍（含 margin）之外；
+ * 目前已在範圍外（拖曳平移造成）時不瞬間跳回，只允許往回捲、不再往外。
+ * 內容全部可見且視野在置中區間內時不動（回傳目前位置）。
+ */
+export function clampScrollPos(
+  target: number,
+  current: number,
+  contentStart: number,
+  contentSize: number,
+  viewSize: number,
+  margin: number,
+): number {
+  const lo = contentStart - margin;
+  const hi = contentStart + contentSize + margin - viewSize;
+  if (!(viewSize > 0) || !(contentSize > 0)) return current;
+  if (hi <= lo + 0.5 && current >= hi - 0.5 && current <= lo + 0.5) return current;
+  const min = Math.min(lo, hi, current);
+  const max = Math.max(lo, hi, current);
+  return Math.min(max, Math.max(min, target));
+}
+
+/** 滾輪 delta 正規化為螢幕像素：deltaMode 0=像素、1=行（約 33px）、2=頁。 */
+export function wheelDeltaPx(delta: number, deltaMode: number, pageSize: number): number {
+  if (deltaMode === 1) return delta * 33;
+  if (deltaMode === 2) return delta * Math.max(1, pageSize) * 0.9;
+  return delta;
+}
+
+/**
  * cut 框選邊界：起訖文件座標正規化（任意拖曳方向）並整數化
  * （左/上向下取整、右/下向上取整，同匯出邊界慣例），
  * 擷取圖尺寸恰為此 bounds 的寬高（1:1 文件像素，與 zoom 無關）。

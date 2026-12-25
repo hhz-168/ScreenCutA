@@ -95,6 +95,8 @@ export const en: Messages = {
     sendBack: "Send to back",
     zoomFit: "Fit window",
     zoom100: "100%",
+    scrollVertical: "Scroll vertically",
+    scrollHorizontal: "Scroll horizontally",
     textPlaceholder: "Type text, Enter to finish",
     layers: "Layers",
     showLayer: "Show",

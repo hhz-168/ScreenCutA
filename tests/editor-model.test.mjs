@@ -9,6 +9,7 @@ import {
   DEFAULT_TOOL_DEFAULTS, sanitizeToolDefaults,
   visualBoundsOf, unionBounds, contentBounds, exportBounds, exportSizeOk,
   fitCamera, zoomCameraAt, buildCompositeSvg,
+  scrollAxisGeometry, clampScrollPos, wheelDeltaPx,
   createGroup, ungroup, leaveGroup, normalizeGroups, expandSelectionToGroups, groupMembers,
   scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
   selectedGroupIds,
@@ -153,6 +154,58 @@ test("相機 fit/zoom 數學", () => {
   const zoomed = zoomCameraAt({ scale: 1, pan: { x: 0, y: 0 } }, 100, 50, 2);
   assert.equal(zoomed.scale, 2);
   assert.deepEqual(zoomed.pan, { x: -100, y: -50 }); // 游標下文件點 (100,50) 不動
+});
+
+test("捲軸幾何：fit 隱藏、thumb 位置/大小、平移超出延伸", () => {
+  // 內容 400 高、視野 600、margin 16：全部可見置中 → 隱藏（fit 後狀態）
+  assert.equal(scrollAxisGeometry(0, 400, 600, -100, 16).visible, false);
+  // 內容恰等於視野扣 margin（fit 邊界）：隱藏
+  assert.equal(scrollAxisGeometry(0, 568, 600, -16, 16).visible, false);
+  // 長內容 2000、視野 600、margin 16：在頂端 thumb 貼上、大小=600/(1432+600)
+  const top = scrollAxisGeometry(0, 2000, 600, -16, 16);
+  assert.equal(top.visible, true);
+  assert.equal(top.thumbStart, 0);
+  assert.ok(Math.abs(top.thumbSize - 600 / 2032) < 1e-9);
+  assert.equal(top.min, -16);
+  assert.equal(top.max, 1416);
+  // 捲到底 thumb 貼下緣
+  const bottom = scrollAxisGeometry(0, 2000, 600, 1416, 16);
+  assert.ok(Math.abs(bottom.thumbStart + bottom.thumbSize - 1) < 1e-9);
+  // 中間位置 thumb 比例正確
+  const mid = scrollAxisGeometry(0, 2000, 600, 700, 16);
+  assert.ok(Math.abs(mid.thumbStart - 716 / 2032) < 1e-9);
+  // 負座標內容
+  const neg = scrollAxisGeometry(-500, 2000, 600, -516, 16);
+  assert.equal(neg.thumbStart, 0);
+  assert.equal(neg.max, 916);
+  // 內容可見但平移超出置中區間：捲軸出現、thumb 貼邊、範圍延伸含目前位置
+  const panned = scrollAxisGeometry(0, 400, 600, 300, 16);
+  assert.equal(panned.visible, true);
+  assert.equal(panned.max, 300);
+  assert.ok(Math.abs(panned.thumbStart + panned.thumbSize - 1) < 1e-9);
+  // 空內容/零視野不顯示
+  assert.equal(scrollAxisGeometry(0, 0, 600, 0, 16).visible, false);
+  assert.equal(scrollAxisGeometry(0, 400, 0, 0, 16).visible, false);
+});
+
+test("捲動 clamp：邊界停、範圍外不跳回、全部可見不動", () => {
+  // 長內容：捲出上下界 clamp 在 margin 邊界
+  assert.equal(clampScrollPos(99999, 0, 0, 2000, 600, 16), 1416);
+  assert.equal(clampScrollPos(-99999, 0, 0, 2000, 600, 16), -16);
+  assert.equal(clampScrollPos(700, 0, 0, 2000, 600, 16), 700);
+  // 已平移超出下界（3000）：往回捲逐步、不瞬間跳到 1416；再往外不動
+  assert.equal(clampScrollPos(2900, 3000, 0, 2000, 600, 16), 2900);
+  assert.equal(clampScrollPos(3100, 3000, 0, 2000, 600, 16), 3000);
+  // 全部可見置中：不動
+  assert.equal(clampScrollPos(500, -100, 0, 400, 600, 16), -100);
+  // 全部可見但平移在外：可捲回置中區間邊界
+  assert.equal(clampScrollPos(-500, 300, 0, 400, 600, 16), -184);
+});
+
+test("wheelDeltaPx：像素/行/頁", () => {
+  assert.equal(wheelDeltaPx(120, 0, 600), 120);
+  assert.equal(wheelDeltaPx(3, 1, 600), 99);
+  assert.equal(wheelDeltaPx(-1, 2, 600), -540);
 });
 
 test("buildCompositeSvg: 馬賽克取樣邊界（跨圖）", () => {
