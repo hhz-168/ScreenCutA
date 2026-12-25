@@ -981,6 +981,20 @@
       }
       return;
     }
+    if (tool === "step") {
+      // 步驟工具點到既有步驟數字：改拖曳該元件，不疊新號碼、不遞增，
+      // 放開後工具仍停在步驟數字，可繼續點空白放下一個。
+      // 命中判定與選取工具一致（DOM 最上層物件）；鎖定=位置鎖，
+      // 命中鎖定步驟不拖也不建立新號碼。
+      const hit = hitAnnotation(e);
+      if (hit?.kind === "step") {
+        setSelection([hit.id]);
+        drag = lockedOf(hit)
+          ? null
+          : { type: "move", ids: [hit.id], start: point, origs: cloneAnnotations([hit]), pushed: false };
+        return;
+      }
+    }
     // 繪圖工具：拖曳就畫
     pushHistory();
     const created = createAnnotation(point);
@@ -2159,7 +2173,7 @@
               {#each annotations as a (a.id)}
                 <g data-annotation-id={a.id}
                   opacity={!visibleOf(a) ? a.opacity * 0.18 : a.opacity}
-                  style="pointer-events:{!cutMode && tool === 'select' && visibleOf(a) ? 'auto' : 'none'};cursor:{cutMode ? 'crosshair' : lockedOf(a) ? 'default' : 'move'}">
+                  style="pointer-events:{!cutMode && (tool === 'select' || tool === 'step') && visibleOf(a) ? 'auto' : 'none'};cursor:{cutMode ? 'crosshair' : tool === 'step' ? (a.kind === 'step' ? (lockedOf(a) ? 'default' : 'move') : 'default') : lockedOf(a) ? 'default' : 'move'}">
                   {#if a.kind === "rect"}
                     <rect x={a.x} y={a.y} width={a.width} height={a.height}
                       fill={a.filled ? a.color : "transparent"} stroke={a.color} stroke-width={a.strokeWidth} />
