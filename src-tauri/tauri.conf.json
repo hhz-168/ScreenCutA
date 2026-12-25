@@ -16,6 +16,7 @@
         "minHeight": 560,
         "minWidth": 860,
         "title": "ScreenCutA",
+        "visible": false,
         "width": 1120
       }
     ]
@@ -63,5 +64,5 @@
   },
   "identifier": "com.screencuta.app",
   "productName": "ScreenCutA",
-  "version": "0.7.13"
+  "version": "0.7.14"
 }

@@ -22,6 +22,14 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use capture::{CaptureResult, MonitorInfo, WindowInfo};
+
+/// 開機自動啟動時由 tauri-plugin-autostart 附加的參數（見 run() 外掛註冊）。
+/// 帶此參數啟動 = 縮到托盤不跳主視窗；手動啟動無此參數，照舊開視窗。
+const AUTOSTART_ARG: &str = "--autostart";
+
+fn has_autostart_arg<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
+    args.into_iter().any(|a| a.as_ref() == AUTOSTART_ARG)
+}
 use record::{RecordTarget, RecorderHandle, RecordingStatus};
 use settings::Settings;
 
@@ -2076,9 +2084,18 @@ async fn write_sidecar(
 pub fn run() {
     tauri::Builder::default()
         // single-instance 必須最先註冊；第二個實例只喚醒既有視窗
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app);
+        // （但若第二個實例是開機自動啟動觸發的，不跳視窗打擾使用者）
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !has_autostart_arg(args.iter()) {
+                show_main(app);
+            }
         }))
+        // 開機自動啟動：Windows HKCU Run / macOS LaunchAgent / Linux XDG autostart，
+        // 皆使用者層級；啟動命令附加 --autostart 供 setup 判定縮托盤
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -2102,6 +2119,14 @@ pub fn run() {
             }
             if let Err(e) = register_hotkeys(&handle, &settings) {
                 eprintln!("[ScreenCutA] 快捷鍵註冊失敗：{e}");
+            }
+            // 主視窗在 tauri.conf.json 設 visible:false，避免自動啟動先閃視窗；
+            // 手動啟動在此顯示，自動啟動（--autostart）維持隱藏縮托盤。
+            // 托盤建立失敗時沒有入口，自動啟動也顯示視窗，避免 app 消失。
+            let autostart_launch = has_autostart_arg(std::env::args().skip(1));
+            let tray_ok = handle.state::<AppState>().tray_ok.load(Ordering::SeqCst);
+            if !autostart_launch || !tray_ok {
+                show_main(&handle);
             }
             Ok(())
         })
@@ -2277,6 +2302,15 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_arg_detection() {
+        assert!(has_autostart_arg(["--autostart"]));
+        assert!(has_autostart_arg(["screencuta.exe", "--autostart"]));
+        assert!(!has_autostart_arg(["screencuta.exe"]));
+        assert!(!has_autostart_arg(["--autostartx"]));
+        assert!(!has_autostart_arg([] as [&str; 0]));
+    }
 
     #[test]
     fn clipboard_fingerprint_stable_and_sensitive() {

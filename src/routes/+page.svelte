@@ -15,6 +15,11 @@
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
+    enable as enableAutostart,
+    disable as disableAutostart,
+    isEnabled as isAutostartEnabled,
+  } from "@tauri-apps/plugin-autostart";
+  import {
     clampDelaySecs, shouldHandleEvent, virtualWindow,
     clampTabStripWidth, TAB_STRIP_DEFAULT_W,
     clampSidebarWidth, SIDEBAR_DEFAULT_W, SIDEBAR_COLLAPSED_W,
@@ -86,6 +91,9 @@
   let pendingOpen = $state<{ kind: "editor" | "scene" | "trim"; path: string; message: string } | null>(null);
   const seenEvents = new Map<string, number>();
   let savingSettings = $state(false);
+  // 開機自動啟動：狀態以系統實際值為準（isEnabled），不存 settings，避免與系統啟動設定不一致
+  let autostart = $state<boolean | null>(null);
+  let autostartBusy = $state(false);
   // 圖層面板預設關閉（button 不 selected）；session 內記住使用者開關，跨分頁一致
   let layersOpen = $state(false);
   // 左側歷史直列：可折疊、可拖拉寬度（72–320），寬度/折疊持久化 settings
@@ -501,6 +509,7 @@
     } catch {
       monitors = [];
     }
+    await refreshAutostart();
     await refreshFfmpeg();
     await refreshHistory();
     await loadTabs();
@@ -662,6 +671,33 @@
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  async function refreshAutostart() {
+    try {
+      autostart = await isAutostartEnabled();
+    } catch {
+      autostart = null;
+    }
+  }
+
+  async function toggleAutostart(next: boolean) {
+    if (autostartBusy) return;
+    autostartBusy = true;
+    try {
+      if (next) await enableAutostart();
+      else await disableAutostart();
+      // 以系統實際值回讀確認，不假裝成功
+      autostart = await isAutostartEnabled();
+      if (autostart !== next) {
+        showToast(fmt($t.settings.autostartFailed, { error: "system state mismatch" }), true);
+      }
+    } catch (e) {
+      showToast(fmt($t.settings.autostartFailed, { error: String(e) }), true);
+      await refreshAutostart();
+    } finally {
+      autostartBusy = false;
+    }
   }
 
   async function saveSettings() {
@@ -838,6 +874,7 @@
           onclick={() => {
             view = item.id;
             if (item.id === "history") { refreshHistory(); void loadTabs(); }
+            if (item.id === "settings") void refreshAutostart();
             if (item.id === "editor") {
               void loadTabs();
               if (!editorScene && activeTabPath) selectTab(activeTabPath);
@@ -1196,6 +1233,20 @@
             <option value="none">{$t.settings.afterNone}</option>
           </select>
         </label>
+        <div class="field">
+          <span>{$t.settings.autostart}</span>
+          <label class="autostart-row">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={$t.settings.autostart}
+              checked={autostart === true}
+              disabled={autostart === null || autostartBusy}
+              onchange={(e) => void toggleAutostart(e.currentTarget.checked)}
+            />
+            <span class="muted small">{$t.settings.autostartHint}</span>
+          </label>
+        </div>
         <label class="field">
           <span>{$t.settings.hotkeyRegion}</span>
           <input bind:value={settings.hotkeyRegion} placeholder="Ctrl+Shift+A" />
@@ -1512,6 +1563,8 @@
   .field > span:first-child { font-weight: 600; }
   .field-row { display: flex; gap: 8px; }
   .field-row input { flex: 1; }
+  .autostart-row { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+  .autostart-row input[type="checkbox"] { width: 18px; height: 18px; margin-top: 2px; flex: none; accent-color: var(--accent); cursor: pointer; }
   .modal-backdrop {
     position: fixed; inset: 0;
     background: rgba(10, 12, 18, 0.45);
