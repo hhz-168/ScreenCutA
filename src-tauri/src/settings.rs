@@ -14,6 +14,10 @@ pub struct Settings {
     pub hotkey_fullscreen: String,
     pub hotkey_record: String,
     pub record_fps: u32,
+    /// 錄製音訊來源：none | system | microphone | both（預設 system）。
+    /// 舊設定缺欄位時補 system。
+    #[serde(default = "default_record_audio")]
+    pub record_audio: String,
     /// zh-TW | en
     pub language: String,
     /// 主題 id（參考 FileMgrA）：system | light | dark | midnight | forest |
@@ -63,6 +67,10 @@ pub fn clamp_sidebar_width(w: u32) -> u32 {
     w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
 }
 
+fn default_record_audio() -> String {
+    "system".into()
+}
+
 fn default_tool_defaults() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
 }
@@ -91,6 +99,7 @@ impl Default for Settings {
             hotkey_fullscreen: "Ctrl+Shift+F".into(),
             hotkey_record: "Ctrl+Shift+R".into(),
             record_fps: 24,
+            record_audio: default_record_audio(),
             language: "zh-TW".into(),
             theme: "system".into(),
             ffmpeg_path: String::new(),
@@ -196,6 +205,7 @@ pub fn load(app: &AppHandle) -> Settings {
         settings.record_fps = 24;
     }
     settings.theme = normalize_theme(&settings.theme).into();
+    settings.record_audio = crate::audio::normalize_audio_mode(&settings.record_audio).into();
     settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
     if !settings.tool_defaults.is_object() {

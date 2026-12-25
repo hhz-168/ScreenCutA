@@ -72,6 +72,7 @@ jobs:
             libxrandr-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libasound2-dev \
             libwayland-dev \
             libegl-dev \
             build-essential \

@@ -50,6 +50,7 @@ export interface Settings {
   hotkeyFullscreen: string;
   hotkeyRecord: string;
   recordFps: number;
+  recordAudio: "none" | "system" | "microphone" | "both";
   language: "zh-TW" | "en";
   theme: ThemeId;
   ffmpegPath: string;
@@ -74,6 +75,8 @@ export interface RecordingStatus {
   paused: boolean;
   elapsedSecs: number;
   outputPath: string | null;
+  audioMode: string;
+  audioWarning: string | null;
 }
 
 export interface VideoInfo {

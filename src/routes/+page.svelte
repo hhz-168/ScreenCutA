@@ -661,7 +661,15 @@
     }
   }
 
-  function fmtElapsed(s: number): string {
+    function audioLabel(mode: string | undefined): string {
+    switch (mode) {
+      case "none": return $t.home.audioNone;
+      case "microphone": return $t.home.audioMicrophone;
+      case "both": return $t.home.audioBoth;
+      default: return $t.home.audioSystem;
+    }
+  }
+function fmtElapsed(s: number): string {
     const m = Math.floor(s / 60);
     const sec = Math.floor(s % 60);
     return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
@@ -1005,13 +1013,13 @@
         <button class="action-card" disabled={busy || recording} onclick={doRecordFullscreen}>
           <Video size={30} />
           <span class="action-title">{$t.home.recordFullscreen}</span>
-          <span class="muted small">{$t.home.recordDesc} · {settings?.recordFps ?? 24} FPS</span>
+          <span class="muted small">{$t.home.recordDesc}（{audioLabel(settings?.recordAudio)}）· {settings?.recordFps ?? 24} FPS</span>
           {#if settings?.hotkeyRecord}<kbd>{settings.hotkeyRecord}</kbd>{/if}
         </button>
         <button class="action-card" disabled={busy || recording} onclick={doRecordRegion}>
           <Crop size={30} />
           <span class="action-title">{$t.home.recordRegion}</span>
-          <span class="muted small">{$t.home.recordDesc} · {settings?.recordFps ?? 24} FPS</span>
+          <span class="muted small">{$t.home.recordDesc}（{audioLabel(settings?.recordAudio)}）· {settings?.recordFps ?? 24} FPS</span>
         </button>
       </div>
     {/if}
@@ -1269,6 +1277,16 @@
             <option value={30}>30</option>
           </select>
         </label>
+        <label class="field">
+          <span>{$t.settings.recordAudio}</span>
+          <select bind:value={settings.recordAudio}>
+            <option value="system">{$t.home.audioSystem}</option>
+            <option value="microphone">{$t.home.audioMicrophone}</option>
+            <option value="both">{$t.home.audioBoth}</option>
+            <option value="none">{$t.home.audioNone}</option>
+          </select>
+        </label>
+        <p class="muted small" style="margin:0">{$t.settings.recordAudioHint}</p>
         <label class="field">
           <span>{$t.settings.language}</span>
           <select bind:value={settings.language}>

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::audio::{AudioCapture, AudioMode};
 use crate::capture;
 use crate::ffmpeg;
 use crate::util;
@@ -28,6 +29,10 @@ pub struct RecordingStatus {
     pub paused: bool,
     pub elapsed_secs: f64,
     pub output_path: Option<String>,
+    /// 實際生效的音訊模式（降級後）：none | system | microphone | both
+    pub audio_mode: String,
+    /// 音訊降級警告（無則 None）
+    pub audio_warning: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -43,6 +48,8 @@ pub struct RecorderHandle {
     paused_total: Arc<Mutex<Duration>>,
     pause_started: Arc<Mutex<Option<Instant>>>,
     output_path: PathBuf,
+    audio_mode: AudioMode,
+    audio_warning: Option<String>,
     child: Arc<Mutex<Option<Child>>>,
     result_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -64,6 +71,8 @@ impl RecorderHandle {
                 0.0,
             ),
             output_path: Some(self.output_path.to_string_lossy().into_owned()),
+            audio_mode: self.audio_mode.as_str().to_string(),
+            audio_warning: self.audio_warning.clone(),
         }
     }
 
@@ -145,6 +154,7 @@ pub struct RecordTarget {
 pub fn start_recording(
     target: RecordTarget,
     fps: u32,
+    audio_mode: AudioMode,
     video_dir: &str,
     ffmpeg_configured: &str,
     on_tick: impl Fn(f64, bool) + Send + 'static,
@@ -236,12 +246,30 @@ pub fn start_recording(
         return Err("錄製區域太小".into());
     }
 
+    // 音訊擷取（失敗降級無聲並回報 warning，不中斷錄影）。
+    // pause_flag 需與寫入執行緒共用，先建立。
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let wav_path = output_path.with_extension("audio-tmp.wav");
+    let (audio_capture, audio_warning) =
+        AudioCapture::start(audio_mode, wav_path, pause_flag.clone());
+    let effective_audio_mode = audio_capture
+        .as_ref()
+        .map(|c| c.effective_mode)
+        .unwrap_or(AudioMode::None);
+    // 有音訊時影像先寫暫存檔，停止後 mux 成最終檔
+    let video_path = if audio_capture.is_some() {
+        output_path.with_extension("video-tmp.mp4")
+    } else {
+        output_path.clone()
+    };
+
     let args = util::record_args(
         layout.out_width,
         layout.out_height,
         fps,
         encoder,
-        &output_path.to_string_lossy(),
+        &video_path.to_string_lossy(),
     );
     let mut child: Child = match Command::new(&ffmpeg_path)
         .args(&args)
@@ -284,8 +312,6 @@ pub fn start_recording(
     }
     let child_shared: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let pause_flag = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
     let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -295,6 +321,8 @@ pub fn start_recording(
     let finished_thread = finished.clone();
     let error_thread = error_slot.clone();
     let child_thread = child_shared.clone();
+    let output_path_thread = output_path.clone();
+    let ffmpeg_path_thread = ffmpeg_path.clone();
     let started_at = Instant::now();
 
     let thread = std::thread::spawn(move || {
@@ -414,6 +442,62 @@ pub fn start_recording(
             }
         }
 
+        // 音訊 mux：WAV 補齊到影片時長，ffmpeg 合成 AAC 音軌。
+        // mux 失敗降級保留無聲影片（改名為最終檔），不讓錄影白費。
+        let mut mux_error: Option<String> = None;
+        if let Some(capture) = audio_capture {
+            let duration = frames_written as f64 / fps as f64;
+            if status_ok && write_error.is_none() {
+                match capture.finish(duration) {
+                    Some(wav) => {
+                        let mux = util::mux_audio_args(
+                            &video_path.to_string_lossy(),
+                            &wav.to_string_lossy(),
+                            duration,
+                            &output_path_thread.to_string_lossy(),
+                        );
+                        let mux_status = Command::new(&ffmpeg_path_thread)
+                            .args(&mux)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        match mux_status {
+                            Ok(st) if st.success() && output_path_thread.exists() => {
+                                let _ = std::fs::remove_file(&video_path);
+                            }
+                            Ok(st) => {
+                                mux_error = Some(format!(
+                                    "音訊合成失敗（{st}），已保留無聲影片"
+                                ));
+                                let _ = std::fs::rename(&video_path, &output_path_thread);
+                            }
+                            Err(e) => {
+                                mux_error = Some(format!(
+                                    "音訊合成失敗（{e}），已保留無聲影片"
+                                ));
+                                let _ = std::fs::rename(&video_path, &output_path_thread);
+                            }
+                        }
+                        let _ = std::fs::remove_file(&wav);
+                    }
+                    None => {
+                        mux_error = Some("音訊暫存檔遺失，已保留無聲影片".into());
+                        let _ = std::fs::rename(&video_path, &output_path_thread);
+                    }
+                }
+            } else {
+                // 錄影本身失敗：清暫存
+                let wav = capture.wav_path.clone();
+                let _ = capture.finish(0.0);
+                let _ = std::fs::remove_file(&wav);
+                let _ = std::fs::remove_file(&video_path);
+            }
+        }
+        if let Some(e) = &mux_error {
+            eprintln!("[ScreenCutA] {e}");
+            on_error(e.clone());
+        }
+
         if dropped > 0 {
             eprintln!("[ScreenCutA] 錄製掉幀 {dropped} 幀（編碼跟不上）");
         }
@@ -450,6 +534,8 @@ pub fn start_recording(
         paused_total: Arc::new(Mutex::new(Duration::ZERO)),
         pause_started: Arc::new(Mutex::new(None)),
         output_path,
+        audio_mode: effective_audio_mode,
+        audio_warning,
         child: child_shared,
         result_rx: Some(result_rx),
         thread: Some(thread),

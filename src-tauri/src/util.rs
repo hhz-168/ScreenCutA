@@ -396,6 +396,36 @@ pub fn record_args(width: u32, height: u32, fps: u32, encoder: &str, output: &st
     args
 }
 
+/// 錄製音訊 mux 參數：無聲影像（stream copy）+ WAV 轉 AAC 音軌，
+/// 時長以影像為準（-t），faststart 方便播放器串流。
+pub fn mux_audio_args(video: &str, wav: &str, duration_secs: f64, output: &str) -> Vec<String> {
+    vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
+        "-i".into(),
+        video.into(),
+        "-i".into(),
+        wav.into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "160k".into(),
+        "-t".into(),
+        secs(duration_secs),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.into(),
+    ]
+}
+
 /// 從 `ffmpeg -encoders` 輸出挑可用的 H.264 編碼器：
 /// libx264（GPL build）> libopenh264（LGPL build 內含）> mpeg4（內建）。
 pub fn pick_encoder(encoders_output: &str) -> &'static str {
@@ -518,6 +548,15 @@ mod tests {
         let out2 = " V..... libopenh264          OpenH264\n";
         assert_eq!(pick_encoder(out2), "libopenh264");
         assert_eq!(pick_encoder(""), "mpeg4");
+    }
+
+    #[test]
+    fn mux_audio_args_shape() {
+        let a = mux_audio_args("v.mp4", "a.wav", 3.5, "out.mp4");
+        assert!(a.windows(2).any(|w| w == ["-map", "1:a:0"]));
+        assert!(a.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(a.windows(2).any(|w| w == ["-t", "3.500"]));
+        assert_eq!(a.last().unwrap(), "out.mp4");
     }
 
     #[test]

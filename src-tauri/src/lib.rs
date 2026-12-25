@@ -1,3 +1,4 @@
+mod audio;
 mod capture;
 mod ocr;
 mod ffmpeg;
@@ -412,6 +413,7 @@ fn start_recording_inner(
     let result = record::start_recording(
         target,
         s.record_fps,
+        audio::AudioMode::parse(&s.record_audio),
         &s.video_dir,
         &s.ffmpeg_path,
         move |elapsed, paused| {
@@ -427,6 +429,9 @@ fn start_recording_inner(
     match result {
         Ok(handle) => {
             let status = handle.status();
+            if let Some(warning) = &status.audio_warning {
+                emit_app_error(app, warning.clone());
+            }
             *lock(&state.recorder) = RecorderSlot::Recording(handle);
             Ok(status)
         }
@@ -744,6 +749,7 @@ fn save_settings(
     mut settings: Settings,
 ) -> Result<Settings, String> {
     require_main(&window)?;
+    settings.record_audio = audio::normalize_audio_mode(&settings.record_audio).into();
     settings.tab_strip_width = settings::clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = settings::clamp_sidebar_width(settings.sidebar_width);
     // 驗證：ffmpeg 路徑、fps、儲存目錄
@@ -1015,12 +1021,16 @@ fn recording_status(window: WebviewWindow, state: State<AppState>) -> Result<Rec
             paused: false,
             elapsed_secs: 0.0,
             output_path: None,
+            audio_mode: "none".into(),
+            audio_warning: None,
         },
         _ => RecordingStatus {
             recording: false,
             paused: false,
             elapsed_secs: 0.0,
             output_path: None,
+            audio_mode: "none".into(),
+            audio_warning: None,
         },
     })
 }
@@ -2221,9 +2231,14 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
             .ok_or_else(|| "找不到 ffmpeg".to_string())?;
         let encoder = ffmpeg::encoder_for(&ffmpeg_path);
 
+        // 驗證用：SCREENCUTA_SELFTEST_AUDIO=system|microphone|both|none
+        let audio_mode = audio::AudioMode::parse(
+            &std::env::var("SCREENCUTA_SELFTEST_AUDIO").unwrap_or_else(|_| "none".into()),
+        );
         let handle = record::start_recording(
             RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
             24,
+            audio_mode,
             out_dir,
             "",
             |_, _| {},
@@ -2241,6 +2256,7 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
             std::thread::sleep(Duration::from_secs(record_secs));
         }
         let wall_secs = wall_start.elapsed().as_secs_f64();
+        let audio_status = handle.status();
         let video_path = handle.stop()?.to_string_lossy().into_owned();
         let info = ffmpeg::probe(&ffmpeg_path, &video_path)?;
 
@@ -2288,6 +2304,8 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
             "recordSecs": record_secs,
             "pauseSecs": pause_secs,
             "wallSecs": wall_secs,
+            "audioMode": audio_status.audio_mode,
+            "audioWarning": audio_status.audio_warning,
         }))
     };
     match run() {
