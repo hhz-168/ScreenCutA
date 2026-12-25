@@ -13,7 +13,7 @@
     documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
     scrollAxisGeometry, clampScrollPos, wheelDeltaPx, type ScrollAxis,
     groupLabelPosition, resolveExportImagePath,
-    sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
+    sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS, sanitizeStepValue,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
     groupContextActions, objectContextGroupAction,
@@ -223,7 +223,7 @@
   const FALLBACK_DEFAULT: ToolDefault = {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
-    tornSides: { ...ALL_TORN_SIDES },
+    tornSides: { ...ALL_TORN_SIDES }, stepStart: 1,
   };
   // svelte-ignore state_referenced_locally -- 初始值即可，後續 prop 變更由下方 $effect 同步
   let toolDefaultsState = $state<Record<string, ToolDefault>>(
@@ -319,6 +319,21 @@
     if (incomingJson === lastEmittedJson || defaultsEmitTimer) return;
     toolDefaultsState = sanitizeToolDefaults(toolDefaultsProp ?? DEFAULT_TOOL_DEFAULTS);
   });
+
+  // 步驟數字下一個號碼（起始值）：null = 尚未手動設定，
+  // 開分頁時以既有步驟最大+1 為準（無步驟則用工具預設 stepStart）；
+  // 手動改起始值或放置後固定為該值並同步工具預設持久化。可重複編號。
+  let stepNext = $state<number | null>(null);
+  const effectiveStepNext = $derived(
+    stepNext ?? (annotations.some((a) => a.kind === "step")
+      ? nextStepValue(annotations)
+      : defaultForKey("step").stepStart),
+  );
+  function setStepStart(v: number) {
+    const next = sanitizeStepValue(v, effectiveStepNext);
+    stepNext = next;
+    updateToolDefault("step", { stepStart: next });
+  }
 
   const history = new History<{ annotations: Annotation[]; groups: Group[] }>();
   let canUndo = $state(false);
@@ -876,7 +891,7 @@
       }
       case "step": {
         const radius = Math.max(14, def.fontSize * 0.65);
-        return { ...base, kind: "step", x: at.x, y: at.y, radius, value: nextStepValue(annotations), fontSize: radius * 1.05 };
+        return { ...base, kind: "step", x: at.x, y: at.y, radius, value: effectiveStepNext, fontSize: radius * 1.05 };
       }
       default: return { ...base, kind: "rect", x: at.x, y: at.y, width: 1, height: 1, filled: false };
     }
@@ -1006,6 +1021,7 @@
       drag = null;
     } else if (created.kind === "step") {
       drag = null; // 留在步驟工具，連點 1、2、3…
+      setStepStart(created.value + 1); // 起始值自動 +1 顯示下一號（上限 9999）
       refreshDirty();
     } else {
       drag = { type: "draw", id: created.id, start: point, tool };
@@ -1543,6 +1559,7 @@
       const filtered: Record<string, unknown> = { ...(patch as Record<string, unknown>) };
       if (a.kind !== "text" && a.kind !== "step") delete filtered.fontSize;
       if (a.kind !== "mosaic") delete filtered.blockSize;
+      if (a.kind !== "step") delete filtered.value;
       if (a.kind !== "text") { delete filtered.paperColor; delete filtered.style; }
       if (a.kind !== "curve" && a.kind !== "elbow") delete filtered.arrowHead;
       let next = { ...a, ...filtered } as Annotation;
@@ -2049,6 +2066,8 @@
       ? selected.arrowHead
       : curDefault.arrowHead,
   );
+  const showStepStart = $derived(tool === "step");
+  const selectedSteps = $derived(selectedList.filter((a) => a.kind === "step"));
   const showBlockSize = $derived(
     tool === "mosaic" || selectedList.some((a) => a.kind === "mosaic"),
   );
@@ -2524,6 +2543,38 @@
           <span class="num">{currentBlockSize}</span>
         </label>
       {/if}
+      {#if showStepStart}
+        <label>{$t.editor.stepStart}
+          <input class="step-num" type="number" min="0" max="9999" step="1"
+            value={effectiveStepNext} aria-label={$t.editor.stepStart}
+            onchange={(e) => {
+              const v = Number(e.currentTarget.value);
+              if (e.currentTarget.value.trim() === "" || !Number.isInteger(v)) {
+                e.currentTarget.value = String(effectiveStepNext);
+                return;
+              }
+              setStepStart(v);
+              e.currentTarget.value = String(effectiveStepNext);
+            }} />
+        </label>
+      {/if}
+      {#if selectedSteps.length}
+        <label>{$t.editor.stepValue}
+          <input class="step-num" type="number" min="0" max="9999" step="1"
+            value={selectedSteps[0].value} aria-label={$t.editor.stepValue}
+            onfocus={beginPropEdit}
+            onchange={(e) => {
+              const v = Number(e.currentTarget.value);
+              if (e.currentTarget.value.trim() === "" || !Number.isInteger(v)) {
+                e.currentTarget.value = String(selectedSteps[0].value);
+                endPropEdit();
+                return;
+              }
+              applyProp({ value: sanitizeStepValue(v, selectedSteps[0].value) } as Partial<Annotation>);
+              endPropEdit();
+            }} />
+        </label>
+      {/if}
       <button disabled={!selected} onclick={setSelectedAsDefault} title={$t.editor.setDefault} aria-label={$t.editor.setDefault}>
         <Bookmark size={14} />{$t.editor.setDefault}
       </button>
@@ -2675,6 +2726,7 @@
   .prop-bar input[type="range"] { width: 90px; padding: 0; }
   .prop-bar input[type="color"] { width: 34px; height: 30px; padding: 2px; }
   .prop-bar .num { min-width: 22px; color: var(--text); }
+  .prop-bar .step-num { width: 64px; }
   .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 2px solid var(--border); }
   .swatch.paper { border-radius: 5px; }
   .swatch.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }

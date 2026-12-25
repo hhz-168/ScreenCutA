@@ -133,6 +133,8 @@ export const en: Messages = {
     tornImage: "Torn edge",
     tornTop: "Top", tornBottom: "Bottom", tornLeft: "Left", tornRight: "Right",
     blockSize: "Mosaic block size",
+    stepStart: "Start value",
+    stepValue: "Number",
     tabDelete: "Delete this screenshot and its annotations",
     tabsEmpty: "No screenshot tabs yet — take a capture first.",
     autosaved: "Annotations auto-saved",

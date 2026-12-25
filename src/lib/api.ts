@@ -40,6 +40,7 @@ export interface ToolDefault {
   blockSize: number;
   arrowHead: boolean;
   tornSides: { top: boolean; right: boolean; bottom: boolean; left: boolean };
+  stepStart: number;
 }
 
 export interface Settings {

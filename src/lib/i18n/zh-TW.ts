@@ -131,6 +131,8 @@ export const zhTW = {
     tornImage: "手撕邊",
     tornTop: "上", tornBottom: "下", tornLeft: "左", tornRight: "右",
     blockSize: "馬賽克格大小",
+    stepStart: "起始值",
+    stepValue: "號碼",
     tabDelete: "刪除此截圖與標註",
     tabsEmpty: "尚無截圖分頁，先截一張圖。",
     autosaved: "標註已自動儲存",

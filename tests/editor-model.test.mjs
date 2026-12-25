@@ -12,7 +12,7 @@ import {
   scrollAxisGeometry, clampScrollPos, wheelDeltaPx,
   createGroup, ungroup, leaveGroup, normalizeGroups, expandSelectionToGroups, groupMembers,
   scaleAnnotations, moveSelectionLayer, cloneForPaste, isLocked, isVisible,
-  selectedGroupIds,
+  selectedGroupIds, sanitizeStepValue, preparePastePackage, sanitizePastePackage,
 } from "../src/lib/editor-model.ts";
 
 const base = { id: "a", color: "#e11d48", strokeWidth: 4, opacity: 1 };
@@ -534,7 +534,7 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   assert.deepEqual(DEFAULT_TOOL_DEFAULTS.rect, {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
-    tornSides: { top: true, right: true, bottom: true, left: true },
+    tornSides: { top: true, right: true, bottom: true, left: true }, stepStart: 1,
   });
   // 各工具預設為獨立物件
   assert.notEqual(DEFAULT_TOOL_DEFAULTS.rect, DEFAULT_TOOL_DEFAULTS.pen);
@@ -1014,4 +1014,37 @@ test("匯出圖檔路徑: 副檔名決定 PNG/JPG, 無/不支援副檔名補 .pn
     { path: "/tmp/a.gif.png", format: "png" });
   assert.deepEqual(resolveExportImagePath("/tmp/dir.with.dot/a"),
     { path: "/tmp/dir.with.dot/a.png", format: "png" });
+});
+
+test("步驟起始值: sanitizeStepValue 範圍與工具預設持久化", () => {
+  assert.equal(sanitizeStepValue(0), 0);
+  assert.equal(sanitizeStepValue(1), 1);
+  assert.equal(sanitizeStepValue(-5), 0);
+  assert.equal(sanitizeStepValue(10000), 9999);
+  assert.equal(sanitizeStepValue(2.6), 3);
+  assert.equal(sanitizeStepValue("3", 7), 7);
+  assert.equal(sanitizeStepValue(NaN, 7), 7);
+  const merged = sanitizeToolDefaults({ step: { stepStart: 0 }, rect: { stepStart: 12345 } });
+  assert.equal(merged.step.stepStart, 0);
+  assert.equal(merged.rect.stepStart, 9999);
+  assert.equal(sanitizeToolDefaults({ step: { stepStart: "x" } }).step.stepStart, 1);
+  // 重複編號允許：nextStepValue 只作開分頁預設推導
+  const dup = [1, 2, 3, 1].map((v, i) => ({ ...base, id: `s${i}`, kind: "step", x: i, y: 0, radius: 18, value: v, fontSize: 19 }));
+  assert.equal(nextStepValue(dup), 4);
+});
+
+test("複製貼上群組: 步驟數字原值保留（含重複與 0）不重新編號", () => {
+  const mkStep = (id, v, x) => ({ ...base, id, kind: "step", x, y: 0, radius: 18, value: v, fontSize: 19, visible: true, locked: false });
+  const rect = { ...base, id: "r", kind: "rect", x: 0, y: 40, width: 10, height: 10, filled: false, visible: true, locked: false };
+  const members = [mkStep("a", 1, 0), mkStep("b", 2, 40), mkStep("c", 1, 80), mkStep("d", 0, 120), rect];
+  const g = createGroup(members, [], members.map((m) => m.id), "步驟群組");
+  const pkg = preparePastePackage(g.annotations, g.groups, "貼上群組");
+  assert.deepEqual(pkg.annotations.filter((a) => a.kind === "step").map((a) => a.value), [1, 2, 1, 0]);
+  const sanitized = sanitizePastePackage(g.annotations, g.groups);
+  assert.deepEqual(sanitized.annotations.filter((a) => a.kind === "step").map((a) => a.value), [1, 2, 1, 0]);
+  const cloned = cloneForPaste(g.annotations, g.groups, g.annotations);
+  assert.deepEqual(cloned.annotations.filter((a) => a.kind === "step").map((a) => a.value), [1, 2, 1, 0]);
+  // 專案檔往返也不改號
+  const round = parseProject(serializeProject({ annotations: g.annotations, groups: g.groups }));
+  assert.deepEqual(round.annotations.filter((a) => a.kind === "step").map((a) => a.value), [1, 2, 1, 0]);
 });
