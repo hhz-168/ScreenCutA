@@ -1,5 +1,8 @@
 //! ffmpeg 偵測與呼叫。ScreenCutA 不打包 ffmpeg（授權見 README）：
-//! 依序找 設定指定路徑 → 執行檔旁的 ffmpeg/ 子目錄或同目錄 → 系統 PATH。
+//! 依序找 設定指定路徑 → 執行檔旁的 ffmpeg/ 子目錄或同目錄 →
+//! 執行檔上層目錄（最多 4 層）的 ffmpeg/ 子目錄 → 系統 PATH。
+//! 上層查找涵蓋開發佈局（exe 在 src-tauri/target/release/、ffmpeg/ 在專案根），
+//! 只認 ffmpeg/ 子目錄且以 exe 位置為錨，不查 cwd（避免 binary planting）。
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,16 @@ pub fn validate_configured_ffmpeg(configured: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// exe 上層目錄的 ffmpeg/ 候選（近到遠，最多 4 層）。
+fn ancestor_ffmpeg_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    exe_dir
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .map(|a| a.join("ffmpeg").join(exe_name("ffmpeg")))
+        .collect()
+}
+
 fn candidates(configured: &str) -> Vec<PathBuf> {
     let mut list = Vec::new();
     if !configured.trim().is_empty() && looks_like_ffmpeg(Path::new(configured.trim())) {
@@ -60,6 +73,7 @@ fn candidates(configured: &str) -> Vec<PathBuf> {
         if let Some(dir) = exe.parent() {
             list.push(dir.join("ffmpeg").join(exe_name("ffmpeg")));
             list.push(dir.join(exe_name("ffmpeg")));
+            list.extend(ancestor_ffmpeg_candidates(dir));
             // macOS .app：exe 在 Contents/MacOS/，也找 Contents/Resources 與 .app 同層
             #[cfg(target_os = "macos")]
             {
@@ -333,6 +347,17 @@ mod tests {
         assert!(looks_like_ffmpeg(Path::new("/opt/ffmpeg-7.1")));
         assert!(!looks_like_ffmpeg(Path::new("/tmp/evil.exe")));
         assert!(!looks_like_ffmpeg(Path::new("/tmp/notffmpeg")));
+    }
+
+    #[test]
+    fn ancestor_candidates_reach_project_root() {
+        // 開發佈局：exe 在 <root>/src-tauri/target/release/，ffmpeg/ 在 <root>/
+        let exe_dir = Path::new("/proj/src-tauri/target/release");
+        let cands = ancestor_ffmpeg_candidates(exe_dir);
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[2], Path::new("/proj").join("ffmpeg").join(exe_name("ffmpeg")));
+        // 只認 ffmpeg/ 子目錄，不產出裸 ffmpeg 候選
+        assert!(cands.iter().all(|c| c.parent().unwrap().file_name().unwrap() == "ffmpeg"));
     }
 
     #[test]

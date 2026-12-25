@@ -28,6 +28,8 @@
     THEME_SWATCHES, resolveTheme, sanitizeTheme, type ThemeId,
   } from "$lib/theme";
   import LazyThumb from "$lib/components/LazyThumb.svelte";
+  // 品牌 logo：與 app icon 同源（src-tauri/icons/icon-source.png 母圖的 256 版）
+  import logoUrl from "$lib/assets/logo.png";
   import VideoTrim from "$lib/components/VideoTrim.svelte";
   import {
     Camera,
@@ -809,7 +811,7 @@
     style="width:{sidebarCollapsed ? SIDEBAR_COLLAPSED_W : sidebarWidth}px"
   >
     <div class="brand">
-      <div class="brand-icon" title="{$t.appName} — {$t.tagline}"><Crop size={20} /></div>
+      <img class="brand-icon" src={logoUrl} alt={$t.appName} title="{$t.appName} — {$t.tagline}" />
       {#if !sidebarCollapsed}
         <div class="brand-text">
           <div class="brand-name">{$t.appName}</div>
@@ -1262,7 +1264,7 @@
         </div>
       </div>
       <div class="card" style="margin-top:16px">
-        <p style="margin:0 0 6px"><strong>ScreenCutA</strong> · {$t.settings.version} {version}</p>
+        <p style="margin:0 0 6px"><img class="about-logo" src={logoUrl} alt="" /><strong>ScreenCutA</strong> · {$t.settings.version} {version}</p>
         <p class="muted small" style="margin:0;line-height:1.6">{$t.settings.about}</p>
       </div>
     {/if}
@@ -1342,10 +1344,9 @@
   .brand-icon {
     width: 38px; height: 38px; flex-shrink: 0;
     border-radius: 10px;
-    background: var(--accent);
-    color: #fff;
-    display: flex; align-items: center; justify-content: center;
+    display: block;
   }
+  .about-logo { width: 28px; height: 28px; border-radius: 7px; vertical-align: -8px; margin-right: 8px; }
   .brand-text { flex: 1; min-width: 0; }
   .brand-name, .brand-tagline {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

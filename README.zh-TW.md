@@ -30,7 +30,7 @@
 
 錄製與剪輯使用 **ffmpeg**，ScreenCutA **不打包** ffmpeg。ffmpeg 依 build 不同為 LGPL/GPL 授權；為保持 MIT 散布乾淨，由使用者自行安裝（見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)）：
 
-- **Windows**：執行 `scripts/download-ffmpeg.ps1`，從 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 下載 pin 住版本的 LGPL build 到專案/app 旁的 `ffmpeg/` 目錄，並以 pin 住的 SHA-256 驗證。ScreenCutA 會依序偵測執行檔旁的 `ffmpeg/` 與系統 `PATH`。LGPL build 無 libx264，會自動改用內含的 libopenh264；若你的 ffmpeg 有 libx264 會優先使用。
+- **Windows**：執行 `scripts/download-ffmpeg.ps1`，從 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 下載 pin 住版本的 LGPL build 到專案/app 旁的 `ffmpeg/` 目錄，並以 pin 住的 SHA-256 驗證。ScreenCutA 會依序偵測執行檔旁（或上層目錄，如從 `src-tauri/target/release/` 執行時的專案根目錄）的 `ffmpeg/` 與系統 `PATH`。LGPL build 無 libx264，會自動改用內含的 libopenh264；若你的 ffmpeg 有 libx264 會優先使用。
 - **Linux**：`sudo apt install ffmpeg`（.deb 已宣告相依），或 `scripts/download-ffmpeg.sh`（pin 住的 BtbN LGPL build，支援 x86_64/arm64，SHA-256 驗證）。
 - **macOS**：`brew install ffmpeg`（原生 Apple Silicon build）。注意：GUI app 不繼承 shell 的 `PATH`，若 ScreenCutA 沒自動找到，請在 ScreenCutA 設定把 ffmpeg 路徑指到 `/opt/homebrew/bin/ffmpeg`（Apple Silicon）或 `/usr/local/bin/ffmpeg`（Intel）。或者執行 `scripts/download-ffmpeg.sh`，從 evermeet.cx 下載 pin 住的靜態 build 到 `ffmpeg/`（只有 x86_64，Apple Silicon 上以 Rosetta 2 執行，且為 GPL build，見腳本開頭說明）。
 
