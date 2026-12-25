@@ -4,6 +4,7 @@ mod ocr;
 mod ffmpeg;
 mod record;
 mod settings;
+mod transparency;
 mod util;
 
 use std::path::{Path, PathBuf};
@@ -393,6 +394,7 @@ fn start_region_select_impl(app: &AppHandle, mode: &str, delay_secs: u64) -> Res
         .inner_size(logical_w, logical_h)
         .build()
         .map_err(|e| format!("無法建立選取視窗：{e}"))?;
+    transparency::apply_macos_clear_window(&overlay);
     let _ = overlay.set_position(LogicalPosition::new(logical_x, logical_y));
     let _ = overlay.set_size(LogicalSize::new(logical_w, logical_h));
     let _ = overlay.set_focus();
@@ -666,32 +668,105 @@ fn verify_no_protect() -> bool {
 /// 兩者 content_protected：Windows WDA_EXCLUDEFROMCAPTURE、macOS
 /// NSWindowSharingNone，擷取時不入鏡（Linux 無標準做法，靠邊框畫在
 /// 區域外側、控制條置底降低入鏡）。
-fn ensure_rec_windows(app: &AppHandle, geom: &MonitorGeom) -> Result<(), String> {
-    // 邊框 overlay：全螢幕透明、click-through
-    match app.get_webview_window("recframe") {
-        Some(win) => {
-            let _ = win.set_position(LogicalPosition::new(geom.x, geom.y));
-            let _ = win.set_size(LogicalSize::new(geom.width, geom.height));
-            let _ = win.show();
+/// 錄製邊框視窗 labels：正常模式單一全螢幕透明 recframe；
+/// Linux 無 compositor 降級為四條不透明細邊框 recframe-t/b/l/r。
+const RECFRAME_LABELS: [&str; 5] = [
+    "recframe",
+    "recframe-t",
+    "recframe-b",
+    "recframe-l",
+    "recframe-r",
+];
+
+fn close_rec_frame_windows(app: &AppHandle) {
+    for label in RECFRAME_LABELS {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
         }
-        None => {
-            let win = WebviewWindowBuilder::new(app, "recframe", WebviewUrl::App("recframe".into()))
-                .title("ScreenCutA Record Frame")
-                .decorations(false)
-                .transparent(true)
-                .background_color(Color(0, 0, 0, 0))
-                .no_redirection_bitmap(true)
-                .shadow(false)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .focused(false)
-                .content_protected(!verify_no_protect())
-                .position(geom.x, geom.y)
-                .inner_size(geom.width, geom.height)
-                .build()
-                .map_err(|e| format!("無法建立錄製邊框視窗：{e}"))?;
-            let _ = win.set_ignore_cursor_events(true);
+    }
+}
+
+fn ensure_rec_windows(
+    app: &AppHandle,
+    geom: &MonitorGeom,
+    region: Option<&LogicalRectSer>,
+) -> Result<(), String> {
+    // Linux 無 compositor：透明視窗會變黑底，改降級模式（見 transparency.rs）
+    let degraded = !transparency::transparent_windows_ok();
+    if degraded {
+        // 邊框：四條不透明細邊（區域外側/螢幕內緣），click-through
+        if let Some(win) = app.get_webview_window("recframe") {
+            let _ = win.close();
+        }
+        let edges = transparency::frame_edges(
+            geom.x,
+            geom.y,
+            geom.width,
+            geom.height,
+            region.map(|r| (r.x, r.y, r.width, r.height)),
+        );
+        for (label, edge) in RECFRAME_LABELS[1..].iter().zip(edges.iter()) {
+            match app.get_webview_window(label) {
+                Some(win) => {
+                    let _ = win.set_position(LogicalPosition::new(edge.x, edge.y));
+                    let _ = win.set_size(LogicalSize::new(edge.width, edge.height));
+                    let _ = win.show();
+                }
+                None => {
+                    let win =
+                        WebviewWindowBuilder::new(app, *label, WebviewUrl::App("recframe".into()))
+                            .title("ScreenCutA Record Frame")
+                            .decorations(false)
+                            .transparent(false)
+                            .background_color(Color(229, 57, 53, 255))
+                            .shadow(false)
+                            .always_on_top(true)
+                            .skip_taskbar(true)
+                            .resizable(false)
+                            .focused(false)
+                            .content_protected(!verify_no_protect())
+                            .position(edge.x, edge.y)
+                            .inner_size(edge.width, edge.height)
+                            .build()
+                            .map_err(|e| format!("無法建立錄製邊框視窗：{e}"))?;
+                    let _ = win.set_ignore_cursor_events(true);
+                }
+            }
+        }
+    } else {
+        // 邊框 overlay：全螢幕透明、click-through
+        for label in &RECFRAME_LABELS[1..] {
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.close();
+            }
+        }
+        match app.get_webview_window("recframe") {
+            Some(win) => {
+                let _ = win.set_position(LogicalPosition::new(geom.x, geom.y));
+                let _ = win.set_size(LogicalSize::new(geom.width, geom.height));
+                let _ = win.show();
+            }
+            None => {
+                let win =
+                    WebviewWindowBuilder::new(app, "recframe", WebviewUrl::App("recframe".into()))
+                        .title("ScreenCutA Record Frame")
+                        .decorations(false)
+                        .transparent(true)
+                        .background_color(Color(0, 0, 0, 0))
+                        .no_redirection_bitmap(true)
+                        .shadow(false)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .resizable(false)
+                        .focused(false)
+                        .content_protected(!verify_no_protect())
+                        .position(geom.x, geom.y)
+                        .inner_size(geom.width, geom.height)
+                        .build()
+                        .map_err(|e| format!("無法建立錄製邊框視窗：{e}"))?;
+                transparency::apply_macos_clear_window(&win);
+                let _ = win.set_ignore_cursor_events(true);
+            }
         }
     }
     let (bx, by) = bar_position(geom, RECBAR_H);
@@ -703,32 +778,40 @@ fn ensure_rec_windows(app: &AppHandle, geom: &MonitorGeom) -> Result<(), String>
             let _ = win.set_focus();
         }
         None => {
-            WebviewWindowBuilder::new(app, "recbar", WebviewUrl::App("recbar".into()))
-                .title("ScreenCutA Record")
-                .decorations(false)
-                .transparent(true)
-                .background_color(Color(0, 0, 0, 0))
-                .no_redirection_bitmap(true)
-                .shadow(false)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .content_protected(!verify_no_protect())
-                .position(bx, by)
-                .inner_size(RECBAR_W, RECBAR_H)
-                .build()
-                .map_err(|e| format!("無法建立錄製控制條：{e}"))?;
+            // 降級時控制條不透明底（深色），避免黑底/透明失效
+            let win =
+                WebviewWindowBuilder::new(app, "recbar", WebviewUrl::App("recbar".into()))
+                    .title("ScreenCutA Record")
+                    .decorations(false)
+                    .transparent(!degraded)
+                    .background_color(if degraded {
+                        Color(24, 27, 34, 255)
+                    } else {
+                        Color(0, 0, 0, 0)
+                    })
+                    .no_redirection_bitmap(true)
+                    .shadow(false)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .content_protected(!verify_no_protect())
+                    .position(bx, by)
+                    .inner_size(RECBAR_W, RECBAR_H)
+                    .build()
+                    .map_err(|e| format!("無法建立錄製控制條：{e}"))?;
+            if !degraded {
+                transparency::apply_macos_clear_window(&win);
+            }
         }
     }
     Ok(())
 }
 
 fn close_rec_windows(app: &AppHandle) {
-    for label in ["recbar", "recframe"] {
-        if let Some(win) = app.get_webview_window(label) {
-            let _ = win.close();
-        }
+    if let Some(win) = app.get_webview_window("recbar") {
+        let _ = win.close();
     }
+    close_rec_frame_windows(app);
 }
 
 fn prepare_recording(
@@ -747,7 +830,7 @@ fn prepare_recording(
     let s = settings::load(app);
     hide_main(app);
     std::thread::sleep(Duration::from_millis(200));
-    if let Err(e) = ensure_rec_windows(app, &geom) {
+    if let Err(e) = ensure_rec_windows(app, &geom, region_logical.as_ref()) {
         show_main(app);
         return Err(e);
     }
@@ -848,9 +931,7 @@ fn finish_recording(app: &AppHandle) -> Result<String, String> {
             session.preview_path = Some(path.clone());
             session.monitor.clone()
         };
-        if let Some(win) = app.get_webview_window("recframe") {
-            let _ = win.close();
-        }
+        close_rec_frame_windows(app);
         if let Some(win) = app.get_webview_window("recbar") {
             let (bx, by) = bar_position(&geom, PREVIEW_H);
             let _ = win.set_size(LogicalSize::new(RECBAR_W, PREVIEW_H));
@@ -1453,7 +1534,7 @@ fn get_record_session(
     window: WebviewWindow,
     app: AppHandle,
 ) -> Result<Option<RecordSessionInfo>, String> {
-    if !matches!(window.label(), "main" | "recbar" | "recframe") {
+    if !matches!(window.label(), "main" | "recbar") && !RECFRAME_LABELS.contains(&window.label()) {
         return Err("此操作只能由主視窗或錄製視窗執行".into());
     }
     Ok(session_info(&app))
@@ -1744,43 +1825,69 @@ fn derived_output(input: &str, suffix: &str, ext: &str) -> PathBuf {
     candidate
 }
 
+/// 剪輯一期匯出 MP4：保留段清單 + 預設（original/720p/480p）。
+/// 單段原畫質自動 stream copy；刪段拼接/縮放 re-encode（filter_complex）。
 #[tauri::command]
-async fn trim_video(
+async fn export_segments(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
-    start_secs: f64,
-    end_secs: f64,
-    reencode: bool,
+    segments: Vec<util::Segment>,
+    preset: String,
 ) -> Result<String, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        util::validate_time_range(start_secs, end_secs, None)?;
         let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
         let ffmpeg_path = require_ffmpeg(&app)?;
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
-        if info.duration_secs > 0.0 && start_secs >= info.duration_secs {
-            return Err(format!(
-                "起點 {start_secs:.1} 秒超出影片長度 {:.1} 秒",
-                info.duration_secs
-            ));
-        }
-        let end_secs = if info.duration_secs > 0.0 {
-            end_secs.min(info.duration_secs)
-        } else {
-            end_secs
-        };
-        util::validate_time_range(start_secs, end_secs, None)?;
+        let segments = util::validate_segments(&segments, info.duration_secs)?;
         let encoder = ffmpeg::encoder_for(&ffmpeg_path);
-        let output = derived_output(&input.to_string_lossy(), "trim", "mp4");
+        let suffix = if segments.len() > 1 { "edited" } else { "trim" };
+        let output = derived_output(&input.to_string_lossy(), suffix, "mp4");
         ffmpeg::ensure_output_differs(&input, &output)?;
-        let args = util::trim_args(
+        let args = util::export_segments_args(
             &input.to_string_lossy(),
             &output.to_string_lossy(),
-            start_secs,
-            end_secs,
-            reencode,
+            &segments,
+            &preset,
+            info.has_audio,
             encoder,
+        )?;
+        ffmpeg::run(&ffmpeg_path, &args)?;
+        grant_asset_file(&app, &output);
+        Ok(output.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 剪輯一期匯出 GIF：保留段拼接後 palette 兩段式（總長上限 60 秒）。
+#[tauri::command]
+async fn export_gif_segments(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    segments: Vec<util::Segment>,
+    width: u32,
+    fps: u32,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
+        let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        let segments = util::validate_segments(&segments, info.duration_secs)?;
+        if util::segments_total_secs(&segments) > 60.0 {
+            return Err("GIF 總長度超過上限 60 秒".into());
+        }
+        let output = derived_output(&input.to_string_lossy(), "clip", "gif");
+        ffmpeg::ensure_output_differs(&input, &output)?;
+        let args = util::gif_segments_args(
+            &input.to_string_lossy(),
+            &output.to_string_lossy(),
+            &segments,
+            width,
+            fps,
         );
         ffmpeg::run(&ffmpeg_path, &args)?;
         grant_asset_file(&app, &output);
@@ -1790,42 +1897,89 @@ async fn trim_video(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineAssets {
+    /// 縮圖軌檔案路徑（等間隔，依時間序）
+    thumbs: Vec<String>,
+    /// 音訊波形峰值 0..1（無音軌為空）
+    peaks: Vec<f32>,
+    has_audio: bool,
+}
+
+/// 時間軸素材：縮圖軌 + 音訊波形（背景 spawn_blocking 產生，
+/// 快取於 app cache/timeline/<key>/，key=路徑+mtime+size+張數，
+/// 同歷史縮圖快取機制：檔案變更自動失效）。快取命中直接回傳。
 #[tauri::command]
-async fn export_gif(
+async fn timeline_assets(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
-    start_secs: f64,
-    end_secs: f64,
-    width: u32,
-    fps: u32,
-) -> Result<String, String> {
+    thumb_count: u32,
+) -> Result<TimelineAssets, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        // GIF 時長上限 60 秒
-        util::validate_time_range(start_secs, end_secs, Some(60.0))?;
         let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
         let ffmpeg_path = require_ffmpeg(&app)?;
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
-        if info.duration_secs > 0.0 && start_secs >= info.duration_secs {
-            return Err(format!(
-                "起點 {start_secs:.1} 秒超出影片長度 {:.1} 秒",
-                info.duration_secs
-            ));
-        }
-        let output = derived_output(&input.to_string_lossy(), "clip", "gif");
-        ffmpeg::ensure_output_differs(&input, &output)?;
-        let args = util::gif_args(
-            &input.to_string_lossy(),
-            &output.to_string_lossy(),
-            start_secs,
-            end_secs,
-            width,
-            fps,
+        let count = util::clamp_thumb_count(thumb_count);
+        let metadata = std::fs::metadata(&input).ok();
+        let modified_ms = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+        let key = format!(
+            "{}-{count}",
+            thumb_cache_key(&input, modified_ms, size_bytes)
         );
-        ffmpeg::run(&ffmpeg_path, &args)?;
-        grant_asset_file(&app, &output);
-        Ok(output.to_string_lossy().into_owned())
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| e.to_string())?
+            .join("timeline")
+            .join(&key);
+        let peaks_file = dir.join("peaks.json");
+        let cached_thumbs: Vec<PathBuf> = (1..=count)
+            .map(|i| dir.join(format!("thumb-{i:03}.jpg")))
+            .filter(|f| f.is_file())
+            .collect();
+        let cached_peaks: Option<Vec<f32>> = std::fs::read_to_string(&peaks_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let (thumbs, peaks) = if !cached_thumbs.is_empty() && cached_peaks.is_some() {
+            (cached_thumbs, cached_peaks.unwrap())
+        } else {
+            let thumbs = ffmpeg::extract_timeline_thumbs(
+                &ffmpeg_path,
+                &input,
+                &dir,
+                count,
+                info.duration_secs,
+            )?;
+            let peaks = if info.has_audio {
+                ffmpeg::extract_waveform_peaks(&ffmpeg_path, &input, info.duration_secs, 800)
+            } else {
+                Vec::new()
+            };
+            if let Ok(text) = serde_json::to_string(&peaks) {
+                let _ = std::fs::write(&peaks_file, text);
+            }
+            (thumbs, peaks)
+        };
+        for thumb in &thumbs {
+            grant_asset_file(&app, thumb);
+        }
+        Ok(TimelineAssets {
+            thumbs: thumbs
+                .iter()
+                .map(|t| t.to_string_lossy().into_owned())
+                .collect(),
+            peaks,
+            has_audio: info.has_audio,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2838,9 +2992,7 @@ pub fn run() {
                             .map(|s| s.phase.clone());
                         if phase.as_deref() != Some("recording") {
                             *lock(&app.state::<AppState>().record_session) = None;
-                            if let Some(win) = app.get_webview_window("recframe") {
-                                let _ = win.close();
-                            }
+                            close_rec_frame_windows(app);
                             show_main(app);
                         }
                     }
@@ -2877,8 +3029,9 @@ pub fn run() {
             record_preview_close,
             ffmpeg_status,
             probe_video,
-            trim_video,
-            export_gif,
+            export_segments,
+            export_gif_segments,
+            timeline_assets,
             extract_frame,
             save_image_bytes,
             save_image_bytes_to,

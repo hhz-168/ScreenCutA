@@ -306,6 +306,29 @@ pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub codec: Option<String>,
+    /// 是否有音軌（剪輯拼接 filter 分支、波形顯示用）
+    pub has_audio: bool,
+    /// 影格率（r_frame_rate 解析；未知 0，前端逐幀步進 fallback 30）
+    pub fps: f64,
+    /// 整檔位元率 bps（format.bit_rate；未知 0，匯出大小估計用）
+    pub bitrate_bps: u64,
+    pub file_size_bytes: u64,
+}
+
+/// "30000/1001" 形式影格率 → f64；異常回 0。
+pub fn parse_frame_rate(s: &str) -> f64 {
+    let mut parts = s.split('/');
+    let num: f64 = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    let den: f64 = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(1.0);
+    if den <= 0.0 || num <= 0.0 || !num.is_finite() || !den.is_finite() {
+        return 0.0;
+    }
+    let fps = num / den;
+    if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
+        fps
+    } else {
+        0.0
+    }
 }
 
 pub fn probe(ffmpeg: &PathBuf, path: &str) -> Result<VideoInfo, String> {
@@ -342,12 +365,159 @@ pub fn probe(ffmpeg: &PathBuf, path: &str) -> Result<VideoInfo, String> {
         })
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let has_audio = json["streams"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .any(|s| s["codec_type"].as_str() == Some("audio"))
+        })
+        .unwrap_or(false);
+    let fps = stream["r_frame_rate"]
+        .as_str()
+        .map(parse_frame_rate)
+        .filter(|f| *f > 0.0)
+        .or_else(|| stream["avg_frame_rate"].as_str().map(parse_frame_rate))
+        .unwrap_or(0.0);
+    let bitrate_bps = json["format"]["bit_rate"]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let file_size_bytes = json["format"]["size"]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| std::fs::metadata(path).map(|m| m.len()).ok())
+        .unwrap_or(0);
     Ok(VideoInfo {
         duration_secs: duration,
         width: stream["width"].as_u64().unwrap_or(0) as u32,
         height: stream["height"].as_u64().unwrap_or(0) as u32,
         codec: stream["codec_name"].as_str().map(|s| s.to_string()),
+        has_audio,
+        fps,
+        bitrate_bps,
+        file_size_bytes,
     })
+}
+
+/// 執行 ffmpeg 並擷取 stdout 位元組（波形 PCM 用），上限 cap bytes，
+/// 超過即截斷（峰值計算不受影響太多，避免長影片吃爆記憶體）。
+pub fn run_capture_stdout(
+    ffmpeg: &PathBuf,
+    args: &[String],
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = util::hidden_command(ffmpeg)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
+    let mut buf = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let mut chunk = [0u8; 65536];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let take = n.min(cap - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    // 超過 cap 仍繼續讀完，避免 ffmpeg 寫管線阻塞
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() || !buf.is_empty() {
+        Ok(buf)
+    } else {
+        Err("ffmpeg 擷取音訊失敗".into())
+    }
+}
+
+/// 時間軸縮圖軌：等間隔抽 count 張 160px 寬 JPEG 到 dir/thumb-%03d.jpg。
+/// 回傳實際產生的檔案路徑（依序）。duration 未知時用 fps=1 抽前 count 張。
+pub fn extract_timeline_thumbs(
+    ffmpeg: &PathBuf,
+    input: &Path,
+    dir: &Path,
+    count: u32,
+    duration_secs: f64,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let count = util::clamp_thumb_count(count);
+    // fps filter 間隔：duration/count 秒一張；首張在 t≈0
+    let fps_expr = if duration_secs > 0.0 && duration_secs.is_finite() {
+        format!("fps={:.6}", count as f64 / duration_secs)
+    } else {
+        "fps=1".to_string()
+    };
+    let pattern = dir.join("thumb-%03d.jpg");
+    let args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-vf".into(),
+        format!("{fps_expr},scale=160:-2"),
+        "-frames:v".into(),
+        count.to_string(),
+        "-q:v".into(),
+        "5".into(),
+        pattern.to_string_lossy().into_owned(),
+    ];
+    run(ffmpeg, &args)?;
+    let mut out = Vec::new();
+    for i in 1..=count {
+        let f = dir.join(format!("thumb-{i:03}.jpg"));
+        if f.is_file() {
+            out.push(f);
+        }
+    }
+    if out.is_empty() {
+        return Err("時間軸縮圖產生失敗".into());
+    }
+    Ok(out)
+}
+
+/// 音訊波形峰值：ffmpeg 解碼音軌為單聲道 f32le PCM（降採樣封頂），
+/// 算 buckets 個峰值。無音軌/失敗回空 Vec（前端不畫波形，不報錯擋剪輯）。
+pub fn extract_waveform_peaks(
+    ffmpeg: &PathBuf,
+    input: &Path,
+    duration_secs: f64,
+    buckets: usize,
+) -> Vec<f32> {
+    let rate = util::waveform_sample_rate(duration_secs);
+    let args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        rate.to_string(),
+        "-f".into(),
+        "f32le".into(),
+        "-".into(),
+    ];
+    // cap：約 200 萬樣本 * 4 bytes + 餘裕
+    match run_capture_stdout(ffmpeg, &args, 12 * 1024 * 1024) {
+        Ok(bytes) => util::peaks_from_pcm_f32le(&bytes, buckets),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -403,4 +573,13 @@ mod tests {
         assert!(ensure_output_differs(&input, &dir.join("./a.mp4")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn frame_rate_parse() {
+        assert!((parse_frame_rate("30000/1001") - 29.97).abs() < 0.01);
+        assert_eq!(parse_frame_rate("30/1"), 30.0);
+        assert_eq!(parse_frame_rate("0/0"), 0.0);
+        assert_eq!(parse_frame_rate("garbage"), 0.0);
+        assert_eq!(parse_frame_rate(""), 0.0);
+    }
+
 }

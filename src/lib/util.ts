@@ -184,3 +184,189 @@ export function shouldHandleEvent(
   }
   return true;
 }
+
+// ---------- 剪輯一期：保留段（segments）模型 ----------
+
+/**
+ * 二期標註燒錄預留：每段可掛 overlay（文字/箭頭/馬賽克等，時間相對段起點）。
+ * 一期不實作編輯與燒錄，僅保留結構讓二期不需改資料模型。
+ */
+export interface SegmentOverlay {
+  id: string;
+  kind: "text" | "arrow" | "rect" | "mosaic";
+  /** 相對段起點的秒數 */
+  atSecs: number;
+  durationSecs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  text?: string;
+  color?: string;
+}
+
+/** 一段保留區間（秒）。segments 依時間排序、不重疊；空隙 = 已刪除部分。 */
+export interface Segment {
+  id: string;
+  start: number;
+  end: number;
+  overlays: SegmentOverlay[];
+}
+
+export const MIN_SEGMENT_SECS = 0.05;
+export const MAX_SEGMENTS = 64;
+
+let segmentSeq = 0;
+export function newSegmentId(): string {
+  segmentSeq += 1;
+  return `seg-${Date.now().toString(36)}-${segmentSeq}`;
+}
+
+export function makeSegment(start: number, end: number): Segment {
+  return { id: newSegmentId(), start, end, overlays: [] };
+}
+
+/** 保留段總長（匯出後時長）。 */
+export function keptDuration(segments: Segment[]): number {
+  return segments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
+}
+
+/** 時間點落在哪一段（start<=t<end；t==最後段 end 算最後段）。不在保留段回 null。 */
+export function segmentAt(segments: Segment[], t: number): Segment | null {
+  for (const s of segments) {
+    if (t >= s.start && t < s.end) return s;
+  }
+  const last = segments[segments.length - 1];
+  if (last && Math.abs(t - last.end) < 1e-9) return last;
+  return null;
+}
+
+/**
+ * 播放跳段：t 在保留段內回 t；在刪除空隙回下一段起點；
+ * 超過最後段 end 回 null（播放結束/循環由呼叫端決定）。
+ */
+export function nextKeptTime(segments: Segment[], t: number): number | null {
+  for (const s of segments) {
+    if (t < s.start) return s.start;
+    if (t < s.end) return t;
+  }
+  return null;
+}
+
+/**
+ * 在時間點 t 切割：t 嚴格落在某段內部（距兩端 > MIN）才切成兩段，
+ * 回傳新清單；切不了（在空隙/太靠近邊界/段數上限）回 null。
+ */
+export function splitSegmentAt(segments: Segment[], t: number): Segment[] | null {
+  if (segments.length >= MAX_SEGMENTS) return null;
+  const idx = segments.findIndex(
+    (s) => t - s.start > MIN_SEGMENT_SECS && s.end - t > MIN_SEGMENT_SECS,
+  );
+  if (idx < 0) return null;
+  const seg = segments[idx];
+  const left: Segment = { ...seg, end: t };
+  const right: Segment = { ...makeSegment(t, seg.end), overlays: [] };
+  return [...segments.slice(0, idx), left, right, ...segments.slice(idx + 1)];
+}
+
+/** 刪除一段（至少保留一段，刪到剩一段回 null）。 */
+export function deleteSegment(segments: Segment[], id: string): Segment[] | null {
+  if (segments.length <= 1) return null;
+  const next = segments.filter((s) => s.id !== id);
+  return next.length === segments.length ? null : next;
+}
+
+/**
+ * 調整選區起訖（雙把手/I/O）：in 點移動第一段起點、out 點移動最後段終點，
+ * 夾在 [0,duration] 且不吃掉整段（保留 MIN_SEGMENT_SECS）。
+ */
+export function setSelectionIn(segments: Segment[], t: number, duration: number): Segment[] {
+  if (segments.length === 0) return segments;
+  const first = segments[0];
+  const start = clamp(t, 0, first.end - MIN_SEGMENT_SECS);
+  const capped = duration > 0 ? Math.min(start, duration) : start;
+  return [{ ...first, start: capped }, ...segments.slice(1)];
+}
+
+export function setSelectionOut(segments: Segment[], t: number, duration: number): Segment[] {
+  if (segments.length === 0) return segments;
+  const last = segments[segments.length - 1];
+  const max = duration > 0 ? duration : Number.MAX_SAFE_INTEGER;
+  const end = clamp(t, last.start + MIN_SEGMENT_SECS, max);
+  return [...segments.slice(0, -1), { ...last, end }];
+}
+
+/** 匯出預設。 */
+export type ExportPreset = "original" | "720p" | "480p";
+export const EXPORT_PRESETS: ExportPreset[] = ["original", "720p", "480p"];
+
+export interface GifPreset {
+  id: string;
+  width: number;
+  fps: number;
+}
+export const GIF_PRESETS: GifPreset[] = [
+  { id: "gif-large", width: 640, fps: 12 },
+  { id: "gif-medium", width: 480, fps: 10 },
+  { id: "gif-small", width: 320, fps: 8 },
+];
+
+/**
+ * 匯出大小估計（bytes，粗估供 UI 顯示）：
+ * - original 單段 copy / 多段 re-encode：以來源位元率（或檔案大小/時長）× 保留時長，
+ *   re-encode 打 0.85 折（crf18 通常略小於來源）。
+ * - 720p/480p：依像素量估目標位元率（720p≈5Mbps、480p≈2.5Mbps，含音訊 160k），
+ *   不超過來源位元率。
+ * - 來源位元率未知時以解析度估（1080p≈10Mbps 線性縮放）。
+ */
+export function estimateExportBytes(opts: {
+  keptSecs: number;
+  preset: ExportPreset;
+  segmentCount: number;
+  sourceBitrateBps: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+}): number {
+  const secs = Math.max(0, opts.keptSecs);
+  if (secs === 0) return 0;
+  const pixels = Math.max(0, opts.width) * Math.max(0, opts.height);
+  const fallbackBps = pixels > 0 ? (pixels / (1920 * 1080)) * 10_000_000 : 5_000_000;
+  const sourceBps = opts.sourceBitrateBps > 0 ? opts.sourceBitrateBps : fallbackBps;
+  const audioBps = opts.hasAudio ? 160_000 : 0;
+  let bps: number;
+  if (opts.preset === "original") {
+    bps = opts.segmentCount <= 1 ? sourceBps : sourceBps * 0.85;
+  } else {
+    const target = (opts.preset === "720p" ? 5_000_000 : 2_500_000) + audioBps;
+    bps = Math.min(target, sourceBps);
+  }
+  return Math.round((bps * secs) / 8);
+}
+
+/** GIF 大小粗估：像素×幀數×每像素約 0.35 bytes（palette GIF 經驗值，僅供參考）。 */
+export function estimateGifBytes(opts: {
+  keptSecs: number;
+  width: number;
+  fps: number;
+  sourceWidth: number;
+  sourceHeight: number;
+}): number {
+  const secs = Math.max(0, opts.keptSecs);
+  if (secs === 0 || opts.sourceWidth <= 0) return 0;
+  const w = Math.min(opts.width, opts.sourceWidth);
+  const h = Math.round((w * opts.sourceHeight) / opts.sourceWidth);
+  return Math.round(w * h * opts.fps * secs * 0.35);
+}
+
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}

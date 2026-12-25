@@ -102,6 +102,22 @@ export interface VideoInfo {
   width: number;
   height: number;
   codec: string | null;
+  hasAudio: boolean;
+  fps: number;
+  bitrateBps: number;
+  fileSizeBytes: number;
+}
+
+/** 剪輯保留段（送後端只讀 start/end；overlays 為二期標註預留） */
+export interface SegmentArg {
+  start: number;
+  end: number;
+}
+
+export interface TimelineAssets {
+  thumbs: string[];
+  peaks: number[];
+  hasAudio: boolean;
 }
 
 export interface HistoryItem {
@@ -183,10 +199,14 @@ export const api = {
   recordingStatus: () => invoke<RecordingStatus>("recording_status"),
   ffmpegStatus: () => invoke<FfmpegStatus>("ffmpeg_status"),
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
-  trimVideo: (path: string, startSecs: number, endSecs: number, reencode: boolean) =>
-    invoke<string>("trim_video", { path, startSecs, endSecs, reencode }),
-  exportGif: (path: string, startSecs: number, endSecs: number, width: number, fps: number) =>
-    invoke<string>("export_gif", { path, startSecs, endSecs, width, fps }),
+  /** 保留段匯出 MP4（preset: original/720p/480p；單段原畫質後端自動快速 copy） */
+  exportSegments: (path: string, segments: SegmentArg[], preset: string) =>
+    invoke<string>("export_segments", { path, segments, preset }),
+  exportGifSegments: (path: string, segments: SegmentArg[], width: number, fps: number) =>
+    invoke<string>("export_gif_segments", { path, segments, width, fps }),
+  /** 時間軸素材：縮圖軌 + 音訊波形峰值（後端快取） */
+  timelineAssets: (path: string, thumbCount: number) =>
+    invoke<TimelineAssets>("timeline_assets", { path, thumbCount }),
   extractFrame: (path: string, atSecs: number) =>
     invoke<CaptureResult>("extract_frame", { path, atSecs }),
   saveImageBytes: (base64: string, suggestedName: string) =>

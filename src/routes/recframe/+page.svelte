@@ -4,8 +4,12 @@
   import { listen } from "@tauri-apps/api/event";
 
   let session = $state<RecordSessionInfo | null>(null);
+  // Linux 無 compositor 降級：本頁被載入四條不透明細邊框視窗（寬或高 ≤6px），
+  // 整面塗紅即邊框，不畫 session 矩形。
+  let isStrip = $state(false);
 
   onMount(() => {
+    isStrip = window.innerWidth <= 6 || window.innerHeight <= 6;
     let cleanup: (() => void) | undefined;
     api.getRecordSession().then((s) => (session = s)).catch(() => {});
     listen<RecordSessionInfo>("record-session", (e) => (session = e.payload)).then(
@@ -36,7 +40,9 @@
   });
 </script>
 
-{#if rect && session}
+{#if isStrip}
+  <div class="strip"></div>
+{:else if rect && session}
   <div
     class={["frame", session.phase]}
     style="left:{rect.left}px;top:{rect.top}px;width:{rect.width}px;height:{rect.height}px"
@@ -49,6 +55,11 @@
     margin: 0;
     background: transparent !important;
     overflow: hidden;
+  }
+  .strip {
+    position: fixed;
+    inset: 0;
+    background: #e53935;
   }
   .frame {
     position: fixed;

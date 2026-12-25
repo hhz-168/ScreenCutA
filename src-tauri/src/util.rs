@@ -441,6 +441,291 @@ pub fn mux_audio_args(video: &str, wav: &str, duration_secs: f64, output: &str) 
     ]
 }
 
+// ---------- 剪輯一期：保留段（segments）模型 ----------
+
+/// 一段保留區間（秒）。二期標註燒錄預留：前端 Segment 帶 overlays 陣列，
+/// 後端一期只讀 start/end（serde 忽略未知欄位），結構可擴充不破壞相容。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+}
+
+pub const MAX_SEGMENTS: usize = 64;
+/// 單段最短長度（秒）：太短的段 concat 容易產出無幀段。
+pub const MIN_SEGMENT_SECS: f64 = 0.05;
+
+/// 驗證保留段清單：非空、≤64、每段合法、依時間排序且不重疊
+/// （相鄰段 end==下一段 start 允許，前端切割即產生這種相鄰段）。
+/// duration>0 時夾 end 到 duration、start 超出 duration 報錯。
+/// 回傳正規化後清單（夾過 duration、丟掉夾完太短的尾段）。
+pub fn validate_segments(
+    segments: &[Segment],
+    duration: f64,
+) -> Result<Vec<Segment>, String> {
+    if segments.is_empty() {
+        return Err("沒有可匯出的保留段".into());
+    }
+    if segments.len() > MAX_SEGMENTS {
+        return Err(format!("保留段太多（上限 {MAX_SEGMENTS} 段）"));
+    }
+    let mut out: Vec<Segment> = Vec::new();
+    for seg in segments {
+        validate_time_range(seg.start, seg.end, None)?;
+        if seg.end - seg.start < MIN_SEGMENT_SECS {
+            return Err("有保留段太短（至少 0.05 秒）".into());
+        }
+        if let Some(prev) = out.last() {
+            if seg.start < prev.end - 1e-9 {
+                return Err("保留段必須依時間排序且不可重疊".into());
+            }
+        }
+        let mut seg = *seg;
+        if duration > 0.0 {
+            if seg.start >= duration {
+                return Err(format!(
+                    "保留段起點 {:.1} 秒超出影片長度 {:.1} 秒",
+                    seg.start, duration
+                ));
+            }
+            seg.end = seg.end.min(duration);
+            if seg.end - seg.start < MIN_SEGMENT_SECS {
+                continue;
+            }
+        }
+        out.push(seg);
+    }
+    if out.is_empty() {
+        return Err("沒有可匯出的保留段".into());
+    }
+    Ok(out)
+}
+
+pub fn segments_total_secs(segments: &[Segment]) -> f64 {
+    segments.iter().map(|s| (s.end - s.start).max(0.0)).sum()
+}
+
+/// 匯出預設 → 最大高度（None=原畫質不縮放，只修奇數邊）。
+pub fn preset_max_height(preset: &str) -> Result<Option<u32>, String> {
+    match preset {
+        "original" => Ok(None),
+        "720p" => Ok(Some(720)),
+        "480p" => Ok(Some(480)),
+        _ => Err(format!("未知的匯出預設：{preset}")),
+    }
+}
+
+/// 單段 + 原畫質 → 可 stream copy（快速、切點對齊 keyframe）；
+/// 刪段拼接或縮放一律 re-encode。UI 不暴露 copy 選項，自動決定。
+pub fn segments_use_copy(segments: &[Segment], preset: &str) -> bool {
+    segments.len() == 1 && preset == "original"
+}
+
+fn scale_filter(max_height: Option<u32>) -> String {
+    match max_height {
+        // 只縮不放大、寬高皆偶數（H.264 yuv420p 要求）；filtergraph 內逗號需跳脫
+        Some(h) => format!(
+            "scale=w='trunc(iw*min(1\\,{h}/ih)/2)*2':h='trunc(min({h}\\,ih)/2)*2':flags=lanczos"
+        ),
+        None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+    }
+}
+
+/// 多段拼接 filter_complex：每段 trim+setpts（VFR 時間戳正規化：
+/// settb=AVTB 統一時基供 concat）、音訊 atrim+asetpts+aresample 同步，
+/// concat=n:v=1:a=1（無音軌時 a=0 分支）。輸出標籤 [vout]/[aout]。
+pub fn segments_filter(
+    segments: &[Segment],
+    has_audio: bool,
+    max_height: Option<u32>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut concat_inputs = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        parts.push(format!(
+            "[0:v:0]trim=start={}:end={},setpts=PTS-STARTPTS,settb=AVTB,{}[v{i}]",
+            secs(seg.start),
+            secs(seg.end),
+            scale_filter(max_height)
+        ));
+        concat_inputs.push_str(&format!("[v{i}]"));
+        if has_audio {
+            parts.push(format!(
+                "[0:a:0]atrim=start={}:end={},asetpts=PTS-STARTPTS,aresample=48000[a{i}]",
+                secs(seg.start),
+                secs(seg.end)
+            ));
+            concat_inputs.push_str(&format!("[a{i}]"));
+        }
+    }
+    if has_audio {
+        parts.push(format!(
+            "{concat_inputs}concat=n={}:v=1:a=1[vout][aout]",
+            segments.len()
+        ));
+    } else {
+        parts.push(format!(
+            "{concat_inputs}concat=n={}:v=1:a=0[vout]",
+            segments.len()
+        ));
+    }
+    parts.join(";")
+}
+
+/// 編碼器品質參數（可指定 libopenh264 位元率；預設版見 encoder_quality_args）。
+pub fn encoder_quality_args_br(encoder: &str, crf: u32, bitrate: &str) -> Vec<String> {
+    match encoder {
+        "libopenh264" => vec!["-b:v".into(), bitrate.into()],
+        _ => encoder_quality_args(encoder, crf),
+    }
+}
+
+/// 保留段匯出 MP4 參數。copy 路徑沿用 trim_args（單段原畫質）；
+/// 否則 filter_complex 拼接 re-encode（crf/位元率依預設）。
+pub fn export_segments_args(
+    input: &str,
+    output: &str,
+    segments: &[Segment],
+    preset: &str,
+    has_audio: bool,
+    encoder: &str,
+) -> Result<Vec<String>, String> {
+    let max_height = preset_max_height(preset)?;
+    if segments_use_copy(segments, preset) {
+        return Ok(trim_args(
+            input,
+            output,
+            segments[0].start,
+            segments[0].end,
+            false,
+            encoder,
+        ));
+    }
+    let (crf, bitrate) = match preset {
+        "720p" => (20, "5M"),
+        "480p" => (22, "2.5M"),
+        _ => (18, "10M"),
+    };
+    let mut args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
+        "-i".into(),
+        input.into(),
+        "-filter_complex".into(),
+        segments_filter(segments, has_audio, max_height),
+        "-map".into(),
+        "[vout]".into(),
+    ];
+    if has_audio {
+        args.extend(["-map".into(), "[aout]".into()]);
+    }
+    args.extend(["-c:v".into(), encoder.into()]);
+    args.extend(encoder_quality_args_br(encoder, crf, bitrate));
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    if has_audio {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-ar".into(),
+            "48000".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+    args.extend(["-movflags".into(), "+faststart".into(), output.into()]);
+    Ok(args)
+}
+
+/// 保留段匯出 GIF 參數：先 trim+concat 拼接（無音訊），再 palette 兩段式。
+pub fn gif_segments_args(
+    input: &str,
+    output: &str,
+    segments: &[Segment],
+    width: u32,
+    fps: u32,
+) -> Vec<String> {
+    let width = even_down(width.clamp(80, 1920));
+    let fps = fps.clamp(1, 30);
+    let mut parts: Vec<String> = Vec::new();
+    let mut concat_inputs = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        parts.push(format!(
+            "[0:v:0]trim=start={}:end={},setpts=PTS-STARTPTS,settb=AVTB[v{i}]",
+            secs(seg.start),
+            secs(seg.end)
+        ));
+        concat_inputs.push_str(&format!("[v{i}]"));
+    }
+    parts.push(format!(
+        "{concat_inputs}concat=n={}:v=1:a=0,fps={fps},scale={width}:-2:flags=lanczos,split[s0][s1]",
+        segments.len()
+    ));
+    parts.push("[s0]palettegen[p]".into());
+    parts.push("[s1][p]paletteuse[vout]".into());
+    vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
+        "-i".into(),
+        input.into(),
+        "-filter_complex".into(),
+        parts.join(";"),
+        "-map".into(),
+        "[vout]".into(),
+        "-loop".into(),
+        "0".into(),
+        output.into(),
+    ]
+}
+
+/// PCM f32le 位元組 → 波形峰值桶（每桶 max |sample|，0..1）。
+/// 尾端不足 4 bytes 的殘段忽略；空輸入回空。
+pub fn peaks_from_pcm_f32le(bytes: &[u8], buckets: usize) -> Vec<f32> {
+    let samples = bytes.len() / 4;
+    if samples == 0 || buckets == 0 {
+        return Vec::new();
+    }
+    let mut peaks = vec![0.0f32; buckets];
+    for i in 0..samples {
+        let v = f32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+        if !v.is_finite() {
+            continue;
+        }
+        let b = (i * buckets / samples).min(buckets - 1);
+        let a = v.abs().min(1.0);
+        if a > peaks[b] {
+            peaks[b] = a;
+        }
+    }
+    peaks
+}
+
+/// 波形抽樣率：總樣本數封頂約 200 萬（長影片降採樣，峰值仍可辨），
+/// 上限 8000Hz、下限 100Hz。duration 未知（≤0）用 8000。
+pub fn waveform_sample_rate(duration_secs: f64) -> u32 {
+    if !(duration_secs > 0.0) || !duration_secs.is_finite() {
+        return 8000;
+    }
+    let rate = (2_000_000.0 / duration_secs).floor();
+    rate.clamp(100.0, 8000.0) as u32
+}
+
+/// 時間軸縮圖張數夾制（前端依寬度給，後端再夾一次）。
+pub fn clamp_thumb_count(n: u32) -> u32 {
+    n.clamp(8, 60)
+}
+
 /// 從 `ffmpeg -encoders` 輸出挑可用的 H.264 編碼器：
 /// libx264（GPL build）> libopenh264（LGPL build 內含）> mpeg4（內建）。
 pub fn pick_encoder(encoders_output: &str) -> &'static str {
@@ -682,4 +967,85 @@ mod tests {
         assert!(!RecorderPhase::Starting.can_start());
         assert!(RecorderPhase::Stopping.is_busy());
     }
+    #[test]
+    fn segments_validation() {
+        let ok = validate_segments(
+            &[Segment { start: 0.0, end: 2.0 }, Segment { start: 4.0, end: 6.0 }],
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(segments_total_secs(&ok), 4.0);
+        // 相鄰段（切割產生）允許
+        assert!(validate_segments(
+            &[Segment { start: 0.0, end: 3.0 }, Segment { start: 3.0, end: 6.0 }],
+            10.0
+        )
+        .is_ok());
+        // 重疊/亂序/空/太短擋下
+        assert!(validate_segments(
+            &[Segment { start: 0.0, end: 4.0 }, Segment { start: 3.0, end: 6.0 }],
+            10.0
+        )
+        .is_err());
+        assert!(validate_segments(&[], 10.0).is_err());
+        assert!(validate_segments(&[Segment { start: 1.0, end: 1.01 }], 10.0).is_err());
+        // end 超出 duration 夾回；start 超出報錯
+        let clamped = validate_segments(&[Segment { start: 8.0, end: 99.0 }], 10.0).unwrap();
+        assert_eq!(clamped[0].end, 10.0);
+        assert!(validate_segments(&[Segment { start: 11.0, end: 12.0 }], 10.0).is_err());
+    }
+
+    #[test]
+    fn segments_filter_audio_and_silent() {
+        let segs = [
+            Segment { start: 0.0, end: 2.0 },
+            Segment { start: 4.0, end: 6.5 },
+        ];
+        let f = segments_filter(&segs, true, Some(720));
+        assert!(f.contains("trim=start=0.000:end=2.000"));
+        assert!(f.contains("atrim=start=4.000:end=6.500"));
+        assert!(f.contains("asetpts=PTS-STARTPTS"));
+        assert!(f.contains("concat=n=2:v=1:a=1[vout][aout]"));
+        assert!(f.contains("min(720\\,ih)"));
+        let silent = segments_filter(&segs, false, None);
+        assert!(!silent.contains("atrim"));
+        assert!(silent.contains("concat=n=2:v=1:a=0[vout]"));
+    }
+
+    #[test]
+    fn export_segments_copy_only_single_original() {
+        let one = [Segment { start: 1.0, end: 4.0 }];
+        assert!(segments_use_copy(&one, "original"));
+        assert!(!segments_use_copy(&one, "720p"));
+        let copy = export_segments_args("in.mp4", "out.mp4", &one, "original", true, "libx264")
+            .unwrap();
+        assert!(copy.windows(2).any(|w| w == ["-c", "copy"]));
+        let scaled =
+            export_segments_args("in.mp4", "out.mp4", &one, "720p", false, "libx264").unwrap();
+        assert!(scaled.iter().any(|a| a.contains("concat=n=1:v=1:a=0")));
+        assert!(scaled.contains(&"-an".to_string()));
+        assert!(export_segments_args("in.mp4", "out.mp4", &one, "4k", true, "libx264").is_err());
+    }
+
+    #[test]
+    fn gif_segments_and_peaks() {
+        let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 3.0, end: 4.0 }];
+        let args = gif_segments_args("in.mp4", "out.gif", &segs, 640, 12);
+        let filter = args.iter().find(|a| a.contains("palettegen")).unwrap();
+        assert!(filter.contains("concat=n=2:v=1:a=0"));
+        assert!(filter.contains("fps=12,scale=640:-2"));
+        // PCM 峰值：4 樣本 2 桶
+        let mut bytes = Vec::new();
+        for v in [0.1f32, -0.9, 0.3, 0.2] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(peaks_from_pcm_f32le(&bytes, 2), vec![0.9, 0.3]);
+        assert!(peaks_from_pcm_f32le(&[], 10).is_empty());
+        assert_eq!(waveform_sample_rate(10.0), 8000);
+        assert_eq!(waveform_sample_rate(3600.0), 555);
+        assert_eq!(clamp_thumb_count(1000), 60);
+        assert_eq!(clamp_thumb_count(1), 8);
+    }
+
 }

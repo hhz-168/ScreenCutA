@@ -17,6 +17,17 @@ import {
   SIDEBAR_MIN_W,
   SIDEBAR_MAX_W,
   SIDEBAR_DEFAULT_W,
+  makeSegment,
+  keptDuration,
+  segmentAt,
+  nextKeptTime,
+  splitSegmentAt,
+  deleteSegment,
+  setSelectionIn,
+  setSelectionOut,
+  estimateExportBytes,
+  estimateGifBytes,
+  fmtBytes,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -140,4 +151,53 @@ test("captureFileName: capture-YYYYMMDD-HHMMSS.png 補零", () => {
     captureFileName(new Date(2027, 0, 2, 23, 59, 58)),
     "capture-20270102-235958.png",
   );
+});
+
+test("segments: 切割/刪段/保留長度", () => {
+  const segs = [makeSegment(0, 10)];
+  const cut = splitSegmentAt(segs, 4);
+  assert.equal(cut.length, 2);
+  assert.deepEqual(cut.map((s) => [s.start, s.end]), [[0, 4], [4, 10]]);
+  assert.equal(splitSegmentAt(segs, 0.01), null); // 太靠邊界
+  assert.equal(splitSegmentAt(segs, 20), null); // 段外
+  const cut2 = splitSegmentAt(cut, 7);
+  assert.equal(cut2.length, 3);
+  const afterDelete = deleteSegment(cut2, cut2[1].id);
+  assert.deepEqual(afterDelete.map((s) => [s.start, s.end]), [[0, 4], [7, 10]]);
+  assert.equal(keptDuration(afterDelete), 7);
+  assert.equal(deleteSegment(segs, segs[0].id), null); // 至少留一段
+});
+
+test("segments: 播放跳段與選區把手", () => {
+  const segs = [makeSegment(1, 4), makeSegment(7, 10)];
+  assert.equal(segmentAt(segs, 2).start, 1);
+  assert.equal(segmentAt(segs, 5), null);
+  assert.equal(nextKeptTime(segs, 0), 1);
+  assert.equal(nextKeptTime(segs, 2), 2);
+  assert.equal(nextKeptTime(segs, 5), 7); // 空隙跳下一段
+  assert.equal(nextKeptTime(segs, 10), null); // 超出結尾
+  const inMoved = setSelectionIn(segs, 2, 10);
+  assert.equal(inMoved[0].start, 2);
+  assert.equal(setSelectionIn(segs, 99, 10)[0].start, 4 - 0.05);
+  const outMoved = setSelectionOut(segs, 8, 10);
+  assert.equal(outMoved[1].end, 8);
+  assert.equal(setSelectionOut(segs, 99, 10)[1].end, 10);
+});
+
+test("estimate: 匯出大小估計與 fmtBytes", () => {
+  const base = { keptSecs: 10, segmentCount: 1, sourceBitrateBps: 8_000_000, width: 1920, height: 1080, hasAudio: true };
+  assert.equal(estimateExportBytes({ ...base, preset: "original" }), 10_000_000);
+  // 多段 re-encode 打折
+  assert.ok(estimateExportBytes({ ...base, preset: "original", segmentCount: 3 }) < 10_000_000);
+  // 720p 目標位元率低於來源
+  const p720 = estimateExportBytes({ ...base, preset: "720p" });
+  assert.ok(p720 < 10_000_000 && p720 > 0);
+  // 來源位元率低時不放大估計
+  const low = estimateExportBytes({ ...base, preset: "720p", sourceBitrateBps: 1_000_000 });
+  assert.equal(low, 1_250_000);
+  assert.equal(estimateExportBytes({ ...base, preset: "480p", keptSecs: 0 }), 0);
+  assert.ok(estimateGifBytes({ keptSecs: 2, width: 640, fps: 12, sourceWidth: 1920, sourceHeight: 1080 }) > 0);
+  assert.equal(fmtBytes(512), "512 B");
+  assert.equal(fmtBytes(1536), "1.5 KB");
+  assert.equal(fmtBytes(10 * 1024 * 1024), "10.0 MB");
 });
