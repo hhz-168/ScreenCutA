@@ -17,6 +17,7 @@ use serde::Serialize;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
+    window::Color,
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
 };
@@ -382,6 +383,9 @@ fn start_region_select_impl(app: &AppHandle, mode: &str, delay_secs: u64) -> Res
         .title("ScreenCutA Region")
         .decorations(false)
         .transparent(true)
+        .background_color(Color(0, 0, 0, 0))
+        .no_redirection_bitmap(true)
+        .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -638,6 +642,26 @@ fn bar_position(geom: &MonitorGeom, height: f64) -> (f64, f64) {
     )
 }
 
+/// 開發/驗證用：debug build 且環境變數 SCREENCUTA_VERIFY_NO_PROTECT=1 時
+/// 不啟用 content_protection，讓自動化截圖能看到 overlay 做像素驗證
+/// （release 編譯移除，行為不受影響）。
+fn verify_no_protect() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("SCREENCUTA_VERIFY_NO_PROTECT")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// 透明視窗三件套（overlay/recframe/recbar 共用）：transparent(true) 之外
+/// 還要 background_color alpha 0 + no_redirection_bitmap(true) + shadow(false)，
+/// 否則 Windows WebView2 透明區域會被填成不透明白（v0.9.0 白畫面根因：
+/// CSS 已透明、window 已 layered，但 redirection bitmap 仍填白）。
 /// 建立/重用錄製邊框 overlay 與浮動控制條。
 /// 兩者 content_protected：Windows WDA_EXCLUDEFROMCAPTURE、macOS
 /// NSWindowSharingNone，擷取時不入鏡（Linux 無標準做法，靠邊框畫在
@@ -655,11 +679,14 @@ fn ensure_rec_windows(app: &AppHandle, geom: &MonitorGeom) -> Result<(), String>
                 .title("ScreenCutA Record Frame")
                 .decorations(false)
                 .transparent(true)
+                .background_color(Color(0, 0, 0, 0))
+                .no_redirection_bitmap(true)
+                .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
                 .focused(false)
-                .content_protected(true)
+                .content_protected(!verify_no_protect())
                 .position(geom.x, geom.y)
                 .inner_size(geom.width, geom.height)
                 .build()
@@ -680,10 +707,13 @@ fn ensure_rec_windows(app: &AppHandle, geom: &MonitorGeom) -> Result<(), String>
                 .title("ScreenCutA Record")
                 .decorations(false)
                 .transparent(true)
+                .background_color(Color(0, 0, 0, 0))
+                .no_redirection_bitmap(true)
+                .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
-                .content_protected(true)
+                .content_protected(!verify_no_protect())
                 .position(bx, by)
                 .inner_size(RECBAR_W, RECBAR_H)
                 .build()

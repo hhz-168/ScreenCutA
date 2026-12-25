@@ -47,7 +47,7 @@
   :global(html),
   :global(body) {
     margin: 0;
-    background: transparent;
+    background: transparent !important;
     overflow: hidden;
   }
   .frame {

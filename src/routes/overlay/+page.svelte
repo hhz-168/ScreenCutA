@@ -152,6 +152,12 @@
 </div>
 
 <style>
+  :global(html),
+  :global(body) {
+    margin: 0;
+    background: transparent !important;
+    overflow: hidden;
+  }
   .overlay {
     position: fixed;
     inset: 0;

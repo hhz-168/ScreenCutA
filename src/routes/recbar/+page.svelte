@@ -296,7 +296,7 @@
   :global(html),
   :global(body) {
     margin: 0;
-    background: transparent;
+    background: transparent !important;
     overflow: hidden;
     font-family: "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif;
   }
