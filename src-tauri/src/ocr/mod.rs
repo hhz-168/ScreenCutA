@@ -4,11 +4,13 @@
 //!   oneocr.dll / oneocr.onemodel / onnxruntime.dll 到 app cache 後載入；
 //!   三檔為 Microsoft 版權軟體，本專案不散布、不進 repo），
 //!   找不到時退 Windows.Media.Ocr 公開 API。
-//! - macOS：二期接 Vision framework，本期回報不支援、前端隱藏入口。
+//! - macOS：Vision framework VNRecognizeTextRequest（accurate、繁中優先）。
 //! - Linux：無系統內建 OCR，不做，前端隱藏入口。
 
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "macos")]
+mod macos_vision;
 
 use base64::Engine;
 use serde::Serialize;
@@ -30,7 +32,7 @@ pub struct OcrLine {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrResult {
-    /// "oneocr" | "media-ocr"
+    /// "oneocr" | "media-ocr" | "vision"
     pub engine: String,
     pub lines: Vec<OcrLine>,
     pub text: String,
@@ -40,7 +42,7 @@ pub struct OcrResult {
 #[serde(rename_all = "camelCase")]
 pub struct OcrCapability {
     pub supported: bool,
-    /// 目前會使用的引擎（"oneocr" | "media-ocr"）；不支援時 null。
+    /// 目前會使用的引擎（"oneocr" | "media-ocr" | "vision"）；不支援時 null。
     pub engine: Option<String>,
     /// 給使用者看的說明（例如缺語言包的引導）；正常時 null。
     pub message: Option<String>,
@@ -97,6 +99,36 @@ pub(crate) fn bbox_from_corners(xs: [f32; 4], ys: [f32; 4]) -> (f64, f64, f64, f
     )
 }
 
+
+/// Vision normalized bbox（原點左下、0..1）轉輸入圖像素座標（左上原點）。
+pub(crate) fn normalized_bbox_to_pixels(
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+    img_w: u32,
+    img_h: u32,
+) -> (f64, f64, f64, f64) {
+    let x = nx.clamp(0.0, 1.0) * img_w as f64;
+    // 左下原點的 ny 是框底邊；左上原點的 y = 圖高 - 框頂邊。
+    let y = (1.0 - (ny + nh).clamp(0.0, 1.0)) * img_h as f64;
+    (
+        x,
+        y,
+        nw.clamp(0.0, 1.0) * img_w as f64,
+        nh.clamp(0.0, 1.0) * img_h as f64,
+    )
+}
+
+/// 從系統支援語言挑辨識語言：繁中→簡中→英文，只留支援的，順序即優先序。
+pub(crate) fn pick_recognition_languages(supported: &[String]) -> Vec<String> {
+    ["zh-Hant", "zh-Hans", "en-US", "en"]
+        .iter()
+        .filter(|want| supported.iter().any(|s| s.eq_ignore_ascii_case(want)))
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn join_lines(lines: &[OcrLine]) -> String {
     lines
         .iter()
@@ -110,7 +142,12 @@ fn capability(app: &AppHandle) -> OcrCapability {
     windows::capability(app)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn capability(_app: &AppHandle) -> OcrCapability {
+    macos_vision::capability()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn capability(_app: &AppHandle) -> OcrCapability {
     OcrCapability {
         supported: false,
@@ -144,7 +181,17 @@ pub async fn ocr_recognize(app: AppHandle, base64_data: String) -> Result<OcrRes
                 lines,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &app;
+            let lines = macos_vision::recognize(&img)?;
+            Ok(OcrResult {
+                engine: "vision".to_string(),
+                text: join_lines(&lines),
+                lines,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (&app, &img);
             Err("此平台尚不支援 OCR".to_string())
@@ -180,6 +227,27 @@ mod tests {
         assert!(out.get_pixel(0, 0)[0] > 250 && out.get_pixel(0, 0)[1] > 120);
         assert!(decode_for_ocr("not-base64!!").is_err());
         assert!(decode_for_ocr(&"A".repeat(MAX_BASE64_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn normalized_bbox_flips_y_axis() {
+        // 框在圖左上：normalized 原點左下，ny=0.8 高 0.1 -> 像素 y=10（100 高）
+        let (x, y, w, h) = normalized_bbox_to_pixels(0.1, 0.8, 0.5, 0.1, 200, 100);
+        assert!((x - 20.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9);
+        assert!((w - 100.0).abs() < 1e-9 && (h - 10.0).abs() < 1e-9);
+        // 框在圖左下：ny=0 -> y=90
+        let (_, y, _, _) = normalized_bbox_to_pixels(0.0, 0.0, 1.0, 0.1, 200, 100);
+        assert_eq!(y, 90.0);
+        // 超界 clamp
+        let (x, y, w, h) = normalized_bbox_to_pixels(-0.5, 1.2, 2.0, 0.5, 200, 100);
+        assert_eq!((x, y, w, h), (0.0, 0.0, 200.0, 50.0));
+    }
+
+    #[test]
+    fn pick_languages_traditional_first() {
+        let supported = vec!["en-US".into(), "zh-Hans".into(), "ja-JP".into(), "zh-Hant".into()];
+        assert_eq!(pick_recognition_languages(&supported), vec!["zh-Hant", "zh-Hans", "en-US"]);
+        assert!(pick_recognition_languages(&["ja-JP".into()]).is_empty());
     }
 
     #[test]

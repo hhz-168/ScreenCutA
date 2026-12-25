@@ -41,7 +41,7 @@
 | 平台 | 引擎 | 說明 |
 | --- | --- | --- |
 | Windows | OneOCR 為主、Windows.Media.Ocr 備援 | 見下 |
-| macOS | 規劃中（Vision framework，二期） | 目前隱藏 OCR 入口 |
+| macOS | Vision framework（`VNRecognizeTextRequest`，accurate） | 系統內建、離線；支援時繁中優先 |
 | Linux | 不支援 | 無系統內建 OCR，隱藏 OCR 入口 |
 
 **Windows 管道與授權**：優先使用 Windows 11 Snipping Tool「文字動作」同款 OneOCR 引擎。`oneocr.dll` / `oneocr.onemodel` / `onnxruntime.dll` 三檔為 **Microsoft 版權軟體，ScreenCutA 不打包、不散布**（repo 與安裝包皆不含）；執行時偵測使用者自己已安裝的 Snipping Tool，將三檔複製到 app cache 目錄（`oneocr/` 子目錄，約 109MB）後載入——因為 WindowsApps 目錄不能直接載 DLL。清除方式：關閉 ScreenCutA 後刪除 app cache 下的 `oneocr/` 目錄即可，下次 OCR 會重新複製。找不到 Snipping Tool（Windows 10 或未安裝）時自動退公開的 **Windows.Media.Ocr** API；若無可用語言包，請到「設定 → 時間與語言 → 語言與地區」為繁體中文安裝 OCR（文字辨識）選用功能。

@@ -42,7 +42,7 @@ The editor toolbar **OCR** button recognizes all text; **Region OCR** recognizes
 | Platform | Engine | Notes |
 | --- | --- | --- |
 | Windows | OneOCR primary, Windows.Media.Ocr fallback | See below |
-| macOS | Planned (Vision framework, phase 2) | OCR entry hidden for now |
+| macOS | Vision framework (`VNRecognizeTextRequest`, accurate) | Built-in, offline; Traditional Chinese preferred when supported |
 | Linux | Not supported | No built-in system OCR; entry hidden |
 
 **Windows pipeline & licensing**: ScreenCutA prefers the OneOCR engine used by Windows 11 Snipping Tool's Text Actions. The three files `oneocr.dll` / `oneocr.onemodel` / `onnxruntime.dll` are **Microsoft copyrighted software and are not bundled or redistributed** (neither in this repo nor in installers). At runtime ScreenCutA detects the user's own installed Snipping Tool and copies the three files into the app cache (`oneocr/` subfolder, ~109 MB) before loading them, because DLLs cannot be loaded directly from the WindowsApps directory. To clear: quit ScreenCutA and delete the `oneocr/` folder in the app cache; it will be re-copied on next OCR use. If Snipping Tool is unavailable (Windows 10 or not installed), it falls back to the public **Windows.Media.Ocr** API; if no language pack is available, install the OCR optional feature for your language under Settings → Time & language → Language & region.
