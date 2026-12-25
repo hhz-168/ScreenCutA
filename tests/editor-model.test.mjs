@@ -963,3 +963,55 @@ test("cut 擷取 SVG: 尺寸=框選邊界, 框外裁切 viewBox, 隱藏物件不
   assert.equal(beyond.width, 500);
   assert.ok(!beyond.svg.includes('fill="#ffffff"'));
 });
+
+import { groupLabelPosition, resolveExportImagePath } from "../src/lib/editor-model.ts";
+
+test("群組標籤: 框在視野內貼左上外側, top 負數 clamp 貼上緣框內側", () => {
+  const pan = { x: 0, y: 0 };
+  // 框 top=100: 標籤在框上方 (y=100-24), 不 clamp
+  assert.deepEqual(
+    groupLabelPosition({ x: 50, y: 100, width: 200, height: 150 }, pan, 1, 800, 600),
+    { x: 50, y: 76, visible: true, clamped: false });
+  // 框 top=-80 (負數): 標籤翻到框內側貼視野上緣, 仍可見可拖
+  const neg = groupLabelPosition({ x: 50, y: -80, width: 200, height: 300 }, pan, 1, 800, 600);
+  assert.equal(neg.visible, true);
+  assert.equal(neg.clamped, true);
+  assert.equal(neg.y, 4);
+  assert.equal(neg.x, 50);
+  // left 出界: 貼左緣
+  const left = groupLabelPosition({ x: -120, y: 100, width: 300, height: 150 }, pan, 1, 800, 600);
+  assert.equal(left.visible, true);
+  assert.equal(left.x, 4);
+  // 捲動後框頂剛出界 (pan 把框推到 y=-10): 標籤貼上緣不被裁
+  const scrolled = groupLabelPosition(
+    { x: 50, y: 100, width: 200, height: 400 }, { x: 0, y: -110 }, 1, 800, 600);
+  assert.equal(scrolled.visible, true);
+  assert.equal(scrolled.y, 4);
+  // 框完全在視野外: 隱藏不亂飄
+  assert.equal(
+    groupLabelPosition({ x: 50, y: -500, width: 200, height: 200 }, pan, 1, 800, 600).visible,
+    false);
+  assert.equal(
+    groupLabelPosition({ x: 900, y: 100, width: 200, height: 200 }, pan, 1, 800, 600).visible,
+    false);
+  // 縮放後座標換算: scale 2, 框 (10,-30) 螢幕 top=-60 → clamp
+  const zoomed = groupLabelPosition({ x: 10, y: -30, width: 100, height: 200 }, pan, 2, 800, 600);
+  assert.equal(zoomed.visible, true);
+  assert.equal(zoomed.y, 4);
+  assert.equal(zoomed.x, 20);
+});
+
+test("匯出圖檔路徑: 副檔名決定 PNG/JPG, 無/不支援副檔名補 .png", () => {
+  assert.deepEqual(resolveExportImagePath("C:\\out\\a.png"),
+    { path: "C:\\out\\a.png", format: "png" });
+  assert.deepEqual(resolveExportImagePath("/tmp/a.JPG"),
+    { path: "/tmp/a.JPG", format: "jpg" });
+  assert.deepEqual(resolveExportImagePath("/tmp/a.jpeg"),
+    { path: "/tmp/a.jpeg", format: "jpg" });
+  assert.deepEqual(resolveExportImagePath("/tmp/a"),
+    { path: "/tmp/a.png", format: "png" });
+  assert.deepEqual(resolveExportImagePath("/tmp/a.gif"),
+    { path: "/tmp/a.gif.png", format: "png" });
+  assert.deepEqual(resolveExportImagePath("/tmp/dir.with.dot/a"),
+    { path: "/tmp/dir.with.dot/a.png", format: "png" });
+});

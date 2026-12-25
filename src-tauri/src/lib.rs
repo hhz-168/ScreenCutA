@@ -1233,19 +1233,7 @@ async fn save_image_bytes(
 ) -> Result<String, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if base64_data.len() as u64 > MAX_IMAGE_BYTES * 4 / 3 + 1024 {
-            return Err("圖片資料太大（上限 64MB）".into());
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&base64_data)
-            .map_err(|e| format!("圖片資料解碼失敗：{e}"))?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err("圖片資料太大（上限 64MB）".into());
-        }
-        // 驗證真的是圖片且像素不過大
-        let img = image::load_from_memory(&bytes)
-            .map_err(|_| "圖片資料格式不正確".to_string())?;
-        check_pixel_cap(img.width(), img.height())?;
+        let bytes = decode_image_bytes(&base64_data)?;
         let dir = settings::load(&app).screenshot_dir;
         let name = util::sanitize_file_name(&suggested_name);
         if !util::extension_allowed(Path::new(&name), &["png", "jpg", "jpeg", "webp"]) {
@@ -1255,6 +1243,71 @@ async fn save_image_bytes(
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         grant_asset_file(&app, &path);
         Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 解碼前端傳來的圖片 base64 並驗證：大小上限、真的是圖片、像素上限。
+fn decode_image_bytes(base64_data: &str) -> Result<Vec<u8>, String> {
+    if base64_data.len() as u64 > MAX_IMAGE_BYTES * 4 / 3 + 1024 {
+        return Err("圖片資料太大（上限 64MB）".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_data)
+        .map_err(|e| format!("圖片資料解碼失敗：{e}"))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("圖片資料太大（上限 64MB）".into());
+    }
+    let img = image::load_from_memory(&bytes)
+        .map_err(|_| "圖片資料格式不正確".to_string())?;
+    check_pixel_cap(img.width(), img.height())?;
+    Ok(bytes)
+}
+
+/// 匯出圖檔：副檔名白名單（png/jpg/jpeg）且檔頭 magic 必須與副檔名一致，
+/// 避免把 PNG bytes 寫進 .jpg 之類的不一致檔案。
+fn export_image_format_ok(path: &Path, bytes: &[u8]) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "jpg" | "jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        _ => false,
+    }
+}
+
+/// 匯出圖檔到使用者在存檔視窗選的路徑（PNG/JPG，覆寫由系統存檔視窗確認）。
+/// 路徑安全：只寫副檔名白名單、檔頭與副檔名一致、非敏感目錄、父目錄存在。
+#[tauri::command]
+async fn save_image_bytes_to(
+    app: AppHandle,
+    window: WebviewWindow,
+    base64_data: String,
+    path: String,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = decode_image_bytes(&base64_data)?;
+        let target = PathBuf::from(path.trim());
+        if !export_image_format_ok(&target, &bytes) {
+            return Err("匯出圖檔只支援 PNG / JPG，且副檔名須與格式一致".into());
+        }
+        if is_sensitive_path(&target) {
+            return Err("不能匯出到系統敏感目錄".into());
+        }
+        let parent_ok = target
+            .parent()
+            .map(|p| p.as_os_str().is_empty() || p.is_dir())
+            .unwrap_or(false);
+        if !parent_ok {
+            return Err("匯出目錄不存在".into());
+        }
+        std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+        grant_asset_file(&app, &target);
+        Ok(target.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2108,6 +2161,7 @@ pub fn run() {
             export_gif,
             extract_frame,
             save_image_bytes,
+            save_image_bytes_to,
             save_text_file,
             read_file_base64,
             read_text_file,
@@ -2234,6 +2288,22 @@ mod tests {
         assert_ne!(a, c);
         assert_ne!(a, d);
         assert!(a.starts_with("2x1:"));
+    }
+
+    #[test]
+    fn export_image_format_matches_extension() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+        assert!(export_image_format_ok(Path::new("a.png"), &png));
+        assert!(export_image_format_ok(Path::new("a.JPG"), &jpg));
+        assert!(export_image_format_ok(Path::new("a.jpeg"), &jpg));
+        // 副檔名與檔頭不一致擋下
+        assert!(!export_image_format_ok(Path::new("a.jpg"), &png));
+        assert!(!export_image_format_ok(Path::new("a.png"), &jpg));
+        // 白名單外副檔名擋下
+        assert!(!export_image_format_ok(Path::new("a.gif"), &png));
+        assert!(!export_image_format_ok(Path::new("a.exe"), &png));
+        assert!(!export_image_format_ok(Path::new("noext"), &png));
     }
 
     #[test]

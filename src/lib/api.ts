@@ -135,6 +135,9 @@ export const api = {
     invoke<CaptureResult>("extract_frame", { path, atSecs }),
   saveImageBytes: (base64: string, suggestedName: string) =>
     invoke<string>("save_image_bytes", { base64Data: base64, suggestedName }),
+  /** 匯出圖檔到使用者存檔視窗選的路徑（PNG/JPG，後端驗副檔名與檔頭一致） */
+  saveImageBytesTo: (base64: string, path: string) =>
+    invoke<string>("save_image_bytes_to", { base64Data: base64, path }),
   saveTextFile: (content: string, suggestedName: string) =>
     invoke<string>("save_text_file", { content, suggestedName }),
   readFileBase64: (path: string) => invoke<string>("read_file_base64", { path }),

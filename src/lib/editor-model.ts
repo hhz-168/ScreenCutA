@@ -315,6 +315,71 @@ export function exportBounds(
   return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) };
 }
 
+/** 匯出圖檔格式（存檔視窗副檔名決定）。 */
+export type ExportImageFormat = "png" | "jpg";
+
+/**
+ * 由使用者在存檔視窗選的路徑決定匯出格式並正規化副檔名：
+ * .png → PNG、.jpg/.jpeg → JPG（副檔名保留使用者寫法）；
+ * 無副檔名或不支援的副檔名 → 補 .png。回傳最終路徑與格式，
+ * 保證副檔名與實際編碼一致。
+ */
+export function resolveExportImagePath(
+  chosenPath: string,
+): { path: string; format: ExportImageFormat } {
+  const name = chosenPath.split(/[\\/]/).pop() ?? "";
+  const ext = name.includes(".") ? name.split(".").pop()?.toLowerCase() : undefined;
+  if (ext === "png") return { path: chosenPath, format: "png" };
+  if (ext === "jpg" || ext === "jpeg") return { path: chosenPath, format: "jpg" };
+  return { path: `${chosenPath}.png`, format: "png" };
+}
+
+export interface GroupLabelPos {
+  /** 標籤左上角螢幕座標（px，相對 viewport）。 */
+  x: number;
+  y: number;
+  /** 群組框與視野有交集才顯示；完全在視野外隱藏，不貼邊亂飄。 */
+  visible: boolean;
+  /** 標籤是否被 clamp 進視野（框 top/left 在視野外時貼齊上/左緣）。 */
+  clamped: boolean;
+}
+
+/**
+ * 群組左上標籤位置：平常貼在群組框左上外側（框 top 上方）。
+ * 框 top 在視野上方（文件座標為負或捲動後框頂出界）時標籤會被
+ * viewport 裁掉看不到也拖不到——改 clamp 貼齊視野上緣、落在框內側；
+ * left 出界同理貼齊左緣。框完全在視野外回 visible=false。
+ */
+export function groupLabelPosition(
+  bounds: Bounds,
+  pan: Point,
+  scale: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  labelWidth = 120,
+  labelHeight = 24,
+): GroupLabelPos {
+  const fx = pan.x + bounds.x * scale;
+  const fy = pan.y + bounds.y * scale;
+  const fw = bounds.width * scale;
+  const fh = bounds.height * scale;
+  if (viewportWidth <= 0 || viewportHeight <= 0
+    || fx + fw < 0 || fx > viewportWidth || fy + fh < 0 || fy > viewportHeight) {
+    return { x: 0, y: 0, visible: false, clamped: false };
+  }
+  const margin = 4;
+  const maxX = Math.max(margin, viewportWidth - Math.min(labelWidth, 240) - margin);
+  const x = Math.min(Math.max(fx, margin), maxX);
+  // 預設在框 top 外側上方；上方放不下（top 負數/出界）翻到框內側貼上緣
+  let y = fy - labelHeight;
+  let clamped = x !== fx;
+  if (y < margin) {
+    y = Math.min(Math.max(fy, margin), Math.max(margin, viewportHeight - labelHeight - margin));
+    clamped = true;
+  }
+  return { x, y, visible: true, clamped };
+}
+
 /** 匯出尺寸是否在安全上限內（避免超大聯集邊界爆記憶體）。 */
 export function exportSizeOk(bounds: Bounds): boolean {
   return bounds.width >= 1 && bounds.height >= 1

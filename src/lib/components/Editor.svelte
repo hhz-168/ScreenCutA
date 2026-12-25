@@ -12,6 +12,7 @@
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
     scrollAxisGeometry, clampScrollPos, wheelDeltaPx, type ScrollAxis,
+    groupLabelPosition, resolveExportImagePath,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
@@ -25,14 +26,14 @@
   type CurveAnnotation = Extract<Annotation, { kind: "curve" }>;
   type ElbowAnnotation = Extract<Annotation, { kind: "elbow" }>;
   type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { open, save } from "@tauri-apps/plugin-dialog";
   import {
     setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste, decideCopy,
   } from "$lib/clipboard";
   import {
     Download, Save, ImagePlus, FolderOpen, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
-    Undo2, Redo2, Copy, Maximize, Layers, Eye, EyeOff,
+    Undo2, Redo2, Copy, CopyPlus, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, StickyNote,
     Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon,
     ChevronRight, ChevronDown, Crop,
@@ -84,8 +85,7 @@
   // 無界畫布：第一張截圖只是普通圖片物件，沒有底圖狀態。
   let viewportW = $state(0);
   let viewportH = $state(0);
-  // 匯出選項：範圍（全部內容/僅第一張圖）、邊距、背景（透明/白）
-  let exportScope = $state<NonNullable<ExportOptions["scope"]>>("all");
+  // 匯出選項：範圍一律全部內容（Ken 要求選擇器隱藏）、邊距、背景（透明/白）
   let exportPadding = $state(0);
   let exportBackground = $state<NonNullable<ExportOptions["background"]>>("transparent");
   // clipPath id 需跨 keep-alive 多個 Editor 實例唯一
@@ -571,7 +571,7 @@
       fit();
       void refreshMosaics();
       const launch = await api.getLaunchTarget().catch(() => null);
-      if (!cancelled && (launch as any)?.autoExport) later(() => doExportPng(), 600);
+      if (!cancelled && (launch as any)?.autoExport) later(() => doAutoExport(), 600);
       if (!cancelled && (launch as any)?.verifyCtx) {
         // debug 驗證勾子：開啟文字物件的右鍵選單供截圖檢查
         const target = annotations.find((a) => a.kind === "text") ?? annotations[0];
@@ -1283,16 +1283,31 @@
    * 同時渲染 PNG 寫系統剪貼簿供外部 app 貼圖，並記系統圖片指紋。
    */
   async function copySelected() {
-    if (!selectedList.length) return;
+    await copyPackage(selectedList, {});
+  }
+  /**
+   * 全部複製：全部物件整包（含隱藏物件與群組），跨分頁貼上是可編輯物件，
+   * 與複製選取同一套內部剪貼簿＋系統 PNG＋指紋邏輯；空編輯器停用。
+   */
+  async function copyAll() {
+    if (!loaded || busy || annotations.length === 0) return;
+    await copyPackage(annotations, {
+      padding: exportPadding, background: exportBackground,
+    });
+    onToast($t.editor.copied);
+  }
+  async function copyPackage(items: Annotation[], exportOpts: ExportOptions) {
+    if (!items.length) return;
+    const ids = new Set(items.map((a) => a.id));
     const payload = {
-      annotations: cloneAnnotations(selectedList),
+      annotations: cloneAnnotations(items),
       groups: JSON.parse(JSON.stringify(groups)) as Group[],
     };
     setInternalClipboard({ ...payload, imageFingerprint: null, copiedAt: Date.now() });
     try {
       const current = await refreshMosaics();
-      const selectedNow = current.filter((a) => selectedIds.includes(a.id));
-      const result = buildExportSvg(selectedNow, {}, groups);
+      const itemsNow = current.filter((a) => ids.has(a.id));
+      const result = buildExportSvg(itemsNow, exportOpts, groups);
       if (result && exportSizeOk(result.bounds)) {
         const canvas = await svgToCanvas(result.svg, result.width, result.height);
         const blob = await new Promise<Blob>((resolve, reject) =>
@@ -1636,8 +1651,9 @@
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
         { label: $t.editor.redo, shortcut: "Ctrl+Y", disabled: !canRedo, action: close(redo) },
         "sep",
-        { label: $t.editor.exportPng, disabled: busy, action: close(() => void doExportPng()) },
+        { label: $t.editor.exportImage, disabled: busy, action: close(() => void doExportImage()) },
         { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: busy, action: close(() => void copyUnified()) },
+        { label: $t.editor.copyAll, disabled: busy || !annotations.length, action: close(() => void copyAll()) },
         { label: $t.editor.saveScene, disabled: busy, action: close(() => void doSaveScene()) },
       ];
     }
@@ -1842,11 +1858,12 @@
     refreshDirty();
   }
 
-  async function exportPngBlob(): Promise<Blob> {
+  /** 匯出畫布：範圍一律全部可見內容聯集邊界（Ken 要求，不再有範圍選擇）。 */
+  async function exportCanvas(): Promise<HTMLCanvasElement> {
     if (!loaded) throw new Error($t.editor.notReady);
     const current = await refreshMosaics();
     const result = buildExportSvg(current, {
-      scope: exportScope, padding: exportPadding, background: exportBackground,
+      scope: "all", padding: exportPadding, background: exportBackground,
     }, groups);
     if (!result) throw new Error($t.editor.exportEmpty);
     if (!exportSizeOk(result.bounds)) {
@@ -1854,9 +1871,14 @@
         width: result.width, height: result.height,
       }));
     }
-    const canvas = await svgToCanvas(result.svg, result.width, result.height);
-    return await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png"));
+    return svgToCanvas(result.svg, result.width, result.height);
+  }
+  function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob> {
+    return new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), type, quality));
+  }
+  async function exportPngBlob(): Promise<Blob> {
+    return canvasToBlob(await exportCanvas(), "image/png");
   }
   async function blobToBase64(blob: Blob): Promise<string> {
     const buf = new Uint8Array(await blob.arrayBuffer());
@@ -1866,13 +1888,51 @@
     }
     return btoa(binary);
   }
-  async function doExportPng() {
+  /** debug 驗證勾子（autoExport）：免存檔視窗直接匯出 PNG 到截圖目錄。 */
+  async function doAutoExport() {
     busy = true;
     try {
       const blob = await exportPngBlob();
       const path = await api.saveImageBytes(await blobToBase64(blob), `${baseName}-annotated.png`);
       markSaved();
       onToast(fmt($t.editor.exported, { path }));
+    } catch (e) { onToast(String(e), true); } finally { busy = false; }
+  }
+  /**
+   * 匯出圖檔：原生存檔視窗選位置/檔名，格式由副檔名決定 PNG/JPG。
+   * JPG 無透明：背景選透明時透明處填白（選白色本來就是白底）。
+   * 取消存檔不報錯、不標記已存。
+   */
+  async function doExportImage() {
+    if (!loaded || busy) return;
+    busy = true;
+    try {
+      const canvas = await exportCanvas();
+      const chosen = await save({
+        defaultPath: `${baseName}-annotated.png`,
+        filters: [
+          { name: "PNG", extensions: ["png"] },
+          { name: "JPG", extensions: ["jpg", "jpeg"] },
+        ],
+      });
+      if (!chosen) return; // 使用者取消
+      const { path, format } = resolveExportImagePath(chosen);
+      let blob: Blob;
+      if (format === "jpg") {
+        const flat = document.createElement("canvas");
+        flat.width = canvas.width;
+        flat.height = canvas.height;
+        const ctx = flat.getContext("2d")!;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, flat.width, flat.height);
+        ctx.drawImage(canvas, 0, 0);
+        blob = await canvasToBlob(flat, "image/jpeg", 0.92);
+      } else {
+        blob = await canvasToBlob(canvas, "image/png");
+      }
+      const saved = await api.saveImageBytesTo(await blobToBase64(blob), path);
+      markSaved();
+      onToast(fmt($t.editor.exported, { path: saved }));
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
   /**
@@ -2012,6 +2072,10 @@
       title="{$t.editor.copyHint} (Ctrl+C)" aria-label={$t.editor.copy}>
       <Copy size={16} />{$t.editor.copy}
     </button>
+    <button disabled={!loaded || busy || annotations.length === 0} onclick={() => void copyAll()}
+      title={$t.editor.copyAllHint} aria-label={$t.editor.copyAll}>
+      <CopyPlus size={16} />{$t.editor.copyAll}
+    </button>
     <button disabled={!loaded} onclick={() => void pasteAny()} title="{$t.editor.paste} (Ctrl+V)" aria-label={$t.editor.paste}>
       <ClipboardPaste size={16} />{$t.editor.paste}
     </button>
@@ -2025,12 +2089,6 @@
       </span>
     {/if}
     <span class="spacer"></span>
-    <label class="export-opt">{$t.editor.exportScope}
-      <select bind:value={exportScope} aria-label={$t.editor.exportScope}>
-        <option value="all">{$t.editor.exportScopeAll}</option>
-        <option value="firstImage">{$t.editor.exportScopeFirst}</option>
-      </select>
-    </label>
     <label class="export-opt">{$t.editor.exportPadding}
       <select bind:value={exportPadding} aria-label={$t.editor.exportPadding}>
         <option value={0}>0</option>
@@ -2045,8 +2103,8 @@
         <option value="white">{$t.editor.exportWhite}</option>
       </select>
     </label>
-    <button class="primary" disabled={!loaded || busy} onclick={doExportPng} aria-label={$t.editor.exportPng}>
-      <Download size={16} />{$t.editor.exportPng}
+    <button class="primary" disabled={!loaded || busy} onclick={doExportImage} aria-label={$t.editor.exportImage}>
+      <Download size={16} />{$t.editor.exportImage}
     </button>
     <button disabled={!loaded || busy} onclick={doSaveScene} aria-label={$t.editor.saveScene}>
       <Save size={16} />{$t.editor.saveScene}
@@ -2226,13 +2284,18 @@
             {/if}
           {/if}
           {#each cutMode ? [] : groupFrames as frame (frame.group.id)}
-            <button class={["group-label", frame.active && "active", frame.hidden && "hidden-group", !frame.active && !frame.memberSelected && "idle"]}
-              style="left:{pan.x + frame.bounds.x * scale}px;top:{pan.y + frame.bounds.y * scale}px"
+            {const labelPos = $derived(groupLabelPosition(
+              frame.bounds, pan, scale, viewportW, viewportH,
+              Math.min(240, 44 + (frame.group.name || $t.editor.group).length * 12)))}
+            {#if labelPos.visible}
+            <button class={["group-label", frame.active && "active", frame.hidden && "hidden-group", !frame.active && !frame.memberSelected && "idle", labelPos.clamped && "clamped"]}
+              style="left:{labelPos.x}px;top:{labelPos.y}px"
               title={$t.editor.dragGroup}
               onpointerdown={(e) => onGroupLabelPointerDown(e, frame.group.id)}
               oncontextmenu={(e) => onGroupLabelContextMenu(e, frame.group.id)}>
               <GroupIcon size={12} />{frame.group.name || $t.editor.group}
             </button>
+            {/if}
           {/each}
           {#if editing}
             {const target = $derived(annotations.find((a) => a.id === editing?.id))}
@@ -2573,7 +2636,7 @@
   .rename-input { flex: 1; min-width: 0; padding: 2px 6px; font-size: 12.5px; }
   .rename-btn { border: none; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; }
   .group-label {
-    position: absolute; z-index: 4; transform: translateY(-100%);
+    position: absolute; z-index: 4;
     display: inline-flex; gap: 4px; align-items: center;
     padding: 2px 8px; font-size: 11.5px; line-height: 1.5;
     color: #7c3aed; background: var(--surface);
@@ -2584,6 +2647,9 @@
   .group-label.active { color: #fff; background: #7c3aed; border-style: solid; border-color: #7c3aed; }
   .group-label.idle { opacity: 0.75; }
   .group-label.hidden-group { opacity: 0.4; }
+  /* 標籤被 clamp 貼視野上/左緣（框 top 負數）時落在框內側，四角圓角 */
+  .group-label.clamped { border-radius: 7px; border-bottom: 1.5px dashed #a78bfa; }
+  .group-label.clamped.active { border-bottom-style: solid; border-bottom-color: #7c3aed; }
   .entered-badge {
     display: inline-flex; gap: 4px; align-items: center; padding: 4px 8px;
     background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 12.5px;
