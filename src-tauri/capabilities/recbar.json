@@ -8,7 +8,8 @@
     "recframe-t",
     "recframe-b",
     "recframe-l",
-    "recframe-r"
+    "recframe-r",
+    "magnifier"
   ],
   "permissions": [
     "core:default",

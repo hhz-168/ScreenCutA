@@ -153,6 +153,128 @@ pub struct RecordTarget {
     pub region: Option<util::PhysicalRect>,
     /// 螢幕 scale factor（macOS 換算 CaptureRegion point 用）
     pub scale_factor: f64,
+    /// 螢幕左上角全域實體座標（放大鏡游標換算用）
+    pub monitor_origin: (f64, f64),
+}
+
+/// 放大鏡共享狀態（熱鍵切換、游標位置由 lib poller 更新）。
+/// 錄製執行緒把鏡片合成進幀（取自擷取幀裁切放大，無回授遞迴）；
+/// 預覽鏡片視窗 content_protected 不入鏡，內容由幀裁切餵送。
+pub struct MagnifierShared {
+    pub enabled: AtomicBool,
+    pub zoom: Mutex<f64>,
+    pub diameter: Mutex<u32>,
+    /// 全域實體座標
+    pub cursor: Mutex<(f64, f64)>,
+}
+
+impl Default for MagnifierShared {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            zoom: Mutex::new(2.0),
+            diameter: Mutex::new(240),
+            cursor: Mutex::new((0.0, 0.0)),
+        }
+    }
+}
+
+/// 把放大鏡合成進 RGBA 幀：游標周邊 diameter/zoom 區域放大為
+/// 直徑 diameter 的圓形鏡片（白邊+深色外框+中心點），中心對齊游標。
+/// 來源取自合成前幀，不會遞迴放大鏡片本身。
+pub fn composite_magnifier(
+    frame: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f64,
+    cy: f64,
+    diameter: u32,
+    zoom: f64,
+) {
+    if w == 0 || h == 0 || diameter < 40 || zoom <= 1.0 {
+        return;
+    }
+    let src = frame.to_vec();
+    let r = diameter as f64 / 2.0;
+    let src_r = r / zoom;
+    let x0 = (cx - r).floor() as i64;
+    let y0 = (cy - r).floor() as i64;
+    let x1 = (cx + r).ceil() as i64;
+    let y1 = (cy + r).ceil() as i64;
+    for dy in y0..=y1 {
+        for dx in x0..=x1 {
+            if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
+                continue;
+            }
+            let dist = ((dx as f64 - cx).powi(2) + (dy as f64 - cy).powi(2)).sqrt();
+            if dist > r {
+                continue;
+            }
+            let off = ((dy as usize) * (w as usize) + dx as usize) * 4;
+            if off + 4 > frame.len() {
+                continue;
+            }
+            if dist > r - 3.0 {
+                // 外框深色
+                frame[off..off + 4].copy_from_slice(&[24, 27, 34, 255]);
+            } else if dist > r - 7.0 {
+                // 白邊
+                frame[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                // 放大取樣（bilinear 近似：nearest，教學畫面夠用且快）
+                let sx = (cx + (dx as f64 - cx) / zoom).clamp(0.0, (w - 1) as f64);
+                let sy = (cy + (dy as f64 - cy) / zoom).clamp(0.0, (h - 1) as f64);
+                let soff = ((sy as usize) * (w as usize) + sx as usize) * 4;
+                if soff + 4 <= src.len() {
+                    frame[off..off + 4].copy_from_slice(&src[soff..soff + 4]);
+                    frame[off + 3] = 255;
+                }
+            }
+            // 中心點
+            if dist < 3.0 {
+                frame[off..off + 4].copy_from_slice(&[225, 29, 72, 255]);
+            }
+            let _ = src_r;
+        }
+    }
+}
+
+/// 裁切游標周邊區域編 PNG base64（預覽鏡片餵送）。
+pub fn magnifier_crop_png_base64(
+    frame: &[u8],
+    w: u32,
+    h: u32,
+    cx: f64,
+    cy: f64,
+    diameter: u32,
+    zoom: f64,
+) -> Option<String> {
+    use base64::Engine;
+    let side = ((diameter as f64 / zoom).round() as u32).clamp(20, 800);
+    let x0 = (cx - side as f64 / 2.0).clamp(0.0, w.saturating_sub(side) as f64) as u32;
+    let y0 = (cy - side as f64 / 2.0).clamp(0.0, h.saturating_sub(side) as f64) as u32;
+    let mut img = image::RgbaImage::new(side, side);
+    for dy in 0..side {
+        for dx in 0..side {
+            let off = (((y0 + dy) as usize) * (w as usize) + (x0 + dx) as usize) * 4;
+            if off + 4 <= frame.len() {
+                img.put_pixel(dx, dy, image::Rgba([
+                    frame[off], frame[off + 1], frame[off + 2], 255,
+                ]));
+            }
+        }
+    }
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    image::ImageEncoder::write_image(
+        encoder,
+        img.as_raw(),
+        side,
+        side,
+        image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
 /// 開始錄製。on_error 在 ffmpeg 中途死亡時呼叫一次（訊息字串）。
@@ -162,6 +284,8 @@ pub fn start_recording(
     audio_mode: AudioMode,
     video_dir: &str,
     ffmpeg_configured: &str,
+    magnifier: Arc<MagnifierShared>,
+    on_magnifier_frame: impl Fn(String) + Send + 'static,
     on_tick: impl Fn(f64, bool) + Send + 'static,
     on_error: impl Fn(String) + Send + 'static,
 ) -> Result<RecorderHandle, String> {
@@ -322,6 +446,8 @@ pub fn start_recording(
     let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
+    let magnifier_thread = magnifier.clone();
+    let target_thread = target.clone();
     let stop_thread = stop_flag.clone();
     let pause_thread = pause_flag.clone();
     let finished_thread = finished.clone();
@@ -384,8 +510,41 @@ pub fn start_recording(
                 if due > write_count {
                     dropped += due - write_count;
                 }
+                // 放大鏡：合成進幀（游標全域實體座標 -> 輸出幀座標）
+                let write_frame: Vec<u8>;
+                let frame_bytes: &[u8] = if magnifier_thread.enabled.load(Ordering::SeqCst) {
+                    let (gx, gy) = *lock(&magnifier_thread.cursor);
+                    let zoom = *lock(&magnifier_thread.zoom);
+                    let diameter = *lock(&magnifier_thread.diameter);
+                    let (rx, ry, rw, rh) = match target_thread.region {
+                        Some(r) => (r.x as f64, r.y as f64, r.width as f64, r.height as f64),
+                        None => (0.0, 0.0, full_w as f64, full_h as f64),
+                    };
+                    let cx = (gx - target_thread.monitor_origin.0 - rx)
+                        * layout.out_width as f64 / rw.max(1.0);
+                    let cy = (gy - target_thread.monitor_origin.1 - ry)
+                        * layout.out_height as f64 / rh.max(1.0);
+                    // 預覽鏡片餵送（每 3 幀一次，取合成前裁切）
+                    if frames_written % 3 == 0 {
+                        if let Some(b64) = magnifier_crop_png_base64(
+                            &last_frame, layout.out_width, layout.out_height,
+                            cx, cy, diameter, zoom,
+                        ) {
+                            on_magnifier_frame(b64);
+                        }
+                    }
+                    let mut composed = last_frame.clone();
+                    composite_magnifier(
+                        &mut composed, layout.out_width, layout.out_height,
+                        cx, cy, diameter, zoom,
+                    );
+                    write_frame = composed;
+                    &write_frame
+                } else {
+                    &last_frame
+                };
                 for _ in 0..write_count {
-                    if stdin.write_all(&last_frame).is_err() {
+                    if stdin.write_all(frame_bytes).is_err() {
                         write_error = Some("ffmpeg 已結束，錄製中斷".to_string());
                         break;
                     }
@@ -619,6 +778,25 @@ mod tests {
             fit_frame(&raw, 1, 1, layout(2, 1, None)),
             vec![9, 9, 9, 255, 9, 9, 9, 255]
         );
+    }
+
+    #[test]
+    fn magnifier_composite_magnifies_and_borders() {
+        // 200x200 全黑，中心右側 10px 處一個白點；2x 放大後白點應出現在中心右 20px
+        let (w, h) = (200u32, 200u32);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize { frame[i * 4 + 3] = 255; }
+        let white_off = ((100usize) * 200 + 110) * 4;
+        frame[white_off..white_off + 4].copy_from_slice(&[255, 255, 255, 255]);
+        composite_magnifier(&mut frame, w, h, 100.0, 100.0, 120, 2.0);
+        let px = |x: usize, y: usize| frame[(y * 200 + x) * 4];
+        assert_eq!(px(120, 100), 255, "放大後白點在中心右 20px");
+        assert_eq!(px(100, 100), 225, "中心紅點");
+        // 鏡片邊框（r=60：x=159 距中心 59 深色外框，x=155 距 55 白邊）
+        assert_eq!(px(159, 100), 24);
+        assert_eq!(px(155, 100), 255);
+        // 鏡片外不受影響
+        assert_eq!(px(10, 10), 0);
     }
 
     #[test]

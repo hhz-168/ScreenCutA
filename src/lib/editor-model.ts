@@ -1713,6 +1713,11 @@ function validImageDataUrl(v: unknown): v is string {
   return typeof v === "string" && v.length <= 32_000_000 && IMAGE_DATA_URL.test(v);
 }
 
+/** 單一物件 SVG 片段（剪輯標註層複用，座標為呼叫端文件座標）。 */
+export function annotationSvgFragment(a: Annotation, index = 0): string {
+  return annotationSvg(a, index);
+}
+
 function annotationSvg(a: Annotation, index = 0): string {
   const common = `opacity="${num(a.opacity)}"`;
   switch (a.kind) {

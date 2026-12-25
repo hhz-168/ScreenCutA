@@ -1031,6 +1031,11 @@ function fmtElapsed(s: number): string {
           <span class="muted small">{$t.home.recordDesc}（{audioLabel(settings?.recordAudio)}）· {settings?.recordFps ?? 24} FPS</span>
         </button>
       </div>
+      {#if settings?.hotkeyMagnifier}
+        <p class="muted small" style="margin-top:10px">
+          {$t.home.magnifierHint} <kbd>{settings.hotkeyMagnifier}</kbd>
+        </p>
+      {/if}
     {/if}
 
     <!-- MinorTool 分頁：左側直列歷史縮圖＋每分頁獨立 Editor（開啟過的保留狀態） -->
@@ -1276,7 +1281,31 @@ function fmtElapsed(s: number): string {
           <span>{$t.settings.hotkeyRecord}</span>
           <input bind:value={settings.hotkeyRecord} placeholder="Ctrl+Shift+R" />
         </label>
+        <label class="field">
+          <span>{$t.settings.hotkeyMagnifier}</span>
+          <input bind:value={settings.hotkeyMagnifier} placeholder="Ctrl+Shift+M" />
+        </label>
         <p class="muted small" style="margin:0">{$t.settings.hotkeyHint}</p>
+        <label class="field">
+          <span>{$t.settings.magnifierZoom}</span>
+          <select bind:value={settings.magnifierZoom}>
+            <option value={1.5}>1.5x</option>
+            <option value={2}>2x</option>
+            <option value={2.5}>2.5x</option>
+            <option value={3}>3x</option>
+            <option value={4}>4x</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>{$t.settings.magnifierDiameter}</span>
+          <select bind:value={settings.magnifierDiameter}>
+            <option value={180}>180px</option>
+            <option value={240}>240px</option>
+            <option value={320}>320px</option>
+            <option value={400}>400px</option>
+          </select>
+        </label>
+        <p class="muted small" style="margin:0">{$t.settings.magnifierHint}</p>
         <label class="field">
           <span>{$t.settings.recordFps}</span>
           <select bind:value={settings.recordFps}>

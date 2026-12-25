@@ -13,6 +13,14 @@ pub struct Settings {
     pub hotkey_region: String,
     pub hotkey_fullscreen: String,
     pub hotkey_record: String,
+    /// 放大鏡切換快捷鍵（預設 Ctrl+Shift+M，舊設定缺欄位補預設）。
+    #[serde(default = "default_hotkey_magnifier")]
+    pub hotkey_magnifier: String,
+    /// 放大鏡倍率（1.5–4，預設 2）與鏡片直徑 px（160–400，預設 240）。
+    #[serde(default = "default_magnifier_zoom")]
+    pub magnifier_zoom: f64,
+    #[serde(default = "default_magnifier_diameter")]
+    pub magnifier_diameter: u32,
     pub record_fps: u32,
     /// 錄製音訊來源：none | system | microphone | both（預設 system）。
     /// 舊設定缺欄位時補 system。
@@ -73,6 +81,18 @@ pub fn clamp_sidebar_width(w: u32) -> u32 {
     w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
 }
 
+fn default_hotkey_magnifier() -> String {
+    "Ctrl+Shift+M".into()
+}
+
+fn default_magnifier_zoom() -> f64 {
+    2.0
+}
+
+fn default_magnifier_diameter() -> u32 {
+    240
+}
+
 fn default_true() -> bool {
     true
 }
@@ -121,6 +141,9 @@ impl Default for Settings {
             hotkey_region: "Ctrl+Shift+A".into(),
             hotkey_fullscreen: "Ctrl+Shift+F".into(),
             hotkey_record: "Ctrl+Shift+R".into(),
+            hotkey_magnifier: default_hotkey_magnifier(),
+            magnifier_zoom: default_magnifier_zoom(),
+            magnifier_diameter: default_magnifier_diameter(),
             record_fps: 24,
             record_audio: default_record_audio(),
             record_countdown: true,
@@ -234,6 +257,11 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.after_record = normalize_after_record(&settings.after_record).into();
     settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
+    if !settings.magnifier_zoom.is_finite() {
+        settings.magnifier_zoom = default_magnifier_zoom();
+    }
+    settings.magnifier_zoom = settings.magnifier_zoom.clamp(1.5, 4.0);
+    settings.magnifier_diameter = settings.magnifier_diameter.clamp(160, 400);
     if !settings.tool_defaults.is_object() {
         settings.tool_defaults = default_tool_defaults();
     }

@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { t, fmt } from "$lib/i18n";
-  import { api, type VideoInfo } from "$lib/api";
+  import { api, type VideoInfo, type BurnPayloadArg } from "$lib/api";
+  import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
+  import {
+    remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
+    copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes,
+    MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
+  } from "$lib/video-annotations";
   import {
     fmtTime, clamp, makeSegment, keptDuration, segmentAt, nextKeptTime,
     splitSegmentAt, deleteSegment, setSelectionIn, setSelectionOut,
@@ -12,6 +18,8 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
+    MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
+    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle,
   } from "@lucide/svelte";
 
   let {
@@ -50,7 +58,48 @@
   let timelineLoading = $state(false);
   let tlWidth = $state(0);
   let waveCanvas = $state<HTMLCanvasElement | undefined>(undefined);
-  let undoStack: Segment[][] = [];
+  let undoStack: { segments: Segment[]; anns: VideoAnnotation[] }[] = [];
+  // 標註（v0.11.0）
+  let anns = $state<VideoAnnotation[]>([]);
+  let annTool = $state<AnnTool>("select");
+  let annColor = $state("#e11d48");
+  let annStroke = $state(6);
+  let annFont = $state(48);
+  let selectedAnnId = $state<string | null>(null);
+  let selectedKf = $state<{ annId: string; t: number } | null>(null);
+  let videoBoxW = $state(0);
+  let videoBoxH = $state(0);
+  // 手動拖移錄軌
+  let recordingTrack = $state(false);
+  let trackSamples: TrackSample[] = [];
+  let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
+  let trackRaf = 0;
+  const selectedAnn = $derived(anns.find((a) => a.id === selectedAnnId) ?? null);
+  const annTools: { id: AnnTool; icon: typeof MousePointer2; labelKey: "annSelect" | "annRect" | "annArrow" | "annText" | "annStep" | "annPen" | "annSpotlight" | "annSubtitle" | "annMosaic" | "annBlur" }[] = [
+    { id: "select", icon: MousePointer2, labelKey: "annSelect" },
+    { id: "rect", icon: Square, labelKey: "annRect" },
+    { id: "arrow", icon: ArrowUpRight, labelKey: "annArrow" },
+    { id: "text", icon: Type, labelKey: "annText" },
+    { id: "step", icon: ListOrdered, labelKey: "annStep" },
+    { id: "pen", icon: Pencil, labelKey: "annPen" },
+    { id: "spotlight", icon: Flashlight, labelKey: "annSpotlight" },
+    { id: "subtitle", icon: Captions, labelKey: "annSubtitle" },
+    { id: "mosaic", icon: Grid2x2, labelKey: "annMosaic" },
+    { id: "blur", icon: Droplets, labelKey: "annBlur" },
+  ];
+  const annLanes = $derived(assignLanes(anns));
+  const annLaneCount = $derived(
+    anns.length ? Math.max(...annLanes.values()) + 1 : 0,
+  );
+  // 影片內容矩形（letterbox 內實際畫面，標註層對齊用）
+  const contentRect = $derived.by(() => {
+    if (!info || info.width <= 0 || videoBoxW <= 0 || videoBoxH <= 0) return null;
+    const aspect = info.width / info.height;
+    let w = videoBoxW;
+    let h = w / aspect;
+    if (h > videoBoxH) { h = videoBoxH; w = h * aspect; }
+    return { left: (videoBoxW - w) / 2, top: (videoBoxH - h) / 2, width: w, height: h };
+  });
   let cancelled = false;
   let rafId = 0;
   // duration 競寫：probe（ffprobe）與 <video> metadata 兩來源，以 probe 為準
@@ -66,7 +115,8 @@
   const selOut = $derived(segments[segments.length - 1]?.end ?? duration);
   const frameStep = $derived(info && info.fps > 0 ? 1 / info.fps : 1 / 30);
   const isEdited = $derived(
-    segments.length > 1 ||
+    anns.length > 0 ||
+      segments.length > 1 ||
       (segments.length === 1 &&
         (segments[0].start > 0.001 || (duration > 0 && segments[0].end < duration - 0.001))),
   );
@@ -117,7 +167,8 @@
 
   let exportedSig = $state("");
   const editSig = $derived(
-    JSON.stringify(segments.map((s) => [s.start, s.end])) + preset + gifWidth + gifFps,
+    JSON.stringify(segments.map((s) => [s.start, s.end])) +
+      JSON.stringify(anns) + preset + gifWidth + gifFps,
   );
   const dirty = $derived(!!videoPath && isEdited && editSig !== exportedSig);
   $effect(() => {
@@ -248,15 +299,92 @@
   }
 
   function pushUndo() {
-    undoStack.push(segments.map((s) => ({ ...s, overlays: [...s.overlays] })));
+    undoStack.push({
+      segments: segments.map((s) => ({ ...s, overlays: [...s.overlays] })),
+      anns: JSON.parse(JSON.stringify(anns)) as VideoAnnotation[],
+    });
     if (undoStack.length > 50) undoStack.shift();
   }
 
   function undo() {
     const prev = undoStack.pop();
     if (!prev) return;
-    segments = prev;
+    segments = prev.segments;
+    anns = prev.anns;
     if (!segments.some((s) => s.id === selectedId)) selectedId = segments[0]?.id ?? null;
+    if (!anns.some((a) => a.id === selectedAnnId)) selectedAnnId = null;
+  }
+
+  function onAnnsChange(next: VideoAnnotation[], checkpoint: boolean) {
+    if (next.length > MAX_VIDEO_ANNS) {
+      onToast(`標註上限 ${MAX_VIDEO_ANNS} 個`, true);
+      return;
+    }
+    if (checkpoint) pushUndo();
+    anns = next;
+  }
+
+  function updateAnn(ann: VideoAnnotation, checkpoint = false) {
+    if (checkpoint) pushUndo();
+    anns = anns.map((a) => (a.id === ann.id ? ann : a));
+  }
+
+  function deleteSelectedAnn() {
+    if (!selectedAnnId) return;
+    pushUndo();
+    anns = anns.filter((a) => a.id !== selectedAnnId);
+    selectedAnnId = null;
+    selectedKf = null;
+  }
+
+  /** 調整標註出現/消失時間；起點關鍵幀跟著移。 */
+  function setAnnInterval(ann: VideoAnnotation, start: number, end: number) {
+    const s = clamp(start, 0, Math.max(0, duration - 0.1));
+    const e = clamp(end, s + 0.1, Math.max(s + 0.1, duration));
+    const keyframes = ann.keyframes.map((k) =>
+      Math.abs(k.t - ann.start) < 0.02 ? { ...k, t: s } : { ...k, t: clamp(k.t, s, e) },
+    );
+    updateAnn({ ...ann, start: s, end: e, keyframes });
+  }
+
+  // ---- 手動拖移錄軌 ----
+  function startTrackRecording() {
+    const ann = selectedAnn;
+    if (!ann || !videoEl) return;
+    pushUndo();
+    trackSamples = [];
+    trackGeom = null;
+    recordingTrack = true;
+    seek(ann.start);
+    videoEl.playbackRate = rate;
+    videoEl.play().catch(() => {});
+    const tick = () => {
+      if (!recordingTrack) return;
+      if (trackGeom && videoEl) {
+        trackSamples.push({ t: videoEl.currentTime, ...trackGeom });
+      }
+      if (videoEl && videoEl.currentTime >= ann.end - 0.02) {
+        stopTrackRecording();
+        return;
+      }
+      trackRaf = requestAnimationFrame(tick);
+    };
+    trackRaf = requestAnimationFrame(tick);
+  }
+
+  function stopTrackRecording() {
+    if (!recordingTrack) return;
+    recordingTrack = false;
+    cancelAnimationFrame(trackRaf);
+    videoEl?.pause();
+    const ann = selectedAnn;
+    if (ann && trackSamples.length > 1) {
+      const next = applyTrack(ann, trackSamples);
+      anns = anns.map((a) => (a.id === ann.id ? next : a));
+      onToast(fmt($t.trim.annTrackSaved, { count: next.keyframes.length }));
+    }
+    trackSamples = [];
+    trackGeom = null;
   }
 
   function doSplit() {
@@ -317,7 +445,18 @@
     } else if (key.toLowerCase() === "s") {
       doSplit();
     } else if (key === "Delete" || key === "Backspace") {
-      doDelete();
+      if (selectedKf) {
+        const ann = anns.find((a) => a.id === selectedKf!.annId);
+        if (ann) {
+          pushUndo();
+          updateAnn(deleteKeyframe(ann, selectedKf.t));
+        }
+        selectedKf = null;
+      } else if (selectedAnnId) {
+        deleteSelectedAnn();
+      } else {
+        doDelete();
+      }
     } else if (key === "Home") {
       seek(segments[0]?.start ?? 0);
     } else if (key === "End") {
@@ -356,6 +495,47 @@
   }
   function onTimelineUp() {
     dragMode = null;
+  }
+
+
+  // 標註軌色塊：拖移改出現時間、拖邊改長度、點選跳播放頭
+  function onAnnBlockDown(e: PointerEvent, ann: VideoAnnotation) {
+    const el = e.currentTarget as HTMLElement;
+    const track = el.parentElement as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    const edge = e.clientX - rect.left < 8 ? "start"
+      : rect.right - e.clientX < 8 ? "end" : "move";
+    selectedAnnId = ann.id;
+    selectedKf = null;
+    seek(ann.start);
+    pushUndo();
+    const startX = e.clientX;
+    const orig = { start: ann.start, end: ann.end };
+    const trackW = track.getBoundingClientRect().width;
+    const move = (ev: PointerEvent) => {
+      const dt = trackW > 0 ? ((ev.clientX - startX) / trackW) * duration : 0;
+      const cur = anns.find((a) => a.id === ann.id);
+      if (!cur) return;
+      if (edge === "move") {
+        const len = orig.end - orig.start;
+        const ns = clamp(orig.start + dt, 0, Math.max(0, duration - len));
+        const shift = ns - orig.start;
+        anns = anns.map((a) => a.id === ann.id ? {
+          ...a, start: ns, end: ns + len,
+          keyframes: a.keyframes.map((k) => ({ ...k, t: k.t + shift })),
+        } : a);
+      } else if (edge === "start") {
+        setAnnInterval(cur, orig.start + dt, orig.end);
+      } else {
+        setAnnInterval(cur, orig.start, orig.end + dt);
+      }
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
   }
 
   // 波形繪製（峰值 + 刪除空隙遮罩）
@@ -420,6 +600,105 @@
   }
 
   const segmentArgs = () => segments.map((s) => ({ start: s.start, end: s.end }));
+  async function svgToPngBase64(svg: string, w: number, h: number): Promise<string> {
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = () => reject(new Error("標註渲染失敗"));
+        i.src = url;
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(w));
+      canvas.height = Math.max(1, Math.round(h));
+      canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("標註渲染失敗"))), "image/png"));
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) {
+        bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  /** 組燒錄 payload：刪段重映射、靜態標註預渲染 PNG、遮罩軌跡。null=使用者取消。 */
+  async function buildBurnPayload(): Promise<BurnPayloadArg | null> {
+    if (anns.length === 0 || !info) return { images: [], masks: [] };
+    const { pieces, dropped } = remapAnnotations(anns, segments);
+    if (dropped.length > 0) {
+      const msg = fmt($t.trim.annDroppedConfirm, { count: dropped.length });
+      let proceed = true;
+      try { proceed = window.confirm(msg); } catch { onToast(msg, true); }
+      if (!proceed) return null;
+    }
+    const images: BurnPayloadArg["images"] = [];
+    for (const group of groupStaticPieces(pieces, info.width, info.height)) {
+      if (!group.points || !group.bounds) {
+        const svg = buildVideoAnnSvg(group.anns, group.anns[0].start, info.width, info.height);
+        images.push({
+          pngBase64: await svgToPngBase64(svg, info.width, info.height),
+          start: group.outStart, end: group.outEnd, fade: group.fade, points: [],
+        });
+      } else {
+        // 移動標註：PNG 以第一軌跡點幾何繪製，overlay 位置隨軌跡
+        const ann = group.anns[0];
+        const first = group.first!;
+        const dx = first.x - ann.x - group.bounds.x;
+        const dy = first.y - ann.y - group.bounds.y;
+        const shifted: VideoAnnotation = {
+          ...ann,
+          x: first.x - group.bounds.x, y: first.y - group.bounds.y,
+          width: first.width, height: first.height,
+          x2: ann.x2 + dx, y2: ann.y2 + dy,
+          points: ann.points.map((q) => ({ x: q.x + dx, y: q.y + dy })),
+          keyframes: [{
+            t: ann.start,
+            x: first.x - group.bounds.x, y: first.y - group.bounds.y,
+            width: first.width, height: first.height,
+          }],
+        };
+        const svg = buildVideoAnnSvg(
+          [shifted], shifted.start, group.bounds.width, group.bounds.height);
+        images.push({
+          pngBase64: await svgToPngBase64(svg, group.bounds.width, group.bounds.height),
+          start: group.outStart, end: group.outEnd, fade: group.fade,
+          points: group.points,
+        });
+      }
+    }
+    const masks: BurnPayloadArg["masks"] = pieces
+      .filter((piece) => piece.ann.kind === "mosaic" || piece.ann.kind === "blur")
+      .map((piece) => ({
+        kind: piece.ann.kind as "mosaic" | "blur",
+        start: piece.outStart, end: piece.outEnd, fade: piece.ann.fade,
+        points: piece.points,
+      }));
+    return { images, masks };
+  }
+
+  async function exportWithAnns(kind: "mp4" | "gif") {
+    const payload = await buildBurnPayload();
+    if (payload === null) return;
+    const hasAnns = payload.images.length + payload.masks.length > 0;
+    if (kind === "mp4") {
+      await runExport(() =>
+        api.exportSegments(videoPath!, segmentArgs(), preset, hasAnns ? payload : null));
+    } else {
+      await runExport(() =>
+        api.exportGifSegments(
+          videoPath!, segmentArgs(),
+          Math.round(clamp(gifWidth, 160, 1920)),
+          Math.round(clamp(gifFps, 1, 30)),
+          hasAnns ? payload : null,
+        ));
+    }
+  }
+
 
   async function pickVideo() {
     try {
@@ -473,9 +752,12 @@
       <div class="banner warn" role="status">{$t.trim.previewUnsupported}</div>
     {/if}
     {#if !previewUnsupportedExt}
+      <div class="video-wrap">
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <video
         bind:this={videoEl}
+        bind:clientWidth={videoBoxW}
+        bind:clientHeight={videoBoxH}
         {src}
         preload="metadata"
         aria-label={$t.trim.openVideo}
@@ -497,6 +779,112 @@
       >
         <track kind="captions" />
       </video>
+      {#if info && contentRect}
+        <div
+          class="ann-overlay"
+          style="left:{contentRect.left}px;top:{contentRect.top}px;width:{contentRect.width}px;height:{contentRect.height}px"
+        >
+          <AnnotationLayer
+            annotations={anns}
+            {current}
+            {duration}
+            videoW={info.width}
+            videoH={info.height}
+            tool={annTool}
+            color={annColor}
+            strokeWidth={annStroke}
+            fontSize={annFont}
+            selectedId={selectedAnnId}
+            recording={recordingTrack}
+            onChange={onAnnsChange}
+            onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
+            onTrackDrag={(geom) => { trackGeom = geom; }}
+            onEmptyDoubleClick={togglePlay}
+          />
+        </div>
+      {/if}
+      </div>
+
+      <!-- 標註工具列 -->
+      <div class="card ann-bar">
+        <div class="row wrap">
+          <span class="muted small">{$t.trim.annTools}</span>
+          {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
+            {@const label = $t.trim[labelKey]}
+            <button
+              class={["ghost small", annTool === toolId && "active-toggle"]}
+              onclick={() => (annTool = toolId as AnnTool)}
+              aria-pressed={annTool === toolId}
+              aria-label={label}
+              title={label}
+            ><Icon size={15} />{label}</button>
+          {/each}
+          <span class="spacer"></span>
+          <label class="inline small muted">{$t.trim.annColor}
+            <input type="color" bind:value={annColor} aria-label={$t.trim.annColor} />
+          </label>
+          <label class="inline small muted">{$t.trim.annStroke}
+            <input type="range" min="2" max="24" step="1" bind:value={annStroke} style="width:80px" aria-label={$t.trim.annStroke} />
+          </label>
+          <label class="inline small muted">{$t.trim.annFont}
+            <input type="range" min="20" max="120" step="2" bind:value={annFont} style="width:80px" aria-label={$t.trim.annFont} />
+          </label>
+        </div>
+        {#if selectedAnn}
+          <div class="row wrap">
+            <span class="muted small">
+              {fmt($t.trim.annKeyframes, { count: selectedAnn.keyframes.length })}
+            </span>
+            <label class="inline small muted">{$t.trim.annStart}
+              <input type="number" min="0" step="0.1" style="width:72px"
+                value={selectedAnn.start.toFixed(1)}
+                onchange={(e) => setAnnInterval(selectedAnn!, Number(e.currentTarget.value), selectedAnn!.end)}
+                aria-label={$t.trim.annStart} />
+            </label>
+            <label class="inline small muted">{$t.trim.annEnd}
+              <input type="number" min="0" step="0.1" style="width:72px"
+                value={selectedAnn.end.toFixed(1)}
+                onchange={(e) => setAnnInterval(selectedAnn!, selectedAnn!.start, Number(e.currentTarget.value))}
+                aria-label={$t.trim.annEnd} />
+            </label>
+            {#if selectedAnn.kind === "text" || selectedAnn.kind === "subtitle"}
+              <input type="text" style="min-width:180px" value={selectedAnn.text}
+                onchange={(e) => updateAnn({ ...selectedAnn!, text: e.currentTarget.value }, true)}
+                aria-label={$t.trim.annText} />
+            {/if}
+            {#if selectedAnn.kind === "step"}
+              <input type="number" min="0" max="9999" style="width:64px" value={selectedAnn.value}
+                onchange={(e) => updateAnn({ ...selectedAnn!, value: Math.round(Number(e.currentTarget.value) || 1) }, true)}
+                aria-label={$t.trim.annStep} />
+            {/if}
+            <label class="inline small muted">
+              <input type="checkbox" checked={selectedAnn.fade}
+                onchange={(e) => updateAnn({ ...selectedAnn!, fade: e.currentTarget.checked })} />
+              {$t.trim.annFade}
+            </label>
+            <button class="ghost small" onclick={() => { pushUndo(); updateAnn(copyPrevKeyframe(selectedAnn!, current)); }}
+              aria-label={$t.trim.annCopyPrevKf}><Copy size={14} />{$t.trim.annCopyPrevKf}</button>
+            {#if recordingTrack}
+              <button class="primary small" onclick={stopTrackRecording} aria-label={$t.trim.annStopTrack}>
+                <Circle size={14} />{$t.trim.annStopTrack}
+              </button>
+            {:else}
+              <button class="ghost small" onclick={startTrackRecording} aria-label={$t.trim.annRecordTrack}>
+                <Circle size={14} />{$t.trim.annRecordTrack}
+              </button>
+            {/if}
+            <button class="ghost small" onclick={() => { pushUndo(); updateAnn(clearKeyframes(selectedAnn!, current)); }}
+              aria-label={$t.trim.annClearTrack}>{$t.trim.annClearTrack}</button>
+            <button class="ghost small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
+              <Trash2 size={14} />{$t.trim.annDelete}
+            </button>
+          </div>
+          {#if recordingTrack}
+            <div class="muted small" role="status">{$t.trim.annRecording}</div>
+          {/if}
+        {/if}
+        <div class="muted small">{$t.trim.annHint}</div>
+      </div>
     {/if}
 
     <div class="card controls">
@@ -546,6 +934,41 @@
         <div class="playhead" style="left:{pct(current)}%"></div>
       </div>
 
+      <!-- 標註軌：色塊拖移時間/拖邊改長度、關鍵幀點 -->
+      {#if anns.length > 0}
+        <div class="ann-track" style="height:{annLaneCount * 24 + 4}px">
+          {#each anns as ann (ann.id)}
+            {@const lane = annLanes.get(ann.id) ?? 0}
+            <div
+              class={["ann-block", ann.id === selectedAnnId && "selected"]}
+              style="left:{pct(ann.start)}%;width:{Math.max(1.5, pct(ann.end) - pct(ann.start))}%;top:{lane * 24 + 2}px;background:{ann.color}"
+              role="button"
+              tabindex="0"
+              aria-label="{ann.kind} {fmtTime(ann.start)}-{fmtTime(ann.end)}"
+              onpointerdown={(e) => onAnnBlockDown(e, ann)}
+            >
+              <span class="ann-block-label">{ann.kind === "text" || ann.kind === "subtitle" ? ann.text || ann.kind : ann.kind}</span>
+              {#each ann.keyframes as kf (kf.t)}
+                <span
+                  class={["kf-dot", selectedKf?.annId === ann.id && Math.abs(selectedKf.t - kf.t) < 0.02 && "selected"]}
+                  style="left:{ann.end > ann.start ? ((kf.t - ann.start) / (ann.end - ann.start)) * 100 : 0}%"
+                  role="button"
+                  tabindex="-1"
+                  aria-label="keyframe {fmtTime(kf.t)}"
+                  onpointerdown={(e) => {
+                    e.stopPropagation();
+                    selectedAnnId = ann.id;
+                    selectedKf = { annId: ann.id, t: kf.t };
+                    seek(kf.t);
+                  }}
+                ></span>
+              {/each}
+            </div>
+          {/each}
+          <div class="playhead" style="left:{pct(current)}%"></div>
+        </div>
+      {/if}
+
       <!-- 播放控制 -->
       <div class="row wrap">
         <button onclick={togglePlay} disabled={previewUnsupportedExt} aria-label={playing ? $t.trim.pause : $t.trim.play}>
@@ -591,14 +1014,14 @@
         <button
           class="primary"
           disabled={busy || segments.length === 0}
-          onclick={() => runExport(() => api.exportSegments(videoPath!, segmentArgs(), preset))}
+          onclick={() => exportWithAnns("mp4")}
           aria-label={$t.trim.exportMp4}
         >
           <Scissors size={16} />{$t.trim.exportMp4}
         </button>
         <span class="muted small">
           {fmt($t.trim.estimatedSize, { size: fmtBytes(mp4Estimate) })}
-          · {segments.length <= 1 && preset === "original" ? $t.trim.fastCopyHint : $t.trim.reencodeHint}
+          · {anns.length > 0 ? $t.trim.annBurnHint : segments.length <= 1 && preset === "original" ? $t.trim.fastCopyHint : $t.trim.reencodeHint}
         </span>
       </div>
       <div class="row wrap">
@@ -619,15 +1042,7 @@
         </label>
         <button
           disabled={busy || segments.length === 0}
-          onclick={() =>
-            runExport(() =>
-              api.exportGifSegments(
-                videoPath!,
-                segmentArgs(),
-                Math.round(clamp(gifWidth, 160, 1920)),
-                Math.round(clamp(gifFps, 1, 30)),
-              ),
-            )}
+          onclick={() => exportWithAnns("gif")}
           aria-label={$t.trim.gif}
         >
           {$t.trim.gif}
@@ -763,4 +1178,33 @@
     border: 6px solid transparent;
     border-top: 8px solid #ff3b30;
   }
+
+  .video-wrap { position: relative; }
+  .ann-overlay { position: absolute; }
+  .ann-bar { display: flex; flex-direction: column; gap: 8px; }
+  .ann-track {
+    position: relative;
+    border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+    border-radius: var(--radius);
+    background: rgba(128, 128, 128, 0.08);
+    overflow: hidden;
+  }
+  .ann-block {
+    position: absolute; height: 20px; border-radius: 4px;
+    cursor: grab; opacity: 0.85; min-width: 14px;
+    display: flex; align-items: center; overflow: visible;
+  }
+  .ann-block.selected { opacity: 1; outline: 2px solid #fff; outline-offset: -2px; }
+  .ann-block-label {
+    font-size: 10px; color: #fff; padding: 0 6px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  }
+  .kf-dot {
+    position: absolute; top: 50%; width: 9px; height: 9px;
+    margin: -4.5px 0 0 -4.5px; background: #fff;
+    transform: rotate(45deg); cursor: pointer; z-index: 2;
+    border: 1px solid rgba(0,0,0,0.5);
+  }
+  .kf-dot.selected { background: #ffd60a; }
 </style>

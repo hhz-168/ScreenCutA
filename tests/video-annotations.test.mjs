@@ -1,0 +1,156 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
+  annAlphaAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
+  buildVideoAnnSvg,
+} from "../src/lib/video-annotations.ts";
+
+const seg = (start, end) => ({ id: `s${start}`, start, end, overlays: [] });
+
+test("預設區間播放頭+3秒、建立即有關鍵幀", () => {
+  const a = makeVideoAnn("rect", 2, 20, { x: 10, y: 10, width: 100, height: 50 });
+  assert.equal(a.start, 2);
+  assert.equal(a.end, 5);
+  assert.equal(a.keyframes.length, 1);
+  assert.equal(makeVideoAnn("rect", 19, 20).end, 20);
+});
+
+test("關鍵幀插值：位置線性跟隨、端點外夾住", () => {
+  let a = { ...makeVideoAnn("mosaic", 0, 10, { x: 0, y: 0, width: 100, height: 100 }), end: 10 };
+  a = upsertKeyframe(a, 4, { x: 400, y: 200, width: 200, height: 100 });
+  assert.deepEqual(geometryAt(a, 2), { x: 200, y: 100, width: 150, height: 100 });
+  assert.equal(geometryAt(a, 9).x, 400);
+  assert.equal(hasMotion(a), true);
+});
+
+test("同時間拖曳更新關鍵幀不新增；刪除保留至少一個；複製前一幀", () => {
+  let a = { ...makeVideoAnn("mosaic", 0, 10, { x: 0, y: 0, width: 50, height: 50 }), end: 10 };
+  a = upsertKeyframe(a, 2, { x: 100, y: 0, width: 50, height: 50 });
+  a = upsertKeyframe(a, 2.01, { x: 120, y: 0, width: 50, height: 50 });
+  assert.equal(a.keyframes.length, 2);
+  assert.equal(geometryAt(a, 2).x, 120);
+  a = copyPrevKeyframe(a, 5);
+  assert.equal(geometryAt(a, 5).x, 120);
+  a = deleteKeyframe(a, 5);
+  assert.equal(a.keyframes.length, 2);
+  a = deleteKeyframe(a, 2);
+  a = deleteKeyframe(a, 0);
+  assert.equal(a.keyframes.length, 1);
+});
+
+test("淡入淡出 alpha", () => {
+  const a = makeVideoAnn("text", 1, 4, { text: "hi" });
+  assert.equal(annAlphaAt(a, 1), 0);
+  assert.equal(annAlphaAt(a, 2), 1);
+  assert.ok(Math.abs(annAlphaAt(a, 3.85) - 0.5) < 0.01);
+  assert.equal(annAlphaAt({ ...a, fade: false }, 1), 1);
+});
+
+test("刪段重映射：交集映射輸出時間、完全刪除 dropped、部分 clipped", () => {
+  const segments = [seg(0, 4), seg(6, 10)]; // 刪 4-6，輸出長 8
+  const a = { ...makeVideoAnn("arrow", 3, 20, {}), end: 7 }; // 跨刪除段
+  const b = { ...makeVideoAnn("text", 4.5, 20, {}), end: 5.5 }; // 全在刪除段
+  const c = { ...makeVideoAnn("rect", 7, 20, {}), end: 9 };
+  const r = remapAnnotations([a, b, c], segments);
+  assert.deepEqual(r.dropped.map((x) => x.id), [b.id]);
+  assert.deepEqual(r.clipped.map((x) => x.id), [a.id]);
+  const aPieces = r.pieces.filter((p) => p.ann.id === a.id);
+  assert.equal(aPieces.length, 2);
+  assert.deepEqual([aPieces[0].outStart, aPieces[0].outEnd], [3, 4]);
+  assert.deepEqual([aPieces[1].outStart, aPieces[1].outEnd], [4, 5]);
+  const cPiece = r.pieces.find((p) => p.ann.id === c.id);
+  assert.deepEqual([cPiece.outStart, cPiece.outEnd], [5, 7]);
+});
+
+test("重映射 points 含關鍵幀且時間換算、端點插值", () => {
+  let a = makeVideoAnn("mosaic", 0, 20, { x: 0, y: 0, width: 100, height: 100 });
+  a = { ...a, end: 10 };
+  a = upsertKeyframe(a, 8, { x: 800, y: 0, width: 100, height: 100 });
+  const r = remapAnnotations([a], [seg(2, 6), seg(6, 10)]);
+  // 第一段 2-6：points t=0(x=200),4(x=600)
+  assert.equal(r.pieces[0].points[0].t, 0);
+  assert.equal(r.pieces[0].points[0].x, 200);
+  assert.equal(r.pieces[0].points.at(-1).x, 600);
+  // 第二段含關鍵幀 8 -> 輸出 6
+  assert.ok(r.pieces[1].points.some((p) => p.t === 6 && p.x === 800));
+});
+
+test("靜態分組：同區間合併、移動獨立、馬賽克不進 PNG", () => {
+  const a = makeVideoAnn("rect", 1, 20, { x: 0, y: 0, width: 10, height: 10 });
+  const b = makeVideoAnn("text", 1, 20, { text: "x" });
+  let m = makeVideoAnn("arrow", 1, 20, { x: 0, y: 0, width: 100, height: 50, x2: 100, y2: 50 });
+  m = upsertKeyframe(m, 3, { x: 300, y: 0, width: 100, height: 50 });
+  const mos = makeVideoAnn("mosaic", 1, 20, {});
+  const r = remapAnnotations([a, b, m, mos], [seg(0, 20)]);
+  const groups = groupStaticPieces(r.pieces);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].anns.length, 2);
+  assert.equal(groups[1].points.at(-1).x, 300 - groups[1].pad);
+});
+
+test("lane 分配重疊分行", () => {
+  const a = makeVideoAnn("rect", 0, 20, {});
+  const b = makeVideoAnn("rect", 1, 20, {});
+  const c = makeVideoAnn("rect", 5, 20, {});
+  const lanes = assignLanes([a, b, c]);
+  assert.equal(lanes.get(a.id), 0);
+  assert.equal(lanes.get(b.id), 1);
+  assert.equal(lanes.get(c.id), 0);
+});
+
+test("SVG：聚光燈挖洞、字幕條、文字跳脫", () => {
+  const spot = makeVideoAnn("spotlight", 0, 10, { x: 100, y: 100, width: 200, height: 100 });
+  const sub = makeVideoAnn("subtitle", 0, 10, { x: 0, y: 900, width: 1920, height: 120, text: "<b>字幕</b>" });
+  const svg = buildVideoAnnSvg([spot, sub], 1, 1920, 1080);
+  assert.match(svg, /fill-rule="evenodd"/);
+  assert.match(svg, /&lt;b&gt;字幕&lt;\/b&gt;/);
+});
+
+import { trackToKeyframes, applyTrack, clearKeyframes } from "../src/lib/video-annotations.ts";
+
+test("錄軌：取樣平滑抽稀成關鍵幀、跟隨軌跡", () => {
+  // 模擬拖著馬賽克跟移動色塊：x 從 0 線性到 900（0-3s，60fps 取樣+抖動）
+  const samples = [];
+  for (let i = 0; i <= 180; i++) {
+    const t = i / 60;
+    samples.push({ t, x: t * 300 + (i % 2 ? 3 : -3), y: 100, width: 120, height: 120 });
+  }
+  const kfs = trackToKeyframes(samples);
+  assert.ok(kfs.length >= 10 && kfs.length <= 40, `kfs=${kfs.length}`);
+  assert.equal(kfs[0].t, 0);
+  assert.equal(kfs.at(-1).t, 3);
+  // 平滑後中段接近真值
+  const mid = kfs.reduce((a, b) => Math.abs(b.t - 1.5) < Math.abs(a.t - 1.5) ? b : a);
+  assert.ok(Math.abs(mid.x - 450) < 15, `mid.x=${mid.x}`);
+});
+
+test("錄軌套用取代區間內關鍵幀、清除回固定", () => {
+  let a = { ...makeVideoAnn("mosaic", 0, 20, { x: 0, y: 0, width: 100, height: 100 }), end: 10 };
+  a = upsertKeyframe(a, 9, { x: 900, y: 0, width: 100, height: 100 });
+  const samples = [
+    { t: 1, x: 100, y: 50, width: 100, height: 100 },
+    { t: 2, x: 300, y: 50, width: 100, height: 100 },
+    { t: 3, x: 500, y: 50, width: 100, height: 100 },
+  ];
+  const tracked = applyTrack(a, samples);
+  assert.equal(geometryAt(tracked, 2).x, 300);
+  assert.equal(geometryAt(tracked, 9).x, 900); // 區間外關鍵幀保留
+  const cleared = clearKeyframes(tracked, 2);
+  assert.equal(cleared.keyframes.length, 1);
+  assert.equal(geometryAt(cleared, 8).x, 300);
+});
+
+test("移動聚光燈：超大畫布 bounds、overlay 只平移不縮放", () => {
+  let spot = makeVideoAnn("spotlight", 0, 20, { x: 100, y: 100, width: 200, height: 100 });
+  spot = { ...spot, end: 4 };
+  spot = upsertKeyframe(spot, 4, { x: 900, y: 500, width: 200, height: 100 });
+  const r = remapAnnotations([spot], [seg(0, 20)]);
+  const groups = groupStaticPieces(r.pieces, 1280, 720);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].bounds, { x: -1180, y: -620, width: 2760, height: 1540 });
+  assert.equal(groups[0].points[0].x, -1180);
+  assert.equal(groups[0].points.at(-1).x, -380);
+  assert.ok(groups[0].points.every((p) => p.width === 2760 && p.height === 1540));
+  assert.equal(groups[0].first.x, 100);
+});

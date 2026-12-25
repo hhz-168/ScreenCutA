@@ -1,0 +1,450 @@
+<script lang="ts">
+  // 剪輯標註層：疊在影片預覽上，座標 = 影片原始解析度（SVG viewBox 縮放）。
+  // 拖曳畫標註、選取移動/縮放（在播放頭時間自動打關鍵幀）、
+  // 手動拖移錄軌（recording 時拖著標註跟目標移動，父層取樣成軌道）。
+  import {
+    makeVideoAnn, geometryAt, upsertKeyframe, annVisibleAt, annAlphaAt,
+    type VideoAnnotation, type VideoAnnKind,
+  } from "$lib/video-annotations";
+  import { arrowHeadPoints, type Bounds } from "$lib/editor-model";
+
+  export type AnnTool = "select" | VideoAnnKind;
+
+  let {
+    annotations,
+    current,
+    duration,
+    videoW,
+    videoH,
+    tool,
+    color,
+    strokeWidth,
+    fontSize,
+    selectedId,
+    recording = false,
+    onChange,
+    onSelect,
+    onTrackDrag,
+    onEmptyDoubleClick,
+  }: {
+    annotations: VideoAnnotation[];
+    current: number;
+    duration: number;
+    videoW: number;
+    videoH: number;
+    tool: AnnTool;
+    color: string;
+    strokeWidth: number;
+    fontSize: number;
+    selectedId: string | null;
+    recording?: boolean;
+    onChange: (anns: VideoAnnotation[], checkpoint: boolean) => void;
+    onSelect: (id: string | null) => void;
+    /** 錄軌拖移中：即時幾何（父層依播放時間取樣）；null = 放開 */
+    onTrackDrag?: (geom: Bounds | null) => void;
+    /** 空白處雙擊（覆蓋影片點擊播放的替代入口） */
+    onEmptyDoubleClick?: () => void;
+  } = $props();
+
+  let svgEl = $state<SVGSVGElement | undefined>(undefined);
+  let editingId = $state<string | null>(null);
+  let editText = $state("");
+  // 錄軌/拖曳即時預覽幾何覆寫
+  let liveGeom = $state<{ id: string; geom: Bounds } | null>(null);
+
+  const handleR = $derived(Math.max(videoW, videoH) / 90 || 10);
+
+  function toVideo(e: PointerEvent): { x: number; y: number } {
+    const rect = svgEl!.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * videoW,
+      y: ((e.clientY - rect.top) / rect.height) * videoH,
+    };
+  }
+
+  function geomOf(ann: VideoAnnotation): Bounds {
+    if (liveGeom && liveGeom.id === ann.id) return liveGeom.geom;
+    return geometryAt(ann, current);
+  }
+
+  function boundsOf(ann: VideoAnnotation): Bounds {
+    const g = geomOf(ann);
+    return {
+      x: Math.min(g.x, g.x + g.width),
+      y: Math.min(g.y, g.y + g.height),
+      width: Math.abs(g.width),
+      height: Math.abs(g.height),
+    };
+  }
+
+  function replace(ann: VideoAnnotation, checkpoint = false) {
+    onChange(annotations.map((a) => (a.id === ann.id ? ann : a)), checkpoint);
+  }
+
+  /** 移動/縮放套用：區間內在播放頭時間打關鍵幀；區間外整體平移。 */
+  function applyGeom(ann: VideoAnnotation, geom: Bounds): VideoAnnotation {
+    if (current >= ann.start && current <= ann.end) {
+      return upsertKeyframe(ann, current, geom);
+    }
+    const cur = geometryAt(ann, current);
+    const dx = geom.x - cur.x;
+    const dy = geom.y - cur.y;
+    return {
+      ...ann,
+      x: ann.x + dx, y: ann.y + dy,
+      width: geom.width, height: geom.height,
+      x2: ann.x2 + dx, y2: ann.y2 + dy,
+      points: ann.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+      keyframes: ann.keyframes.map((k) => ({
+        ...k, x: k.x + dx, y: k.y + dy, width: geom.width, height: geom.height,
+      })),
+    };
+  }
+
+  type Drag =
+    | { mode: "draw"; ann: VideoAnnotation; startX: number; startY: number }
+    | { mode: "move"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds; checkpointed: boolean }
+    | { mode: "resize"; ann: VideoAnnotation; corner: string; orig: Bounds; checkpointed: boolean }
+    | { mode: "track"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds };
+  let drag: Drag | null = null;
+
+  function nextStepValue(): number {
+    const values = annotations.filter((a) => a.kind === "step").map((a) => a.value);
+    return values.length ? Math.max(...values) + 1 : 1;
+  }
+
+  function startEdit(ann: VideoAnnotation) {
+    editingId = ann.id;
+    editText = ann.text;
+  }
+
+  function commitEdit() {
+    if (!editingId) return;
+    const ann = annotations.find((a) => a.id === editingId);
+    editingId = null;
+    if (!ann) return;
+    if (!editText.trim()) {
+      onChange(annotations.filter((a) => a.id !== ann.id), true);
+      onSelect(null);
+    } else if (editText !== ann.text) {
+      replace({ ...ann, text: editText }, true);
+    }
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    if (!svgEl || videoW <= 0 || editingId) return;
+    const p = toVideo(e);
+    const target = e.target as Element;
+    const handle = target.closest<HTMLElement>("[data-handle]")?.dataset.handle;
+    const hitId = target.closest<HTMLElement>("[data-ann]")?.dataset.ann;
+    svgEl.setPointerCapture(e.pointerId);
+
+    if (recording) {
+      const ann = annotations.find((a) => a.id === selectedId);
+      if (!ann) return;
+      drag = { mode: "track", ann, startX: p.x, startY: p.y, orig: geometryAt(ann, current) };
+      onTrackDrag?.(drag.orig);
+      return;
+    }
+
+    if (tool !== "select") {
+      const base = { color, strokeWidth, fontSize };
+      let ann: VideoAnnotation;
+      if (tool === "text") {
+        ann = makeVideoAnn("text", current, duration, {
+          ...base, x: p.x, y: p.y, width: videoW * 0.4, height: fontSize * 1.6, text: "",
+        });
+        onChange([...annotations, ann], true);
+        onSelect(ann.id);
+        startEdit(ann);
+        return;
+      }
+      if (tool === "subtitle") {
+        const h = fontSize * 1.9;
+        ann = makeVideoAnn("subtitle", current, duration, {
+          ...base, x: videoW * 0.05, y: videoH - h - videoH * 0.04,
+          width: videoW * 0.9, height: h, text: "",
+        });
+        onChange([...annotations, ann], true);
+        onSelect(ann.id);
+        startEdit(ann);
+        return;
+      }
+      if (tool === "step") {
+        const r = Math.max(18, fontSize * 0.75);
+        ann = makeVideoAnn("step", current, duration, {
+          ...base, x: p.x - r, y: p.y - r, width: r * 2, height: r * 2,
+          value: nextStepValue(),
+        });
+        onChange([...annotations, ann], true);
+        onSelect(ann.id);
+        return;
+      }
+      ann = makeVideoAnn(tool, current, duration, {
+        ...base, x: p.x, y: p.y, width: 0, height: 0, x2: p.x, y2: p.y,
+        points: tool === "pen" ? [{ x: p.x, y: p.y }] : [],
+      });
+      drag = { mode: "draw", ann, startX: p.x, startY: p.y };
+      onChange([...annotations, ann], true);
+      onSelect(ann.id);
+      return;
+    }
+
+    // select 工具
+    if (handle && selectedId) {
+      const ann = annotations.find((a) => a.id === selectedId);
+      if (ann) {
+        drag = { mode: "resize", ann, corner: handle, orig: geometryAt(ann, current), checkpointed: false };
+        return;
+      }
+    }
+    if (hitId) {
+      const ann = annotations.find((a) => a.id === hitId);
+      if (ann) {
+        onSelect(ann.id);
+        drag = { mode: "move", ann, startX: p.x, startY: p.y, orig: geometryAt(ann, current), checkpointed: false };
+        return;
+      }
+    }
+    onSelect(null);
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (!drag || !svgEl) return;
+    const p = toVideo(e);
+    const ann = annotations.find((a) => a.id === drag!.ann.id) ?? drag.ann;
+    if (drag.mode === "draw") {
+      const dx = p.x - drag.startX;
+      const dy = p.y - drag.startY;
+      let next: VideoAnnotation;
+      if (ann.kind === "pen") {
+        const points = [...ann.points, { x: p.x, y: p.y }];
+        const xs = points.map((q) => q.x);
+        const ys = points.map((q) => q.y);
+        next = {
+          ...ann, points,
+          x: Math.min(...xs), y: Math.min(...ys),
+          width: Math.max(...xs) - Math.min(...xs),
+          height: Math.max(...ys) - Math.min(...ys),
+        };
+        next.keyframes = [{ t: next.start, x: next.x, y: next.y, width: next.width, height: next.height }];
+      } else if (ann.kind === "arrow") {
+        next = { ...ann, width: dx, height: dy, x2: p.x, y2: p.y };
+        next.keyframes = [{ t: next.start, x: next.x, y: next.y, width: dx, height: dy }];
+      } else {
+        next = {
+          ...ann,
+          x: Math.min(drag.startX, p.x), y: Math.min(drag.startY, p.y),
+          width: Math.abs(dx), height: Math.abs(dy),
+        };
+        next.keyframes = [{ t: next.start, x: next.x, y: next.y, width: next.width, height: next.height }];
+      }
+      replace(next);
+    } else if (drag.mode === "move") {
+      if (!drag.checkpointed) {
+        onChange(annotations, true);
+        drag.checkpointed = true;
+      }
+      const geom = {
+        ...drag.orig,
+        x: drag.orig.x + (p.x - drag.startX),
+        y: drag.orig.y + (p.y - drag.startY),
+      };
+      replace(applyGeom(ann, geom));
+    } else if (drag.mode === "resize") {
+      if (!drag.checkpointed) {
+        onChange(annotations, true);
+        drag.checkpointed = true;
+      }
+      const o = drag.orig;
+      const x1 = Math.min(o.x, o.x + o.width);
+      const y1 = Math.min(o.y, o.y + o.height);
+      const x2 = Math.max(o.x, o.x + o.width);
+      const y2 = Math.max(o.y, o.y + o.height);
+      let nx1 = x1, ny1 = y1, nx2 = x2, ny2 = y2;
+      if (drag.corner.includes("w")) nx1 = Math.min(p.x, x2 - 4);
+      if (drag.corner.includes("e")) nx2 = Math.max(p.x, x1 + 4);
+      if (drag.corner.includes("n")) ny1 = Math.min(p.y, y2 - 4);
+      if (drag.corner.includes("s")) ny2 = Math.max(p.y, y1 + 4);
+      // arrow 保留方向：原點在起點側
+      const geom: Bounds = ann.kind === "arrow"
+        ? {
+            x: o.width >= 0 ? nx1 : nx2, y: o.height >= 0 ? ny1 : ny2,
+            width: (o.width >= 0 ? 1 : -1) * (nx2 - nx1),
+            height: (o.height >= 0 ? 1 : -1) * (ny2 - ny1),
+          }
+        : { x: nx1, y: ny1, width: nx2 - nx1, height: ny2 - ny1 };
+      replace(applyGeom(ann, geom));
+    } else if (drag.mode === "track") {
+      const geom = {
+        ...drag.orig,
+        x: drag.orig.x + (p.x - drag.startX),
+        y: drag.orig.y + (p.y - drag.startY),
+      };
+      liveGeom = { id: ann.id, geom };
+      onTrackDrag?.(geom);
+    }
+  }
+
+  function onPointerUp() {
+    if (!drag) return;
+    if (drag.mode === "draw") {
+      const ann = annotations.find((a) => a.id === drag!.ann.id);
+      // 太小的框視為誤點，移除
+      if (ann && ann.kind !== "pen" && Math.abs(ann.width) < 6 && Math.abs(ann.height) < 6) {
+        onChange(annotations.filter((a) => a.id !== ann.id), false);
+        onSelect(null);
+      }
+    }
+    if (drag.mode === "track") {
+      liveGeom = null;
+      onTrackDrag?.(null);
+    }
+    drag = null;
+  }
+
+  function onDblClick(e: MouseEvent) {
+    const hitId = (e.target as Element).closest<HTMLElement>("[data-ann]")?.dataset.ann;
+    const ann = annotations.find((a) => a.id === hitId);
+    if (ann && (ann.kind === "text" || ann.kind === "subtitle")) {
+      onSelect(ann.id);
+      startEdit(ann);
+    } else if (!ann) {
+      onEmptyDoubleClick?.();
+    }
+  }
+
+  const visible = $derived(
+    annotations.filter((a) => annVisibleAt(a, current) || a.id === selectedId),
+  );
+  const editingAnn = $derived(annotations.find((a) => a.id === editingId) ?? null);
+</script>
+
+<div class="ann-layer-wrap">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <svg
+    bind:this={svgEl}
+    class="ann-layer"
+    class:drawing={tool !== "select" || recording}
+    viewBox="0 0 {videoW} {videoH}"
+    preserveAspectRatio="none"
+    onpointerdown={onPointerDown}
+    onpointermove={onPointerMove}
+    onpointerup={onPointerUp}
+    onpointercancel={onPointerUp}
+    ondblclick={onDblClick}
+  >
+    {#each visible as ann (ann.id)}
+      {@const g = geomOf(ann)}
+      {@const b = boundsOf(ann)}
+      {@const alpha = annVisibleAt(ann, current) ? annAlphaAt(ann, current) : 0.35}
+      <g opacity={ann.opacity * alpha} data-ann={ann.id}>
+        {#if ann.kind === "rect"}
+          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
+            stroke={ann.color} stroke-width={ann.strokeWidth} />
+        {:else if ann.kind === "arrow"}
+          {@const sx = ann.width !== 0 ? g.width / ann.width : 1}
+          {@const sy = ann.height !== 0 ? g.height / ann.height : 1}
+          {@const ex = g.x + (ann.x2 - ann.x) * sx}
+          {@const ey = g.y + (ann.y2 - ann.y) * sy}
+          {@const head = arrowHeadPoints({
+            id: ann.id, kind: "arrow", color: ann.color, strokeWidth: ann.strokeWidth,
+            opacity: 1, visible: true, locked: false, x1: g.x, y1: g.y, x2: ex, y2: ey,
+          })}
+          <line x1={g.x} y1={g.y} x2={ex} y2={ey} stroke={ann.color}
+            stroke-width={ann.strokeWidth} stroke-linecap="round" />
+          <polygon points={head.map((q) => `${q.x},${q.y}`).join(" ")} fill={ann.color} />
+        {:else if ann.kind === "pen"}
+          {@const dx = g.x - ann.x}
+          {@const dy = g.y - ann.y}
+          <polyline
+            points={ann.points.map((q) => `${q.x + dx},${q.y + dy}`).join(" ")}
+            fill="none" stroke={ann.color} stroke-width={ann.strokeWidth}
+            stroke-linecap="round" stroke-linejoin="round" />
+        {:else if ann.kind === "text"}
+          {#each ann.text.split("\n") as line, i (i)}
+            <text x={g.x + 4} y={g.y + ann.fontSize + i * ann.fontSize * 1.25}
+              font-size={ann.fontSize} font-weight="700" fill={ann.color}
+              stroke="#ffffff" stroke-width={Math.max(2, ann.fontSize / 8)}
+              paint-order="stroke" stroke-linejoin="round">{line}</text>
+          {/each}
+        {:else if ann.kind === "step"}
+          <circle cx={g.x + g.width / 2} cy={g.y + g.height / 2}
+            r={Math.max(8, Math.min(Math.abs(g.width), Math.abs(g.height)) / 2)}
+            fill={ann.color} stroke="#ffffff" stroke-width={Math.max(2, handleR / 2)} />
+          <text x={g.x + g.width / 2} y={g.y + g.height / 2} text-anchor="middle"
+            dominant-baseline="central" font-size={ann.fontSize} font-weight="800"
+            fill="#ffffff">{ann.value}</text>
+        {:else if ann.kind === "spotlight"}
+          <path
+            d="M0 0H{videoW}V{videoH}H0Z M{b.x} {b.y}h{b.width}v{b.height}h{-b.width}Z"
+            fill="rgba(0,0,0,0.55)" fill-rule="evenodd" pointer-events="none" />
+          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
+            stroke={ann.color} stroke-width={ann.strokeWidth} />
+        {:else if ann.kind === "subtitle"}
+          <rect x={b.x} y={b.y} width={b.width} height={b.height}
+            rx={Math.min(16, b.height / 4)} fill="rgba(0,0,0,0.65)" />
+          {#each ann.text.split("\n") as line, i (i)}
+            <text x={b.x + b.width / 2}
+              y={b.y + b.height / 2 + (i - (ann.text.split("\n").length - 1) / 2) * ann.fontSize * 1.3}
+              text-anchor="middle" dominant-baseline="central"
+              font-size={ann.fontSize} font-weight="700" fill="#ffffff">{line}</text>
+          {/each}
+        {:else if ann.kind === "mosaic" || ann.kind === "blur"}
+          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="rgba(107,114,128,0.85)" />
+          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
+            stroke={ann.color} stroke-width={Math.max(2, ann.strokeWidth / 2)}
+            stroke-dasharray="10 6" />
+          <text x={b.x + b.width / 2} y={b.y + b.height / 2} text-anchor="middle"
+            dominant-baseline="central"
+            font-size={Math.max(14, Math.min(32, b.height / 3))}
+            font-weight="700" fill="#ffffff">{ann.kind === "mosaic" ? "MOSAIC" : "BLUR"}</text>
+        {/if}
+        <!-- hit area -->
+        <rect x={b.x} y={b.y} width={Math.max(b.width, 8)} height={Math.max(b.height, 8)}
+          fill="transparent" stroke="none" />
+      </g>
+      {#if ann.id === selectedId}
+        <g class="selection">
+          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
+            stroke="#ffffff" stroke-width={Math.max(1.5, handleR / 4)} stroke-dasharray="8 5" />
+          {#each [["nw", b.x, b.y], ["ne", b.x + b.width, b.y], ["sw", b.x, b.y + b.height], ["se", b.x + b.width, b.y + b.height]] as [corner, hx, hy] (corner)}
+            <circle cx={hx} cy={hy} r={handleR} fill="#ffffff" stroke="#333"
+              stroke-width={Math.max(1, handleR / 6)} data-handle={corner} class="handle" />
+          {/each}
+        </g>
+      {/if}
+    {/each}
+  </svg>
+  {#if editingAnn}
+    {@const b = boundsOf(editingAnn)}
+    <textarea
+      class="ann-text-edit"
+      style="left:{(b.x / videoW) * 100}%;top:{(b.y / videoH) * 100}%;width:{Math.max(20, (b.width / videoW) * 100)}%;font-size:{Math.max(14, (editingAnn.fontSize / videoH) * 400)}px"
+      bind:value={editText}
+      rows="2"
+      onblur={commitEdit}
+      onkeydown={(e) => {
+        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitEdit(); }
+        if (e.key === "Escape") { editingId = null; }
+        e.stopPropagation();
+      }}
+      {@attach (node) => { node.focus(); node.select(); }}
+    ></textarea>
+  {/if}
+</div>
+
+<style>
+  .ann-layer-wrap { position: absolute; inset: 0; }
+  .ann-layer {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    touch-action: none;
+  }
+  .ann-layer.drawing { cursor: crosshair; }
+  .ann-layer .handle { cursor: nwse-resize; }
+  .ann-text-edit {
+    position: absolute; z-index: 5; resize: none;
+    background: rgba(0, 0, 0, 0.7); color: #fff;
+    border: 1px solid var(--accent); border-radius: 6px; padding: 4px 8px;
+  }
+</style>

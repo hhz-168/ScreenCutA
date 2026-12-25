@@ -49,6 +49,9 @@ export interface Settings {
   hotkeyRegion: string;
   hotkeyFullscreen: string;
   hotkeyRecord: string;
+  hotkeyMagnifier: string;
+  magnifierZoom: number;
+  magnifierDiameter: number;
   recordFps: number;
   recordAudio: "none" | "system" | "microphone" | "both";
   recordCountdown: boolean;
@@ -108,10 +111,27 @@ export interface VideoInfo {
   fileSizeBytes: number;
 }
 
-/** 剪輯保留段（送後端只讀 start/end；overlays 為二期標註預留） */
+/** 剪輯保留段 */
 export interface SegmentArg {
   start: number;
   end: number;
+}
+
+/** 標註燒錄軌跡點（輸出時間 + 來源解析度座標） */
+export interface BurnPointArg {
+  t: number; x: number; y: number; width: number; height: number;
+}
+export interface BurnImageArg {
+  pngBase64: string; start: number; end: number; fade: boolean;
+  points: BurnPointArg[];
+}
+export interface BurnMaskArg {
+  kind: "mosaic" | "blur"; start: number; end: number; fade: boolean;
+  points: BurnPointArg[];
+}
+export interface BurnPayloadArg {
+  images: BurnImageArg[];
+  masks: BurnMaskArg[];
 }
 
 export interface TimelineAssets {
@@ -200,10 +220,14 @@ export const api = {
   ffmpegStatus: () => invoke<FfmpegStatus>("ffmpeg_status"),
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
   /** 保留段匯出 MP4（preset: original/720p/480p；單段原畫質後端自動快速 copy） */
-  exportSegments: (path: string, segments: SegmentArg[], preset: string) =>
-    invoke<string>("export_segments", { path, segments, preset }),
-  exportGifSegments: (path: string, segments: SegmentArg[], width: number, fps: number) =>
-    invoke<string>("export_gif_segments", { path, segments, width, fps }),
+  exportSegments: (
+    path: string, segments: SegmentArg[], preset: string,
+    annotations?: BurnPayloadArg | null,
+  ) => invoke<string>("export_segments", { path, segments, preset, annotations: annotations ?? null }),
+  exportGifSegments: (
+    path: string, segments: SegmentArg[], width: number, fps: number,
+    annotations?: BurnPayloadArg | null,
+  ) => invoke<string>("export_gif_segments", { path, segments, width, fps, annotations: annotations ?? null }),
   /** 時間軸素材：縮圖軌 + 音訊波形峰值（後端快取） */
   timelineAssets: (path: string, thumbCount: number) =>
     invoke<TimelineAssets>("timeline_assets", { path, thumbCount }),

@@ -1,0 +1,544 @@
+// ScreenCutA 剪輯標註模型（v0.11.0）：標註掛在影片絕對時間上，
+// 座標為影片原始解析度像素；匯出時依保留段重映射到輸出時間軸燒錄。
+// 位置關鍵幀：keyframes [{t,x,y,width,height}]，幀間線性插值，
+// 讓馬賽克/模糊（及一般標註）跟隨移動物體。無關鍵幀 = 固定位置。
+// 本檔不依賴 DOM / Tauri，可由 node --test 驗證。
+
+import {
+  annotationSvgFragment, newId,
+  type Annotation, type Bounds, type Point,
+} from "./editor-model.ts";
+import type { Segment } from "./util.ts";
+
+export type VideoAnnKind =
+  | "rect" | "arrow" | "text" | "step" | "pen"
+  | "spotlight" | "subtitle" | "mosaic" | "blur";
+
+export interface AnnKeyframe {
+  /** 影片絕對時間（秒） */
+  t: number;
+  x: number; y: number; width: number; height: number;
+}
+
+export interface VideoAnnotation {
+  id: string;
+  kind: VideoAnnKind;
+  /** 出現/消失（影片絕對時間，秒） */
+  start: number;
+  end: number;
+  /** 淡入淡出 0.3 秒 */
+  fade: boolean;
+  color: string;
+  strokeWidth: number;
+  opacity: number;
+  /** 基準幾何（無關鍵幀時的固定位置；有關鍵幀時為建立當下幾何） */
+  x: number; y: number; width: number; height: number;
+  /** arrow 終點 */
+  x2: number; y2: number;
+  /** pen 點列（基準座標，關鍵幀只平移） */
+  points: Point[];
+  text: string;
+  fontSize: number;
+  /** step 號碼 */
+  value: number;
+  keyframes: AnnKeyframe[];
+}
+
+export const DEFAULT_ANN_SECS = 3;
+export const ANN_FADE_SECS = 0.3;
+export const MAX_VIDEO_ANNS = 64;
+export const MAX_KEYFRAMES = 200;
+export const MIN_ANN_SECS = 0.1;
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+export function makeVideoAnn(
+  kind: VideoAnnKind,
+  start: number,
+  duration: number,
+  geom: Partial<VideoAnnotation> = {},
+): VideoAnnotation {
+  const s = clamp(start, 0, Math.max(0, duration - MIN_ANN_SECS));
+  const ann: VideoAnnotation = {
+    id: newId(),
+    kind,
+    start: s,
+    end: clamp(s + DEFAULT_ANN_SECS, s + MIN_ANN_SECS, Math.max(s + MIN_ANN_SECS, duration)),
+    fade: true,
+    color: "#e11d48",
+    strokeWidth: 6,
+    opacity: 1,
+    x: 0, y: 0, width: 200, height: 120,
+    x2: 200, y2: 120,
+    points: [],
+    text: "",
+    fontSize: 48,
+    value: 1,
+    keyframes: [],
+    ...geom,
+  };
+  // 建立即在起點打第一個關鍵幀，之後拖曳調整自然累積
+  if (ann.keyframes.length === 0) {
+    ann.keyframes = [{ t: ann.start, x: ann.x, y: ann.y, width: ann.width, height: ann.height }];
+  }
+  return ann;
+}
+
+export function annVisibleAt(ann: VideoAnnotation, t: number): boolean {
+  return t >= ann.start && t < ann.end;
+}
+
+/** 預覽淡入淡出 alpha（0..1）；fade 關閉恆 1。 */
+export function annAlphaAt(ann: VideoAnnotation, t: number): number {
+  if (!ann.fade) return 1;
+  const d = Math.min(ANN_FADE_SECS, (ann.end - ann.start) / 2);
+  if (d <= 0) return 1;
+  if (t < ann.start + d) return clamp((t - ann.start) / d, 0, 1);
+  if (t > ann.end - d) return clamp((ann.end - t) / d, 0, 1);
+  return 1;
+}
+
+const sortedKfs = (ann: VideoAnnotation): AnnKeyframe[] =>
+  [...ann.keyframes].sort((a, b) => a.t - b.t);
+
+/** 時間 t 的幾何（關鍵幀線性插值；無關鍵幀回基準幾何）。 */
+export function geometryAt(ann: VideoAnnotation, t: number): Bounds {
+  const kfs = sortedKfs(ann);
+  if (kfs.length === 0) return { x: ann.x, y: ann.y, width: ann.width, height: ann.height };
+  const pick = (k: AnnKeyframe): Bounds =>
+    ({ x: k.x, y: k.y, width: k.width, height: k.height });
+  if (t <= kfs[0].t) return pick(kfs[0]);
+  const last = kfs[kfs.length - 1];
+  if (t >= last.t) return pick(last);
+  for (let i = 0; i + 1 < kfs.length; i++) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    if (t >= a.t && t <= b.t) {
+      const r = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
+      return {
+        x: a.x + (b.x - a.x) * r,
+        y: a.y + (b.y - a.y) * r,
+        width: a.width + (b.width - a.width) * r,
+        height: a.height + (b.height - a.height) * r,
+      };
+    }
+  }
+  return pick(last);
+}
+
+/**
+ * 在時間 t 設定幾何：該時間已有關鍵幀（±0.02s）就更新，否則新增。
+ * 拖曳調整位置/大小時呼叫——播放頭在哪，關鍵幀就打在哪。
+ */
+export function upsertKeyframe(
+  ann: VideoAnnotation,
+  t: number,
+  geom: Bounds,
+): VideoAnnotation {
+  const tt = clamp(t, ann.start, ann.end);
+  const kfs = sortedKfs(ann);
+  const idx = kfs.findIndex((k) => Math.abs(k.t - tt) <= 0.02);
+  const kf: AnnKeyframe = { t: idx >= 0 ? kfs[idx].t : tt, ...geom };
+  if (idx >= 0) kfs[idx] = kf;
+  else if (kfs.length < MAX_KEYFRAMES) kfs.push(kf);
+  else return ann;
+  return { ...ann, keyframes: kfs.sort((a, b) => a.t - b.t) };
+}
+
+/** 刪除關鍵幀（至少保留一個，刪到剩一個回原物件）。 */
+export function deleteKeyframe(ann: VideoAnnotation, t: number): VideoAnnotation {
+  if (ann.keyframes.length <= 1) return ann;
+  const kfs = ann.keyframes.filter((k) => Math.abs(k.t - t) > 0.02);
+  if (kfs.length === ann.keyframes.length || kfs.length === 0) return ann;
+  return { ...ann, keyframes: kfs };
+}
+
+/** 複製前一關鍵幀到時間 t（沒有前一幀時用插值幾何）。 */
+export function copyPrevKeyframe(ann: VideoAnnotation, t: number): VideoAnnotation {
+  const kfs = sortedKfs(ann);
+  const prev = [...kfs].reverse().find((k) => k.t < t - 0.02);
+  const geom = prev
+    ? { x: prev.x, y: prev.y, width: prev.width, height: prev.height }
+    : geometryAt(ann, t);
+  return upsertKeyframe(ann, t, geom);
+}
+
+/** 標註在時間 t 的實際繪製幾何（arrow/pen/step 依關鍵幀平移/縮放基準形狀）。 */
+export function annBoundsAt(ann: VideoAnnotation, t: number): Bounds {
+  return geometryAt(ann, t);
+}
+
+/**
+ * 把標註轉成編輯器 Annotation（時間 t 的幾何），供 SVG 預覽/燒錄 PNG 複用
+ * annotationSvgFragment。mosaic/blur/spotlight/subtitle 回 null（另行渲染）。
+ */
+export function toEditorAnnotation(ann: VideoAnnotation, t: number): Annotation | null {
+  const g = geometryAt(ann, t);
+  const base = {
+    id: ann.id, color: ann.color, strokeWidth: ann.strokeWidth,
+    opacity: ann.opacity, visible: true, locked: false,
+  };
+  switch (ann.kind) {
+    case "rect":
+      return { ...base, kind: "rect", ...g, filled: false };
+    case "arrow": {
+      // 基準向量 (x2-x, y2-y) 依關鍵幀寬高縮放
+      const sx = ann.width !== 0 ? g.width / ann.width : 1;
+      const sy = ann.height !== 0 ? g.height / ann.height : 1;
+      return {
+        ...base, kind: "arrow",
+        x1: g.x, y1: g.y,
+        x2: g.x + (ann.x2 - ann.x) * sx,
+        y2: g.y + (ann.y2 - ann.y) * sy,
+      };
+    }
+    case "pen": {
+      const dx = g.x - ann.x;
+      const dy = g.y - ann.y;
+      return {
+        ...base, kind: "pen",
+        points: ann.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+      };
+    }
+    case "text":
+      return {
+        ...base, kind: "text", ...g, text: ann.text, fontSize: ann.fontSize,
+        style: "outline", paperColor: "#fef3c7", seed: 0,
+        tornSides: { top: true, right: true, bottom: true, left: true },
+      };
+    case "step":
+      return {
+        ...base, kind: "step",
+        x: g.x + g.width / 2, y: g.y + g.height / 2,
+        radius: Math.max(8, Math.min(g.width, g.height) / 2),
+        value: ann.value, fontSize: ann.fontSize,
+      };
+    default:
+      return null;
+  }
+}
+
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+const num = (n: number) => String(Math.round(n * 100) / 100);
+
+/** 單一標註在時間 t 的 SVG 片段（全畫面座標）。 */
+export function videoAnnSvgFragment(
+  ann: VideoAnnotation,
+  t: number,
+  videoW: number,
+  videoH: number,
+): string {
+  const g = geometryAt(ann, t);
+  const opacity = num(ann.opacity);
+  switch (ann.kind) {
+    case "spotlight": {
+      // 壓暗全畫面、挖洞亮出框選區（evenodd）+ 邊框
+      const d = `M0 0H${num(videoW)}V${num(videoH)}H0Z ` +
+        `M${num(g.x)} ${num(g.y)}h${num(g.width)}v${num(g.height)}h${num(-g.width)}Z`;
+      return `<g opacity="${opacity}"><path d="${d}" fill="rgba(0,0,0,0.55)" fill-rule="evenodd"/>` +
+        `<rect x="${num(g.x)}" y="${num(g.y)}" width="${num(g.width)}" height="${num(g.height)}" fill="none" stroke="${ann.color}" stroke-width="${num(ann.strokeWidth)}"/></g>`;
+    }
+    case "subtitle": {
+      const lines = ann.text.split("\n");
+      const tspans = lines.map((line, i) =>
+        `<tspan x="${num(g.x + g.width / 2)}" dy="${i === 0 ? num(ann.fontSize) : num(ann.fontSize * 1.3)}">${esc(line) || " "}</tspan>`).join("");
+      return `<g opacity="${opacity}">` +
+        `<rect x="${num(g.x)}" y="${num(g.y)}" width="${num(g.width)}" height="${num(g.height)}" rx="${num(Math.min(16, g.height / 4))}" fill="rgba(0,0,0,0.65)"/>` +
+        `<text x="${num(g.x + g.width / 2)}" y="${num(g.y + Math.max(0, (g.height - lines.length * ann.fontSize * 1.3) / 2))}" text-anchor="middle" font-family="'Segoe UI','Microsoft JhengHei','PingFang TC','Noto Sans TC',sans-serif" font-size="${num(ann.fontSize)}" font-weight="700" fill="#ffffff">${tspans}</text></g>`;
+    }
+    case "mosaic":
+    case "blur": {
+      // 預覽示意（燒錄走 ffmpeg filter，不進 PNG）
+      const label = ann.kind === "mosaic" ? "MOSAIC" : "BLUR";
+      return `<g opacity="${opacity}">` +
+        `<rect x="${num(g.x)}" y="${num(g.y)}" width="${num(g.width)}" height="${num(g.height)}" fill="rgba(107,114,128,0.85)"/>` +
+        `<rect x="${num(g.x)}" y="${num(g.y)}" width="${num(g.width)}" height="${num(g.height)}" fill="none" stroke="${ann.color}" stroke-width="${num(Math.max(2, ann.strokeWidth / 2))}" stroke-dasharray="10 6"/>` +
+        `<text x="${num(g.x + g.width / 2)}" y="${num(g.y + g.height / 2)}" text-anchor="middle" dominant-baseline="central" font-family="'Segoe UI',sans-serif" font-size="${num(Math.max(14, Math.min(32, g.height / 3)))}" font-weight="700" fill="#ffffff">${label}</text></g>`;
+    }
+    default: {
+      const ed = toEditorAnnotation(ann, t);
+      return ed ? annotationSvgFragment(ed) : "";
+    }
+  }
+}
+
+/** 一組標註在時間 t 的全畫面透明 SVG（燒錄 PNG 來源）。 */
+export function buildVideoAnnSvg(
+  anns: readonly VideoAnnotation[],
+  t: number,
+  videoW: number,
+  videoH: number,
+): string {
+  const body = anns.map((a) => videoAnnSvgFragment(a, t, videoW, videoH)).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${num(videoW)}" height="${num(videoH)}" viewBox="0 0 ${num(videoW)} ${num(videoH)}">${body}</svg>`;
+}
+
+// ---------- 刪段重映射（絕對時間 → 輸出時間） ----------
+
+export interface BurnPoint { t: number; x: number; y: number; width: number; height: number }
+
+/** 一個標註在輸出時間軸上的一段（可能被刪段切成多段）。 */
+export interface BurnPiece {
+  ann: VideoAnnotation;
+  outStart: number;
+  outEnd: number;
+  /** 關鍵幀軌跡（輸出時間 + 來源解析度座標），供 ffmpeg 表達式 */
+  points: BurnPoint[];
+}
+
+export interface RemapResult {
+  pieces: BurnPiece[];
+  /** 完全落在刪除段、匯出不會出現的標註 */
+  dropped: VideoAnnotation[];
+  /** 部分被刪段裁掉的標註 */
+  clipped: VideoAnnotation[];
+}
+
+/**
+ * 標註絕對時間與保留段取交集，映射到輸出時間。
+ * points 含交集端點插值幾何 + 區間內關鍵幀，時間軸換算為輸出時間。
+ */
+export function remapAnnotations(
+  anns: readonly VideoAnnotation[],
+  segments: readonly Segment[],
+): RemapResult {
+  const pieces: BurnPiece[] = [];
+  const dropped: VideoAnnotation[] = [];
+  const clipped: VideoAnnotation[] = [];
+  // 每段在輸出時間軸的起點
+  const offsets: number[] = [];
+  let acc = 0;
+  for (const seg of segments) {
+    offsets.push(acc);
+    acc += Math.max(0, seg.end - seg.start);
+  }
+  for (const ann of anns) {
+    let kept = 0;
+    segments.forEach((seg, i) => {
+      const s = Math.max(ann.start, seg.start);
+      const e = Math.min(ann.end, seg.end);
+      if (e - s < 0.01) return;
+      kept += e - s;
+      const toOut = (t: number) => offsets[i] + (t - seg.start);
+      const times = [s, ...sortedKfs(ann).map((k) => k.t).filter((t) => t > s && t < e), e];
+      const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t) }));
+      pieces.push({ ann, outStart: toOut(s), outEnd: toOut(e), points });
+    });
+    if (kept < 0.01) dropped.push(ann);
+    else if (kept < ann.end - ann.start - 0.01) clipped.push(ann);
+  }
+  return { pieces, dropped, clipped };
+}
+
+/** 標註是否有移動關鍵幀（多於一個且幾何有變化）。 */
+export function hasMotion(ann: VideoAnnotation): boolean {
+  const kfs = sortedKfs(ann);
+  if (kfs.length < 2) return false;
+  const first = kfs[0];
+  return kfs.some((k) =>
+    Math.abs(k.x - first.x) > 0.5 || Math.abs(k.y - first.y) > 0.5 ||
+    Math.abs(k.width - first.width) > 0.5 || Math.abs(k.height - first.height) > 0.5);
+}
+
+/**
+ * 靜態標註燒錄分組：同輸出區間、同 fade、無移動的一般標註合併成一張 PNG；
+ * 有移動的各自一張（overlay 位置隨時間表達式）；mosaic/blur 不進 PNG。
+ */
+export interface StaticBurnGroup {
+  anns: VideoAnnotation[];
+  outStart: number;
+  outEnd: number;
+  fade: boolean;
+  /** 有移動時的位置軌跡（單一標註）；無移動為 null（全畫面 PNG） */
+  points: BurnPoint[] | null;
+  /** 有移動時的 PNG 邊界（來源座標，含描邊 padding） */
+  bounds: Bounds | null;
+  pad: number;
+  /** 有移動時第一個軌跡點幾何（PNG 繪製基準） */
+  first: BurnPoint | null;
+}
+
+export function groupStaticPieces(
+  pieces: readonly BurnPiece[],
+  videoW = 0,
+  videoH = 0,
+): StaticBurnGroup[] {
+  const groups: StaticBurnGroup[] = [];
+  const byKey = new Map<string, StaticBurnGroup>();
+  for (const piece of pieces) {
+    const { ann } = piece;
+    if (ann.kind === "mosaic" || ann.kind === "blur") continue;
+    if (hasMotion(ann)) {
+      const first = piece.points[0];
+      if (ann.kind === "spotlight" && videoW > 0 && videoH > 0) {
+        // 移動聚光燈：PNG 做成超大畫布（四周各多一整個畫面壓暗），
+        // overlay 只平移不縮放，洞跟著走且壓暗永遠蓋滿畫面。
+        // 洞大小以第一點為準（移動中改大小不反映，位置正確優先）。
+        const bounds = {
+          x: first.x - videoW,
+          y: first.y - videoH,
+          width: videoW * 2 + Math.abs(first.width),
+          height: videoH * 2 + Math.abs(first.height),
+        };
+        groups.push({
+          anns: [ann],
+          outStart: piece.outStart,
+          outEnd: piece.outEnd,
+          fade: ann.fade,
+          points: piece.points.map((p) => ({
+            t: p.t,
+            x: p.x - videoW,
+            y: p.y - videoH,
+            width: bounds.width,
+            height: bounds.height,
+          })),
+          bounds,
+          pad: 0,
+          first,
+        });
+        continue;
+      }
+      // PNG 只畫標註本身（邊界聯集 + padding），overlay 位置跟著關鍵幀走
+      const pad = Math.max(ann.strokeWidth * 2, 16);
+      // PNG 以第一個軌跡點幾何繪製（原點移到 pad,pad）；overlay 位置/尺寸
+      // 隨軌跡點插值，尺寸變化以 scale 表達式拉伸 PNG 近似
+      groups.push({
+        anns: [ann],
+        outStart: piece.outStart,
+        outEnd: piece.outEnd,
+        fade: ann.fade,
+        points: piece.points.map((p) => ({
+          t: p.t,
+          x: Math.min(p.x, p.x + p.width) - pad,
+          y: Math.min(p.y, p.y + p.height) - pad,
+          width: Math.abs(p.width) + pad * 2,
+          height: Math.abs(p.height) + pad * 2,
+        })),
+        bounds: {
+          x: Math.min(first.x, first.x + first.width) - pad,
+          y: Math.min(first.y, first.y + first.height) - pad,
+          width: Math.abs(first.width) + pad * 2,
+          height: Math.abs(first.height) + pad * 2,
+        },
+        pad,
+        first,
+      });
+      continue;
+    }
+    const key = `${piece.outStart.toFixed(3)}|${piece.outEnd.toFixed(3)}|${ann.fade}`;
+    const existing = byKey.get(key);
+    if (existing) existing.anns.push(ann);
+    else {
+      const group: StaticBurnGroup = {
+        anns: [ann], outStart: piece.outStart, outEnd: piece.outEnd,
+        fade: ann.fade, points: null, bounds: null, pad: 0, first: null,
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+  }
+  return groups;
+}
+
+/** 時間軸標註軌 lane 分配（重疊標註分行），回傳 annId → lane。 */
+export function assignLanes(anns: readonly VideoAnnotation[]): Map<string, number> {
+  const lanes = new Map<string, number>();
+  const laneEnds: number[] = [];
+  for (const ann of [...anns].sort((a, b) => a.start - b.start)) {
+    let lane = laneEnds.findIndex((end) => end <= ann.start + 0.001);
+    if (lane < 0) {
+      lane = laneEnds.length;
+      laneEnds.push(ann.end);
+    } else {
+      laneEnds[lane] = ann.end;
+    }
+    lanes.set(ann.id, lane);
+  }
+  return lanes;
+}
+
+// ---------- 手動拖移錄軌（track recording） ----------
+
+/** 錄軌取樣點（播放同時拖移，依時間記錄幾何）。 */
+export interface TrackSample { t: number; x: number; y: number; width: number; height: number }
+
+/**
+ * 錄軌取樣轉關鍵幀：依時間排序、去重（同時間保留最後）、
+ * 移動平均平滑（window 奇數，端點保留），再以最小間隔/位移抽稀
+ * （預設每 0.1 秒或位移 >2px 才留一幀），避免關鍵幀爆炸。
+ * 軌道本質就是密集關鍵幀，之後可切回關鍵幀編輯微調。
+ */
+export function trackToKeyframes(
+  samples: readonly TrackSample[],
+  opts: { minInterval?: number; minMove?: number; smoothWindow?: number } = {},
+): AnnKeyframe[] {
+  const minInterval = opts.minInterval ?? 0.1;
+  const minMove = opts.minMove ?? 2;
+  const win = Math.max(1, opts.smoothWindow ?? 5);
+  const sorted = [...samples]
+    .filter((s) => [s.t, s.x, s.y, s.width, s.height].every(Number.isFinite))
+    .sort((a, b) => a.t - b.t);
+  if (sorted.length === 0) return [];
+  // 同時間去重保留最後
+  const dedup: TrackSample[] = [];
+  for (const s of sorted) {
+    if (dedup.length && Math.abs(dedup[dedup.length - 1].t - s.t) < 1e-6) {
+      dedup[dedup.length - 1] = s;
+    } else dedup.push(s);
+  }
+  // 移動平均平滑（x/y；寬高不平滑，保留使用者調整）
+  const half = Math.floor(win / 2);
+  const smoothed = dedup.map((s, i) => {
+    if (win <= 1 || i === 0 || i === dedup.length - 1) return s;
+    let x = 0; let y = 0; let n = 0;
+    for (let j = Math.max(0, i - half); j <= Math.min(dedup.length - 1, i + half); j++) {
+      x += dedup[j].x; y += dedup[j].y; n++;
+    }
+    return { ...s, x: x / n, y: y / n };
+  });
+  // 抽稀：首尾必留，中間間隔與位移都達門檻才留
+  const out: AnnKeyframe[] = [];
+  for (let i = 0; i < smoothed.length; i++) {
+    const s = smoothed[i];
+    if (i === 0 || i === smoothed.length - 1) {
+      out.push({ ...s });
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const moved = Math.hypot(s.x - prev.x, s.y - prev.y);
+    const resized = Math.abs(s.width - prev.width) > 1 || Math.abs(s.height - prev.height) > 1;
+    if ((s.t - prev.t >= minInterval && moved >= minMove) || resized) {
+      out.push({ ...s });
+    }
+  }
+  return out.slice(0, MAX_KEYFRAMES);
+}
+
+/** 把錄軌結果套到標註：取代區間內關鍵幀（區間外保留），回傳新標註。 */
+export function applyTrack(
+  ann: VideoAnnotation,
+  samples: readonly TrackSample[],
+): VideoAnnotation {
+  const trackKfs = trackToKeyframes(samples)
+    .filter((k) => k.t >= ann.start - 0.001 && k.t <= ann.end + 0.001)
+    .map((k) => ({ ...k, t: clamp(k.t, ann.start, ann.end) }));
+  if (trackKfs.length === 0) return ann;
+  const outside = ann.keyframes.filter(
+    (k) => k.t < trackKfs[0].t - 0.02 || k.t > trackKfs[trackKfs.length - 1].t + 0.02,
+  );
+  return {
+    ...ann,
+    keyframes: [...outside, ...trackKfs].sort((a, b) => a.t - b.t),
+  };
+}
+
+/** 清除軌道/關鍵幀，回到固定位置（保留目前幾何一幀）。 */
+export function clearKeyframes(ann: VideoAnnotation, atTime: number): VideoAnnotation {
+  const g = geometryAt(ann, atTime);
+  return {
+    ...ann, ...g,
+    keyframes: [{ t: ann.start, ...g }],
+  };
+}

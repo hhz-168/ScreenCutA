@@ -740,6 +740,417 @@ pub fn pick_encoder(encoders_output: &str) -> &'static str {
     "mpeg4"
 }
 
+
+// ---------- 剪輯標註燒錄（v0.11.0） ----------
+
+/// 燒錄軌跡點（輸出時間 + 來源解析度座標）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnPoint {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 靜態標註 PNG（前端預渲染透明圖）。points 空 = 全畫面圖；
+/// 有 points = 移動標註，overlay 位置/尺寸隨軌跡插值。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnImage {
+    pub png_base64: String,
+    pub start: f64,
+    pub end: f64,
+    pub fade: bool,
+    #[serde(default)]
+    pub points: Vec<BurnPoint>,
+}
+
+/// 馬賽克/模糊遮罩（固定或關鍵幀跟隨，crop 座標隨時間表達式）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskRegion {
+    pub kind: String,
+    pub start: f64,
+    pub end: f64,
+    pub fade: bool,
+    pub points: Vec<BurnPoint>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnPayload {
+    #[serde(default)]
+    pub images: Vec<BurnImage>,
+    #[serde(default)]
+    pub masks: Vec<MaskRegion>,
+}
+
+impl BurnPayload {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.masks.is_empty()
+    }
+}
+
+pub const MAX_BURN_ITEMS: usize = 64;
+pub const MAX_BURN_POINTS: usize = 400;
+
+fn validate_burn_interval(start: f64, end: f64, kept: f64) -> Result<(), String> {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+        return Err("標註時間區間不合法".into());
+    }
+    if kept > 0.0 && end > kept + 0.5 {
+        return Err("標註時間超出匯出長度".into());
+    }
+    Ok(())
+}
+
+fn validate_burn_points(points: &[BurnPoint]) -> Result<(), String> {
+    if points.len() > MAX_BURN_POINTS {
+        return Err("標註關鍵幀太多".into());
+    }
+    let mut prev_t = f64::NEG_INFINITY;
+    for p in points {
+        if ![p.t, p.x, p.y, p.width, p.height].iter().all(|v| v.is_finite()) {
+            return Err("標註座標不合法".into());
+        }
+        if p.t < prev_t - 1e-9 {
+            return Err("標註關鍵幀時間未排序".into());
+        }
+        prev_t = p.t;
+    }
+    Ok(())
+}
+
+pub fn validate_burn(payload: &BurnPayload, kept_secs: f64) -> Result<(), String> {
+    if payload.images.len() + payload.masks.len() > MAX_BURN_ITEMS {
+        return Err(format!("標註太多（上限 {MAX_BURN_ITEMS} 個）"));
+    }
+    for img in &payload.images {
+        validate_burn_interval(img.start, img.end, kept_secs)?;
+        validate_burn_points(&img.points)?;
+    }
+    for mask in &payload.masks {
+        if mask.kind != "mosaic" && mask.kind != "blur" {
+            return Err(format!("未知的遮罩種類：{}", mask.kind));
+        }
+        if mask.points.is_empty() {
+            return Err("遮罩缺少位置".into());
+        }
+        validate_burn_interval(mask.start, mask.end, kept_secs)?;
+        validate_burn_points(&mask.points)?;
+    }
+    Ok(())
+}
+
+/// 預設縮放後輸出尺寸（與 scale_filter 同邏輯：只縮不放大、偶數邊）。
+pub fn output_dims(src_w: u32, src_h: u32, max_height: Option<u32>) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (src_w, src_h);
+    }
+    let factor = match max_height {
+        Some(h) => (h as f64 / src_h as f64).min(1.0),
+        None => 1.0,
+    };
+    let w = ((src_w as f64 * factor / 2.0).trunc() as u32 * 2).max(2);
+    let h = ((src_h as f64 * factor / 2.0).trunc() as u32 * 2).max(2);
+    (w, h)
+}
+
+fn fnum(v: f64) -> String {
+    format!("{:.2}", v)
+}
+
+/// 分段線性插值 ffmpeg 表達式（t 為輸出時間）。
+fn lerp_expr(points: &[(f64, f64)]) -> String {
+    if points.is_empty() {
+        return "0".into();
+    }
+    if points.len() == 1 {
+        return fnum(points[0].1);
+    }
+    // 由後往前組巢狀 if(lt(t,ti), 線段, 其餘)
+    let mut expr = fnum(points[points.len() - 1].1);
+    for i in (0..points.len() - 1).rev() {
+        let (t0, v0) = points[i];
+        let (t1, v1) = points[i + 1];
+        let seg = if (t1 - t0).abs() < 1e-9 {
+            fnum(v1)
+        } else {
+            format!(
+                "({}+({})*(t-{})/{})",
+                fnum(v0),
+                fnum(v1 - v0),
+                fnum(t0),
+                fnum(t1 - t0)
+            )
+        };
+        expr = format!("if(lt(t,{}),{},{})", fnum(t1), seg, expr);
+    }
+    expr
+}
+
+fn fade_filters(start: f64, end: f64, fade: bool) -> String {
+    if !fade {
+        return String::new();
+    }
+    let d = 0.3_f64.min((end - start) / 2.0);
+    if d <= 0.01 {
+        return String::new();
+    }
+    format!(
+        ",fade=t=in:st={}:d={}:alpha=1,fade=t=out:st={}:d={}:alpha=1",
+        secs(start),
+        secs(d),
+        secs((end - d).max(start)),
+        secs(d)
+    )
+}
+
+/// 標註燒錄 filter_complex：保留段拼接為底，依序疊靜態 PNG、
+/// 最後疊馬賽克/模糊（隱私優先，遮罩在最上層）。
+/// 回傳 (filter, 視訊輸出標籤)。image_paths 與 payload.images 一一對應
+/// （輸入索引 1..=n，0 為來源影片）。
+pub fn burn_filter(
+    segments: &[Segment],
+    has_audio: bool,
+    max_height: Option<u32>,
+    src_w: u32,
+    src_h: u32,
+    payload: &BurnPayload,
+) -> (String, String) {
+    let (out_w, out_h) = output_dims(src_w, src_h, max_height);
+    let sx = if src_w > 0 { out_w as f64 / src_w as f64 } else { 1.0 };
+    let sy = if src_h > 0 { out_h as f64 / src_h as f64 } else { 1.0 };
+    let base = segments_filter(segments, has_audio, max_height)
+        .replace("[vout]", "[vbase0]");
+    let mut parts = vec![base];
+    let mut cur = 0usize;
+    for (i, img) in payload.images.iter().enumerate() {
+        let input = i + 1;
+        let fade = fade_filters(img.start, img.end, img.fade);
+        if img.points.is_empty() {
+            // 全畫面 PNG：scale2ref 對齊底圖尺寸（720p/480p 自動等比）
+            parts.push(format!("[{input}:v]format=rgba{fade}[ov{i}]"));
+            parts.push(format!(
+                "[ov{i}][vbase{cur}]scale2ref[ovs{i}][vbaser{cur}]"
+            ));
+            parts.push(format!(
+                "[vbaser{cur}][ovs{i}]overlay=0:0:enable='between(t,{},{})'[vbase{}]",
+                secs(img.start),
+                secs(img.end),
+                cur + 1
+            ));
+        } else {
+            let xs: Vec<(f64, f64)> = img.points.iter().map(|p| (p.t, p.x * sx)).collect();
+            let ys: Vec<(f64, f64)> = img.points.iter().map(|p| (p.t, p.y * sy)).collect();
+            let ws: Vec<(f64, f64)> = img
+                .points
+                .iter()
+                .map(|p| (p.t, (p.width * sx).max(2.0)))
+                .collect();
+            let hs: Vec<(f64, f64)> = img
+                .points
+                .iter()
+                .map(|p| (p.t, (p.height * sy).max(2.0)))
+                .collect();
+            parts.push(format!(
+                "[{input}:v]format=rgba{fade},scale=w='{}':h='{}':eval=frame[ov{i}]",
+                lerp_expr(&ws),
+                lerp_expr(&hs)
+            ));
+            parts.push(format!(
+                "[vbase{cur}][ov{i}]overlay=x='{}':y='{}':enable='between(t,{},{})'[vbase{}]",
+                lerp_expr(&xs),
+                lerp_expr(&ys),
+                secs(img.start),
+                secs(img.end),
+                cur + 1
+            ));
+        }
+        cur += 1;
+    }
+    for (i, mask) in payload.masks.iter().enumerate() {
+        // 座標夾進輸出畫面，插值不超出
+        let clamp_pts: Vec<BurnPoint> = mask
+            .points
+            .iter()
+            .map(|p| {
+                let x = (p.x * sx).clamp(0.0, (out_w.saturating_sub(2)) as f64);
+                let y = (p.y * sy).clamp(0.0, (out_h.saturating_sub(2)) as f64);
+                BurnPoint {
+                    t: p.t,
+                    x,
+                    y,
+                    width: (p.width * sx).clamp(2.0, (out_w as f64 - x).max(2.0)),
+                    height: (p.height * sy).clamp(2.0, (out_h as f64 - y).max(2.0)),
+                }
+            })
+            .collect();
+        let xs: Vec<(f64, f64)> = clamp_pts.iter().map(|p| (p.t, p.x)).collect();
+        let ys: Vec<(f64, f64)> = clamp_pts.iter().map(|p| (p.t, p.y)).collect();
+        let ws: Vec<(f64, f64)> = clamp_pts.iter().map(|p| (p.t, p.width)).collect();
+        let hs: Vec<(f64, f64)> = clamp_pts.iter().map(|p| (p.t, p.height)).collect();
+        let effect = if mask.kind == "mosaic" {
+            let block = ((16.0 * sx).round() as u32).clamp(4, 64);
+            format!("pixelize={block}:{block}")
+        } else {
+            let sigma = (20.0 * sx).clamp(5.0, 60.0);
+            format!("gblur=sigma={}", fnum(sigma))
+        };
+        let fade = fade_filters(mask.start, mask.end, mask.fade);
+        // crop w/h 表達式在 init 求值（t 未知會壞），改固定最大值裁切，
+        // x/y 表達式逐幀跟隨，尺寸變化再 scale 表達式拉伸
+        let crop_w = clamp_pts.iter().map(|p| p.width).fold(2.0_f64, f64::max).ceil();
+        let crop_h = clamp_pts.iter().map(|p| p.height).fold(2.0_f64, f64::max).ceil();
+        parts.push(format!("[vbase{cur}]split=2[mb{i}][mc{i}]"));
+        parts.push(format!(
+            "[mc{i}]crop=w={}:h={}:x='({})-({}-({}))/2':y='({})-({}-({}))/2',{effect},scale=w='{}':h='{}':eval=frame,format=rgba{fade}[mm{i}]",
+            fnum(crop_w),
+            fnum(crop_h),
+            lerp_expr(&xs),
+            fnum(crop_w),
+            lerp_expr(&ws),
+            lerp_expr(&ys),
+            fnum(crop_h),
+            lerp_expr(&hs),
+            lerp_expr(&ws),
+            lerp_expr(&hs)
+        ));
+        parts.push(format!(
+            "[mb{i}][mm{i}]overlay=x='{}':y='{}':enable='between(t,{},{})'[vbase{}]",
+            lerp_expr(&xs),
+            lerp_expr(&ys),
+            secs(mask.start),
+            secs(mask.end),
+            cur + 1
+        ));
+        cur += 1;
+    }
+    (parts.join(";"), format!("vbase{cur}"))
+}
+
+fn burn_image_inputs(image_paths: &[String], kept_secs: f64) -> Vec<String> {
+    let mut args = Vec::new();
+    for path in image_paths {
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            "30".into(),
+            "-t".into(),
+            secs(kept_secs.max(0.1)),
+            "-i".into(),
+            path.clone(),
+        ]);
+    }
+    args
+}
+
+/// 有標註的 MP4 匯出（一律 re-encode）。image_paths 為暫存 PNG 路徑。
+#[allow(clippy::too_many_arguments)]
+pub fn export_segments_annotated_args(
+    input: &str,
+    output: &str,
+    segments: &[Segment],
+    preset: &str,
+    has_audio: bool,
+    encoder: &str,
+    src_w: u32,
+    src_h: u32,
+    image_paths: &[String],
+    payload: &BurnPayload,
+) -> Result<Vec<String>, String> {
+    let max_height = preset_max_height(preset)?;
+    let kept = segments_total_secs(segments);
+    validate_burn(payload, kept)?;
+    if image_paths.len() != payload.images.len() {
+        return Err("標註圖片數量不一致".into());
+    }
+    let (filter, vlabel) = burn_filter(segments, has_audio, max_height, src_w, src_h, payload);
+    let (crf, bitrate) = match preset {
+        "720p" => (20, "5M"),
+        "480p" => (22, "2.5M"),
+        _ => (18, "10M"),
+    };
+    let mut args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
+        "-i".into(),
+        input.into(),
+    ];
+    args.extend(burn_image_inputs(image_paths, kept));
+    args.extend(["-filter_complex".into(), filter, "-map".into(), format!("[{vlabel}]")]);
+    if has_audio {
+        args.extend(["-map".into(), "[aout]".into()]);
+    }
+    args.extend(["-c:v".into(), encoder.into()]);
+    args.extend(encoder_quality_args_br(encoder, crf, bitrate));
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    if has_audio {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-ar".into(),
+            "48000".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+    args.extend(["-movflags".into(), "+faststart".into(), output.into()]);
+    Ok(args)
+}
+
+/// 有標註的 GIF 匯出：燒錄後 fps/scale/palette。
+#[allow(clippy::too_many_arguments)]
+pub fn gif_segments_annotated_args(
+    input: &str,
+    output: &str,
+    segments: &[Segment],
+    width: u32,
+    fps: u32,
+    src_w: u32,
+    src_h: u32,
+    image_paths: &[String],
+    payload: &BurnPayload,
+) -> Result<Vec<String>, String> {
+    let kept = segments_total_secs(segments);
+    validate_burn(payload, kept)?;
+    if image_paths.len() != payload.images.len() {
+        return Err("標註圖片數量不一致".into());
+    }
+    let width = even_down(width.clamp(80, 1920));
+    let fps = fps.clamp(1, 30);
+    let (filter, vlabel) = burn_filter(segments, false, None, src_w, src_h, payload);
+    let filter = format!(
+        "{filter};[{vlabel}]fps={fps},scale={width}:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse[vout]"
+    );
+    let mut args = vec![
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-n".into(),
+        "-i".into(),
+        input.into(),
+    ];
+    args.extend(burn_image_inputs(image_paths, kept));
+    args.extend([
+        "-filter_complex".into(),
+        filter,
+        "-map".into(),
+        "[vout]".into(),
+        "-loop".into(),
+        "0".into(),
+        output.into(),
+    ]);
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1457,115 @@ mod tests {
         assert_eq!(waveform_sample_rate(3600.0), 555);
         assert_eq!(clamp_thumb_count(1000), 60);
         assert_eq!(clamp_thumb_count(1), 8);
+    }
+
+    #[test]
+    fn burn_filter_mosaic_keyframes_and_scale() {
+        let segs = [Segment { start: 0.0, end: 6.0 }];
+        let payload = BurnPayload {
+            images: vec![BurnImage {
+                png_base64: String::new(), start: 1.0, end: 4.0, fade: true, points: vec![],
+            }],
+            masks: vec![MaskRegion {
+                kind: "mosaic".into(), start: 0.0, end: 6.0, fade: false,
+                points: vec![
+                    BurnPoint { t: 0.0, x: 0.0, y: 100.0, width: 200.0, height: 200.0 },
+                    BurnPoint { t: 3.0, x: 900.0, y: 100.0, width: 200.0, height: 200.0 },
+                ],
+            }],
+        };
+        // 720p：1920x1080 -> 1280x720，座標 x900 -> 600
+        let args = export_segments_annotated_args(
+            "in.mp4", "out.mp4", &segs, "720p", true, "libx264",
+            1920, 1080, &["ann.png".into()], &payload,
+        ).unwrap();
+        let filter = args.iter().find(|a| a.contains("pixelize")).unwrap();
+        assert!(filter.contains("scale2ref"), "{filter}");
+        assert!(filter.contains("fade=t=in:st=1.000:d=0.300:alpha=1"), "{filter}");
+        assert!(filter.contains("between(t,1.000,4.000)"), "{filter}");
+        assert!(filter.contains("600.00"), "mosaic x 應縮放至 600: {filter}");
+        assert!(filter.contains("if(lt(t,3.00)"), "{filter}");
+        assert!(!args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert_eq!(output_dims(1920, 1080, Some(720)), (1280, 720));
+        assert_eq!(output_dims(1280, 720, Some(720)), (1280, 720));
+        assert_eq!(output_dims(854, 480, None), (854, 480));
+    }
+
+    #[test]
+    fn burn_validation_and_lerp() {
+        assert_eq!(lerp_expr(&[(0.0, 5.0)]), "5.00");
+        let e = lerp_expr(&[(0.0, 0.0), (2.0, 100.0), (4.0, 100.0)]);
+        assert!(e.contains("if(lt(t,2.00)"), "{e}");
+        let bad = BurnPayload {
+            images: vec![],
+            masks: vec![MaskRegion {
+                kind: "mosaic".into(), start: 5.0, end: 4.0, fade: false,
+                points: vec![BurnPoint { t: 0.0, x: 0.0, y: 0.0, width: 10.0, height: 10.0 }],
+            }],
+        };
+        assert!(validate_burn(&bad, 10.0).is_err());
+        let bad_kind = BurnPayload {
+            images: vec![],
+            masks: vec![MaskRegion {
+                kind: "sparkle".into(), start: 0.0, end: 1.0, fade: false,
+                points: vec![BurnPoint { t: 0.0, x: 0.0, y: 0.0, width: 10.0, height: 10.0 }],
+            }],
+        };
+        assert!(validate_burn(&bad_kind, 10.0).is_err());
+    }
+
+    /// 整合驗證（env gated）：SCREENCUTA_BURN_DEMO=ffmpeg|input|output|pngdir
+    /// demo 影片為移動白方塊，馬賽克關鍵幀跟隨 + 靜態標註 PNG 燒錄。
+    #[test]
+    fn burn_demo_export_env() {
+        let Ok(spec) = std::env::var("SCREENCUTA_BURN_DEMO") else { return };
+        let parts: Vec<&str> = spec.split('|').collect();
+        assert_eq!(parts.len(), 4);
+        let (ffmpeg, input, output, pngdir) = (parts[0], parts[1], parts[2], parts[3]);
+        let segs = [Segment { start: 0.0, end: 6.0 }];
+        let payload = BurnPayload {
+            images: vec![
+                BurnImage {
+                    png_base64: String::new(), start: 0.5, end: 3.5, fade: true, points: vec![],
+                },
+                BurnImage {
+                    png_base64: String::new(), start: 1.0, end: 4.0, fade: false,
+                    points: vec![
+                        BurnPoint { t: 1.0, x: 50.0, y: 400.0, width: 220.0, height: 80.0 },
+                        BurnPoint { t: 4.0, x: 650.0, y: 400.0, width: 220.0, height: 80.0 },
+                    ],
+                },
+            ],
+            masks: vec![MaskRegion {
+                kind: "mosaic".into(), start: 0.0, end: 6.0, fade: false,
+                points: vec![
+                    BurnPoint { t: 0.0, x: 80.0, y: 80.0, width: 160.0, height: 160.0 },
+                    BurnPoint { t: 3.0, x: 680.0, y: 80.0, width: 160.0, height: 160.0 },
+                    BurnPoint { t: 6.0, x: 80.0, y: 80.0, width: 160.0, height: 160.0 },
+                ],
+            }],
+        };
+        // 與 lib.rs run_burn_export 相同兩 pass：先遮罩、後靜態圖
+        let intermediate = format!("{pngdir}/intermediate.mp4");
+        let _ = std::fs::remove_file(&intermediate);
+        let mask_payload = BurnPayload { images: vec![], masks: payload.masks.clone() };
+        let args = export_segments_annotated_args(
+            input, &intermediate, &segs, "original", true, "libopenh264",
+            1280, 720, &[], &mask_payload,
+        ).unwrap();
+        let status = std::process::Command::new(ffmpeg).args(&args).status().unwrap();
+        assert!(status.success(), "ffmpeg mask pass failed: {args:?}");
+        let image_payload = BurnPayload { images: payload.images.clone(), masks: vec![] };
+        let image_paths = vec![
+            format!("{pngdir}/static.png"),
+            format!("{pngdir}/moving.png"),
+        ];
+        let args = export_segments_annotated_args(
+            &intermediate, output, &segs, "original", true, "libopenh264",
+            1280, 720, &image_paths, &image_payload,
+        ).unwrap();
+        let status = std::process::Command::new(ffmpeg).args(&args).status().unwrap();
+        assert!(status.success(), "ffmpeg image pass failed: {args:?}");
     }
 
 }

@@ -10,7 +10,7 @@ mod util;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -73,6 +73,8 @@ struct AppState {
     /// 目前已註冊的快捷鍵（action, shortcut），供交易式換綁
     hotkeys: Mutex<Vec<(String, Shortcut)>>,
     tray_ok: AtomicBool,
+    magnifier: Arc<record::MagnifierShared>,
+    magnifier_generation: AtomicUsize,
     /// 程式主動關閉 overlay 的次數（Destroyed 事件要忽略的數量）
     overlay_suppress_cleanup: AtomicUsize,
 }
@@ -85,6 +87,8 @@ impl Default for AppState {
             record_session: Mutex::new(None),
             hotkeys: Mutex::new(Vec::new()),
             tray_ok: AtomicBool::new(false),
+            magnifier: Arc::new(record::MagnifierShared::default()),
+            magnifier_generation: AtomicUsize::new(0),
             overlay_suppress_cleanup: AtomicUsize::new(0),
         }
     }
@@ -429,12 +433,17 @@ fn start_recording_inner(
     let app_error = app.clone();
     let (audio_mode, fps) = overrides
         .unwrap_or_else(|| (audio::AudioMode::parse(&s.record_audio), s.record_fps));
+    let app_mag = app.clone();
     let result = record::start_recording(
         target,
         fps,
         audio_mode,
         &s.video_dir,
         &s.ffmpeg_path,
+        state.magnifier.clone(),
+        move |b64| {
+            let _ = app_mag.emit("magnifier-frame", b64);
+        },
         move |elapsed, paused| {
             let _ = app_tick.emit(
                 "recording-tick",
@@ -865,7 +874,12 @@ fn prepare_fullscreen(app: &AppHandle, monitor_id: Option<u32>) -> Result<Record
     let geom = monitor_geom(&monitor);
     prepare_recording(
         app,
-        RecordTarget { monitor_id: Some(geom.id), region: None, scale_factor: geom.scale },
+        RecordTarget {
+            monitor_id: Some(geom.id),
+            region: None,
+            scale_factor: geom.scale,
+            monitor_origin: (geom.x * geom.scale, geom.y * geom.scale),
+        },
         geom,
         None,
     )
@@ -1049,6 +1063,7 @@ fn hotkey_action_handler(app: &AppHandle, action: &'static str, shortcut: Shortc
                     }
                 },
                 "record" => toggle_recording(&app),
+                "magnifier" => toggle_magnifier(&app),
                 _ => {}
             });
         })
@@ -1059,6 +1074,7 @@ fn action_static(action: &str) -> &'static str {
     match action {
         "region" => "region",
         "fullscreen" => "fullscreen",
+        "magnifier" => "magnifier",
         _ => "record",
     }
 }
@@ -1071,6 +1087,7 @@ fn register_hotkeys(app: &AppHandle, settings: &Settings) -> Result<(), String> 
         ("region", settings.hotkey_region.trim().to_string()),
         ("fullscreen", settings.hotkey_fullscreen.trim().to_string()),
         ("record", settings.hotkey_record.trim().to_string()),
+        ("magnifier", settings.hotkey_magnifier.trim().to_string()),
     ];
     // 解析 + 重複綁定驗證
     let mut parsed: Vec<(&'static str, Shortcut)> = Vec::new();
@@ -1140,6 +1157,149 @@ fn register_hotkeys(app: &AppHandle, settings: &Settings) -> Result<(), String> 
         .map(|(a, sc)| (a.to_string(), sc))
         .collect();
     Ok(())
+}
+
+
+/// 放大鏡切換（熱鍵）：預覽鏡片視窗 content_protected 不入鏡、click-through
+/// 跟隨游標；錄製時鏡片由 record 執行緒合成進幀（無回授）。
+/// 未錄製時 poller 以截圖裁切餵預覽（10fps）。
+fn toggle_magnifier(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mag = state.magnifier.clone();
+    let now_on = !mag.enabled.load(Ordering::SeqCst);
+    mag.enabled.store(now_on, Ordering::SeqCst);
+    let generation = state
+        .magnifier_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    if !now_on {
+        if let Some(win) = app.get_webview_window("magnifier") {
+            let _ = win.close();
+        }
+        return;
+    }
+    let s = settings::load(app);
+    *lock(&mag.zoom) = s.magnifier_zoom;
+    *lock(&mag.diameter) = s.magnifier_diameter;
+    let diameter = s.magnifier_diameter as f64;
+    let degraded = !transparency::transparent_windows_ok();
+    match app.get_webview_window("magnifier") {
+        Some(win) => {
+            let _ = win.set_size(LogicalSize::new(diameter, diameter));
+            let _ = win.show();
+        }
+        None => {
+            let win = WebviewWindowBuilder::new(app, "magnifier", WebviewUrl::App("magnifier".into()))
+                .title("ScreenCutA Magnifier")
+                .decorations(false)
+                .transparent(!degraded)
+                .background_color(if degraded {
+                    Color(24, 27, 34, 255)
+                } else {
+                    Color(0, 0, 0, 0)
+                })
+                .no_redirection_bitmap(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .content_protected(!verify_no_protect())
+                .inner_size(diameter, diameter)
+                .build();
+            match win {
+                Ok(win) => {
+                    if !degraded {
+                        transparency::apply_macos_clear_window(&win);
+                    }
+                    let _ = win.set_ignore_cursor_events(true);
+                }
+                Err(e) => {
+                    mag.enabled.store(false, Ordering::SeqCst);
+                    emit_app_error(app, format!("無法建立放大鏡視窗：{e}"));
+                    return;
+                }
+            }
+        }
+    }
+    // poller：更新游標位置、移動鏡片視窗、未錄製時截圖裁切餵預覽
+    let app_poll = app.clone();
+    std::thread::spawn(move || {
+        let mut last_capture = std::time::Instant::now()
+            - Duration::from_millis(200);
+        loop {
+            let state = app_poll.state::<AppState>();
+            if state.magnifier_generation.load(Ordering::SeqCst) != generation
+                || !mag.enabled.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            if let Ok(pos) = app_poll.cursor_position() {
+                *lock(&mag.cursor) = (pos.x, pos.y);
+                if let Some(win) = app_poll.get_webview_window("magnifier") {
+                    let scale = win.scale_factor().unwrap_or(1.0);
+                    let d = *lock(&mag.diameter) as f64;
+                    let _ = win.set_position(LogicalPosition::new(
+                        pos.x / scale - d / 2.0,
+                        pos.y / scale - d / 2.0,
+                    ));
+                }
+                let recording =
+                    lock(&state.recorder).phase() == util::RecorderPhase::Recording;
+                if !recording && last_capture.elapsed() >= Duration::from_millis(100) {
+                    last_capture = std::time::Instant::now();
+                    if let Some(b64) = magnifier_screenshot_crop(&mag, pos.x, pos.y) {
+                        let _ = app_poll.emit("magnifier-frame", b64);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    });
+}
+
+/// 未錄製預覽：截游標所在螢幕，裁切游標周邊編 PNG base64。
+/// 鏡片視窗 content_protected，截圖不含鏡片本身，無遞迴。
+fn magnifier_screenshot_crop(
+    mag: &record::MagnifierShared,
+    gx: f64,
+    gy: f64,
+) -> Option<String> {
+    let monitors = xcap::Monitor::all().ok()?;
+    for monitor in &monitors {
+        let scale = monitor.scale_factor().unwrap_or(1.0) as f64;
+        #[cfg(target_os = "macos")]
+        let (ox, oy, mw, mh) = (
+            monitor.x().unwrap_or(0) as f64 * scale,
+            monitor.y().unwrap_or(0) as f64 * scale,
+            monitor.width().unwrap_or(0) as f64 * scale,
+            monitor.height().unwrap_or(0) as f64 * scale,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (ox, oy, mw, mh) = (
+            monitor.x().unwrap_or(0) as f64,
+            monitor.y().unwrap_or(0) as f64,
+            monitor.width().unwrap_or(0) as f64,
+            monitor.height().unwrap_or(0) as f64,
+        );
+        if gx < ox || gy < oy || gx >= ox + mw || gy >= oy + mh {
+            continue;
+        }
+        let img = monitor.capture_image().ok()?;
+        let (w, h) = (img.width(), img.height());
+        let cx = (gx - ox) * w as f64 / mw.max(1.0);
+        let cy = (gy - oy) * h as f64 / mh.max(1.0);
+        return record::magnifier_crop_png_base64(
+            img.as_raw(),
+            w,
+            h,
+            cx,
+            cy,
+            *lock(&mag.diameter),
+            *lock(&mag.zoom),
+        );
+    }
+    None
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -1406,6 +1566,7 @@ async fn finish_region_select(
                     monitor_id: Some(pending.monitor_id),
                     region: Some(physical),
                     scale_factor: pending.scale_factor,
+                    monitor_origin: (geom.x * geom.scale, geom.y * geom.scale),
                 },
                 geom,
                 Some(LogicalRectSer {
@@ -1825,6 +1986,142 @@ fn derived_output(input: &str, suffix: &str, ext: &str) -> PathBuf {
     candidate
 }
 
+
+/// 標註燒錄 PNG 暫存：解碼驗證後寫入 temp 目錄，回傳路徑清單與目錄（用完清理）。
+fn write_burn_images(payload: &util::BurnPayload) -> Result<(Vec<String>, PathBuf), String> {
+    let dir = std::env::temp_dir().join(format!(
+        "screencuta-burn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立標註暫存目錄失敗：{e}"))?;
+    let mut paths = Vec::new();
+    for (i, img) in payload.images.iter().enumerate() {
+        let bytes = decode_image_bytes(&img.png_base64)?;
+        if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("標註圖片必須是 PNG".into());
+        }
+        let path = dir.join(format!("ann-{i}.png"));
+        std::fs::write(&path, &bytes).map_err(|e| format!("寫入標註暫存失敗：{e}"))?;
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    Ok((paths, dir))
+}
+
+
+/// 標註燒錄匯出：靜態 PNG overlay 與遮罩 crop 同 graph 會互相干擾
+/// （crop 分支變黑，實測），兩者都有時分兩 pass：先遮罩、後靜態圖。
+#[allow(clippy::too_many_arguments)]
+fn run_burn_export(
+    ffmpeg_path: &PathBuf,
+    input: &Path,
+    output: &Path,
+    segments: &[util::Segment],
+    preset: &str,
+    has_audio: bool,
+    encoder: &str,
+    src_w: u32,
+    src_h: u32,
+    payload: &util::BurnPayload,
+    gif: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let kept = util::segments_total_secs(segments);
+    let run_pass = |input: &Path,
+                    output: &Path,
+                    segments: &[util::Segment],
+                    preset: &str,
+                    src_w: u32,
+                    src_h: u32,
+                    payload: &util::BurnPayload,
+                    gif: Option<(u32, u32)>|
+     -> Result<(), String> {
+        let (image_paths, tmp_dir) = write_burn_images(payload)?;
+        let result = match gif {
+            Some((width, fps)) => util::gif_segments_annotated_args(
+                &input.to_string_lossy(),
+                &output.to_string_lossy(),
+                segments,
+                width,
+                fps,
+                src_w,
+                src_h,
+                &image_paths,
+                payload,
+            ),
+            None => util::export_segments_annotated_args(
+                &input.to_string_lossy(),
+                &output.to_string_lossy(),
+                segments,
+                preset,
+                has_audio,
+                encoder,
+                src_w,
+                src_h,
+                &image_paths,
+                payload,
+            ),
+        }
+        .and_then(|args| ffmpeg::run(ffmpeg_path, &args));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        result
+    };
+    if payload.images.is_empty() || payload.masks.is_empty() {
+        return run_pass(input, output, segments, preset, src_w, src_h, payload, gif);
+    }
+    // Pass 1：遮罩 -> 中間檔（已縮放到 preset 尺寸）
+    let mask_payload = util::BurnPayload {
+        images: Vec::new(),
+        masks: payload.masks.clone(),
+    };
+    let image_payload = util::BurnPayload {
+        images: payload.images.clone(),
+        masks: Vec::new(),
+    };
+    let intermediate = output.with_extension("burn-tmp.mp4");
+    let _ = std::fs::remove_file(&intermediate);
+    run_pass(
+        input,
+        &intermediate,
+        segments,
+        preset,
+        src_w,
+        src_h,
+        &mask_payload,
+        None,
+    )?;
+    // Pass 2：靜態圖疊到中間檔（尺寸已是輸出尺寸，座標等比換算）
+    let max_height = util::preset_max_height(preset)?;
+    let (out_w, out_h) = util::output_dims(src_w, src_h, max_height);
+    let sx = if src_w > 0 { out_w as f64 / src_w as f64 } else { 1.0 };
+    let sy = if src_h > 0 { out_h as f64 / src_h as f64 } else { 1.0 };
+    let mut scaled_payload = image_payload;
+    for img in &mut scaled_payload.images {
+        for point in &mut img.points {
+            point.x *= sx;
+            point.y *= sy;
+            point.width *= sx;
+            point.height *= sy;
+        }
+    }
+    let full = [util::Segment { start: 0.0, end: kept }];
+    let result = run_pass(
+        &intermediate,
+        output,
+        &full,
+        "original",
+        out_w,
+        out_h,
+        &scaled_payload,
+        gif,
+    );
+    let _ = std::fs::remove_file(&intermediate);
+    result
+}
+
 /// 剪輯一期匯出 MP4：保留段清單 + 預設（original/720p/480p）。
 /// 單段原畫質自動 stream copy；刪段拼接/縮放 re-encode（filter_complex）。
 #[tauri::command]
@@ -1834,6 +2131,7 @@ async fn export_segments(
     path: String,
     segments: Vec<util::Segment>,
     preset: String,
+    annotations: Option<util::BurnPayload>,
 ) -> Result<String, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -1845,15 +2143,33 @@ async fn export_segments(
         let suffix = if segments.len() > 1 { "edited" } else { "trim" };
         let output = derived_output(&input.to_string_lossy(), suffix, "mp4");
         ffmpeg::ensure_output_differs(&input, &output)?;
-        let args = util::export_segments_args(
-            &input.to_string_lossy(),
-            &output.to_string_lossy(),
-            &segments,
-            &preset,
-            info.has_audio,
-            encoder,
-        )?;
-        ffmpeg::run(&ffmpeg_path, &args)?;
+        let payload = annotations.unwrap_or_default();
+        if payload.is_empty() {
+            let args = util::export_segments_args(
+                &input.to_string_lossy(),
+                &output.to_string_lossy(),
+                &segments,
+                &preset,
+                info.has_audio,
+                encoder,
+            )?;
+            ffmpeg::run(&ffmpeg_path, &args)?;
+        } else {
+            // 有標註一律 re-encode 燒錄
+            run_burn_export(
+                &ffmpeg_path,
+                &input,
+                &output,
+                &segments,
+                &preset,
+                info.has_audio,
+                encoder,
+                info.width,
+                info.height,
+                &payload,
+                None,
+            )?;
+        }
         grant_asset_file(&app, &output);
         Ok(output.to_string_lossy().into_owned())
     })
@@ -1870,6 +2186,7 @@ async fn export_gif_segments(
     segments: Vec<util::Segment>,
     width: u32,
     fps: u32,
+    annotations: Option<util::BurnPayload>,
 ) -> Result<String, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -1880,16 +2197,34 @@ async fn export_gif_segments(
         if util::segments_total_secs(&segments) > 60.0 {
             return Err("GIF 總長度超過上限 60 秒".into());
         }
+        let encoder = ffmpeg::encoder_for(&ffmpeg_path);
         let output = derived_output(&input.to_string_lossy(), "clip", "gif");
         ffmpeg::ensure_output_differs(&input, &output)?;
-        let args = util::gif_segments_args(
-            &input.to_string_lossy(),
-            &output.to_string_lossy(),
-            &segments,
-            width,
-            fps,
-        );
-        ffmpeg::run(&ffmpeg_path, &args)?;
+        let payload = annotations.unwrap_or_default();
+        if payload.is_empty() {
+            let args = util::gif_segments_args(
+                &input.to_string_lossy(),
+                &output.to_string_lossy(),
+                &segments,
+                width,
+                fps,
+            );
+            ffmpeg::run(&ffmpeg_path, &args)?;
+        } else {
+            run_burn_export(
+                &ffmpeg_path,
+                &input,
+                &output,
+                &segments,
+                "original",
+                info.has_audio,
+                encoder,
+                info.width,
+                info.height,
+                &payload,
+                Some((width, fps)),
+            )?;
+        }
         grant_asset_file(&app, &output);
         Ok(output.to_string_lossy().into_owned())
     })
@@ -3072,12 +3407,36 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
         let audio_mode = audio::AudioMode::parse(
             &std::env::var("SCREENCUTA_SELFTEST_AUDIO").unwrap_or_else(|_| "none".into()),
         );
+        // 驗證用：SCREENCUTA_SELFTEST_MAGNIFIER=1 開放大鏡，游標繞畫面中心移動
+        let magnifier = Arc::new(record::MagnifierShared::default());
+        if std::env::var("SCREENCUTA_SELFTEST_MAGNIFIER").is_ok() {
+            magnifier.enabled.store(true, Ordering::SeqCst);
+            let mag = magnifier.clone();
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                while mag.enabled.load(Ordering::SeqCst) {
+                    let t = start.elapsed().as_secs_f64();
+                    *lock(&mag.cursor) = (
+                        960.0 + 300.0 * (t * 1.5).cos(),
+                        540.0 + 200.0 * (t * 1.5).sin(),
+                    );
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            });
+        }
         let handle = record::start_recording(
-            RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
+            RecordTarget {
+                monitor_id: None,
+                region: None,
+                scale_factor: 0.0,
+                monitor_origin: (0.0, 0.0),
+            },
             24,
             audio_mode,
             out_dir,
             "",
+            magnifier.clone(),
+            |_| {},
             |_, _| {},
             |_| {},
         )?;
@@ -3095,6 +3454,7 @@ pub fn cli_self_test(out_dir: &str, record_secs: u64, pause_secs: u64) -> i32 {
         let wall_secs = wall_start.elapsed().as_secs_f64();
         let audio_status = handle.status();
         let video_path = handle.stop()?.to_string_lossy().into_owned();
+        magnifier.enabled.store(false, Ordering::SeqCst);
         let info = ffmpeg::probe(&ffmpeg_path, &video_path)?;
 
         let trim_out = derived_output(&video_path, "trim", "mp4");
