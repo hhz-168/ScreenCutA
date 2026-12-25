@@ -527,6 +527,14 @@
     const unlisteners = await Promise.all([
       listen<CaptureResult>("capture-done", (e) => handleCaptureDone(e.payload)),
       listen<{ path: string }>("recording-done", (e) => handleRecordingDone(e.payload.path)),
+      listen<{ path: string }>("recording-saved", (e) => {
+        recording = false;
+        paused = false;
+        elapsed = 0;
+        showToast(e.payload.path);
+        refreshHistory();
+      }),
+      listen("history-refresh", () => refreshHistory()),
       listen<{ elapsedSecs: number; paused: boolean }>("recording-tick", (e) => {
         recording = true;
         elapsed = e.payload.elapsedSecs;
@@ -613,10 +621,8 @@
   async function doRecordFullscreen() {
     busy = true;
     try {
-      const status = await api.startRecording(selectedMonitor);
-      recording = status.recording;
-      paused = status.paused;
-      elapsed = 0;
+      // 進待命浮動控制條（主視窗由後端隱藏），按開始倒數後錄製
+      await api.startRecording(selectedMonitor);
     } catch (e) {
       showToast(String(e), true);
     } finally {
@@ -652,8 +658,11 @@
   async function stopRecording() {
     busy = true;
     try {
-      const path = await api.stopRecording();
-      handleRecordingDone(path);
+      // 收尾去向由後端依設定處理（預覽卡/進剪輯/回主視窗）並 emit 事件
+      recording = false;
+      paused = false;
+      elapsed = 0;
+      await api.stopRecording();
     } catch (e) {
       showToast(String(e), true);
     } finally {
@@ -1287,6 +1296,20 @@ function fmtElapsed(s: number): string {
           </select>
         </label>
         <p class="muted small" style="margin:0">{$t.settings.recordAudioHint}</p>
+        <div class="field">
+          <span>{$t.settings.recordCountdown}</span>
+          <label class="autostart-row">
+            <input type="checkbox" role="switch" bind:checked={settings.recordCountdown} />
+          </label>
+        </div>
+        <label class="field">
+          <span>{$t.settings.afterRecord}</span>
+          <select bind:value={settings.afterRecord}>
+            <option value="preview">{$t.settings.afterRecordPreview}</option>
+            <option value="trim">{$t.settings.afterRecordTrim}</option>
+            <option value="none">{$t.settings.afterRecordNone}</option>
+          </select>
+        </label>
         <label class="field">
           <span>{$t.settings.language}</span>
           <select bind:value={settings.language}>

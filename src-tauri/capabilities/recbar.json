@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "recbar",
+  "description": "Capability for the floating record control bar and frame overlay",
+  "windows": ["recbar", "recframe"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:event:allow-listen",
+    "dialog:default"
+  ]
+}

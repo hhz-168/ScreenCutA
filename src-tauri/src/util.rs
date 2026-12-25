@@ -1,5 +1,20 @@
 //! 純邏輯工具：座標換算、檔名、ffmpeg 參數組裝。皆有單元測試。
 
+/// 建立不跳主控台視窗的子程序命令。主程式是 GUI subsystem，
+/// Windows 上 spawn console 程式（ffmpeg/ffprobe/powershell）若不加
+/// CREATE_NO_WINDOW，每個子程序都會開一個黑 DOS 窗（錄製時還會入鏡）。
+/// 其他平台 no-op。不影響 stdin/stdout/stderr 管線。
+pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// 邏輯座標（CSS px）矩形，來自 overlay 拖曳選取。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogicalRect {

@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::util;
 
@@ -111,14 +111,26 @@ fn candidates(configured: &str) -> Vec<PathBuf> {
     list
 }
 
+static FIND_CACHE: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+
 /// 找到可執行的 ffmpeg 路徑（以 `-version` 能跑為準）。
+/// 成功結果快取（依 configured 為 key、檔案仍存在才用），
+/// 避免每次錄製/查狀態都 spawn 多個 -version 探測程序。
 pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
+    {
+        let cache = FIND_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, path)) = cache.as_ref() {
+            if key == configured && path.exists() {
+                return Some(path.clone());
+            }
+        }
+    }
     for cand in candidates(configured) {
         let is_path = cand.components().count() > 1;
         if is_path && !cand.exists() {
             continue;
         }
-        let ok = Command::new(&cand)
+        let ok = util::hidden_command(&cand)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -126,6 +138,8 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok {
+            *FIND_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((configured.to_string(), cand.clone()));
             return Some(cand);
         }
     }
@@ -153,7 +167,7 @@ pub fn status(configured: &str) -> FfmpegStatus {
 fn status_uncached(configured: &str) -> FfmpegStatus {
     match find_ffmpeg(configured) {
         Some(path) => {
-            let version = Command::new(&path)
+            let version = util::hidden_command(&path)
                 .arg("-version")
                 .output()
                 .ok()
@@ -198,7 +212,7 @@ pub fn encoder_for(ffmpeg: &PathBuf) -> &'static str {
 }
 
 fn encoder_for_uncached(ffmpeg: &PathBuf) -> &'static str {
-    let out = Command::new(ffmpeg)
+    let out = util::hidden_command(ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -267,7 +281,7 @@ pub fn run(ffmpeg: &PathBuf, args: &[String]) -> Result<(), String> {
         full.extend(["-loglevel".into(), "error".into()]);
     }
     full.extend(args.iter().cloned());
-    let output = Command::new(ffmpeg)
+    let output = util::hidden_command(ffmpeg)
         .args(&full)
         .stdin(Stdio::null())
         .output()
@@ -299,7 +313,7 @@ pub fn probe(ffmpeg: &PathBuf, path: &str) -> Result<VideoInfo, String> {
         return Err("不接受 URL 或協定形式的輸入路徑".into());
     }
     let ffprobe = find_ffprobe(ffmpeg);
-    let output = Command::new(&ffprobe)
+    let output = util::hidden_command(&ffprobe)
         .args([
             "-v",
             "quiet",

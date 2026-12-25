@@ -18,6 +18,12 @@ pub struct Settings {
     /// 舊設定缺欄位時補 system。
     #[serde(default = "default_record_audio")]
     pub record_audio: String,
+    /// 錄製前 3-2-1 倒數（預設開，舊設定缺欄位補 true）。
+    #[serde(default = "default_true")]
+    pub record_countdown: bool,
+    /// 錄製完成去向：preview（浮動預覽卡，預設）| trim（直接進剪輯）| none（只回主視窗）。
+    #[serde(default = "default_after_record")]
+    pub after_record: String,
     /// zh-TW | en
     pub language: String,
     /// 主題 id（參考 FileMgrA）：system | light | dark | midnight | forest |
@@ -67,6 +73,23 @@ pub fn clamp_sidebar_width(w: u32) -> u32 {
     w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_after_record() -> String {
+    "preview".into()
+}
+
+/// after_record 未知值回 preview。
+pub fn normalize_after_record(s: &str) -> &'static str {
+    match s {
+        "trim" => "trim",
+        "none" => "none",
+        _ => "preview",
+    }
+}
+
 fn default_record_audio() -> String {
     "system".into()
 }
@@ -100,6 +123,8 @@ impl Default for Settings {
             hotkey_record: "Ctrl+Shift+R".into(),
             record_fps: 24,
             record_audio: default_record_audio(),
+            record_countdown: true,
+            after_record: default_after_record(),
             language: "zh-TW".into(),
             theme: "system".into(),
             ffmpeg_path: String::new(),
@@ -206,6 +231,7 @@ pub fn load(app: &AppHandle) -> Settings {
     }
     settings.theme = normalize_theme(&settings.theme).into();
     settings.record_audio = crate::audio::normalize_audio_mode(&settings.record_audio).into();
+    settings.after_record = normalize_after_record(&settings.after_record).into();
     settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
     if !settings.tool_defaults.is_object() {

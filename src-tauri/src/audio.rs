@@ -17,13 +17,31 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 pub const SAMPLE_RATE: u32 = 48_000;
+
+/// 音量表 peak（f32 bits 存 AtomicU32）：callback 更新、UI 輪詢讀取。
+pub type LevelMeter = Arc<AtomicU32>;
+
+pub fn new_level_meter() -> LevelMeter {
+    Arc::new(AtomicU32::new(0))
+}
+
+pub fn read_level(meter: &LevelMeter) -> f32 {
+    f32::from_bits(meter.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+fn update_level(meter: &LevelMeter, peak: f32) {
+    // 快速上升、緩慢衰減，避免音量表閃爍歸零
+    let prev = read_level(meter);
+    let next = peak.max(prev * 0.72).clamp(0.0, 1.0);
+    meter.store(next.to_bits(), Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioMode {
@@ -159,6 +177,7 @@ fn build_source_stream(
     source_idx: usize,
     tx: std::sync::mpsc::Sender<(usize, Vec<f32>)>,
     pause_flag: Arc<AtomicBool>,
+    level: LevelMeter,
 ) -> Result<cpal::Stream, String> {
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -170,6 +189,7 @@ fn build_source_stream(
         ($t:ty) => {{
             let tx = tx.clone();
             let pause = pause_flag.clone();
+            let level = level.clone();
             let mut resampler = Resampler::new(in_rate);
             device
                 .build_input_stream(
@@ -179,6 +199,10 @@ fn build_source_stream(
                             return;
                         }
                         let frames = to_stereo_frames::<$t>(data, channels);
+                        let peak = frames
+                            .iter()
+                            .fold(0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+                        update_level(&level, peak);
                         let mut out = Vec::with_capacity(frames.len() * 2);
                         resampler.process(&frames, &mut out);
                         if !out.is_empty() {
@@ -211,6 +235,7 @@ pub struct AudioCapture {
     final_frames: Arc<Mutex<Option<u64>>>,
     mixer: Option<std::thread::JoinHandle<()>>,
     pub wav_path: PathBuf,
+    pub level: LevelMeter,
     /// 實際生效模式（降級後）
     pub effective_mode: AudioMode,
     pub warning: Option<String>,
@@ -223,6 +248,7 @@ impl AudioCapture {
         mode: AudioMode,
         wav_path: PathBuf,
         pause_flag: Arc<AtomicBool>,
+        level: LevelMeter,
     ) -> (Option<AudioCapture>, Option<String>) {
         if mode == AudioMode::None {
             return (None, None);
@@ -236,6 +262,7 @@ impl AudioCapture {
         let owner_thread = {
             let tx = tx.clone();
             let pause_flag = pause_flag.clone();
+            let level = level.clone();
             std::thread::spawn(move || {
                 let host = cpal::default_host();
                 let mut streams: Vec<cpal::Stream> = Vec::new();
@@ -262,6 +289,7 @@ impl AudioCapture {
                                     source_count,
                                     tx.clone(),
                                     pause_flag.clone(),
+                                    level.clone(),
                                 ) {
                                     Ok(stream) => {
                                         streams.push(stream);
@@ -290,6 +318,7 @@ impl AudioCapture {
                                 source_count,
                                 tx.clone(),
                                 pause_flag.clone(),
+                                level.clone(),
                             ) {
                                 Ok(stream) => {
                                     streams.push(stream);
@@ -354,6 +383,7 @@ impl AudioCapture {
                 final_frames,
                 mixer: Some(mixer),
                 wav_path,
+                level,
                 effective_mode,
                 warning: warning.clone(),
             }),
@@ -390,6 +420,71 @@ impl AudioCapture {
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 待命音量監測：錄前確認麥克風/系統音訊有沒有聲音。
+/// 只更新 level，不寫檔；drop 即停止串流。
+pub struct LevelMonitor {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub level: LevelMeter,
+}
+
+impl LevelMonitor {
+    pub fn start(mode: AudioMode) -> LevelMonitor {
+        let level = new_level_meter();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread = {
+            let level = level.clone();
+            std::thread::spawn(move || {
+                if mode == AudioMode::None {
+                    let _ = stop_rx.recv();
+                    return;
+                }
+                let (tx, _rx) = std::sync::mpsc::channel::<(usize, Vec<f32>)>();
+                let pause = Arc::new(AtomicBool::new(false));
+                let host = cpal::default_host();
+                let mut streams: Vec<cpal::Stream> = Vec::new();
+                if mode.wants_system() {
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(device) = host.default_output_device() {
+                        if let Ok(supported) = device.default_output_config() {
+                            if let Ok(stream) = build_source_stream(
+                                &device, supported, 0, tx.clone(), pause.clone(), level.clone(),
+                            ) {
+                                streams.push(stream);
+                            }
+                        }
+                    }
+                }
+                if mode.wants_mic() {
+                    if let Some(device) = host.default_input_device() {
+                        if let Ok(supported) = device.default_input_config() {
+                            if let Ok(stream) = build_source_stream(
+                                &device, supported, 1, tx.clone(), pause.clone(), level.clone(),
+                            ) {
+                                streams.push(stream);
+                            }
+                        }
+                    }
+                }
+                let _ = stop_rx.recv();
+                drop(streams);
+            })
+        };
+        LevelMonitor { stop: Some(stop_tx), thread: Some(thread), level }
+    }
+}
+
+impl Drop for LevelMonitor {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 

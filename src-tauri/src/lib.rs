@@ -67,6 +67,7 @@ impl RecorderSlot {
 struct AppState {
     pending_region: Mutex<Option<PendingRegion>>,
     recorder: Mutex<RecorderSlot>,
+    record_session: Mutex<Option<RecordSession>>,
     /// 目前已註冊的快捷鍵（action, shortcut），供交易式換綁
     hotkeys: Mutex<Vec<(String, Shortcut)>>,
     tray_ok: AtomicBool,
@@ -79,6 +80,7 @@ impl Default for AppState {
         Self {
             pending_region: Mutex::new(None),
             recorder: Mutex::new(RecorderSlot::Idle),
+            record_session: Mutex::new(None),
             hotkeys: Mutex::new(Vec::new()),
             tray_ok: AtomicBool::new(false),
             overlay_suppress_cleanup: AtomicUsize::new(0),
@@ -95,6 +97,14 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
         Ok(())
     } else {
         Err("此操作只能由主視窗執行".into())
+    }
+}
+
+fn require_main_or_recbar(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" || window.label() == "recbar" {
+        Ok(())
+    } else {
+        Err("此操作只能由主視窗或錄製控制條執行".into())
     }
 }
 
@@ -397,6 +407,7 @@ fn close_overlay(app: &AppHandle) {
 fn start_recording_inner(
     app: &AppHandle,
     target: RecordTarget,
+    overrides: Option<(audio::AudioMode, u32)>,
 ) -> Result<RecordingStatus, String> {
     let state = app.state::<AppState>();
     {
@@ -410,10 +421,12 @@ fn start_recording_inner(
     grant_asset_scope(app, &s);
     let app_tick = app.clone();
     let app_error = app.clone();
+    let (audio_mode, fps) = overrides
+        .unwrap_or_else(|| (audio::AudioMode::parse(&s.record_audio), s.record_fps));
     let result = record::start_recording(
         target,
-        s.record_fps,
-        audio::AudioMode::parse(&s.record_audio),
+        fps,
+        audio_mode,
         &s.video_dir,
         &s.ffmpeg_path,
         move |elapsed, paused| {
@@ -423,6 +436,7 @@ fn start_recording_inner(
             );
         },
         move |message| {
+            set_tray_recording(&app_error, false);
             emit_app_error(&app_error, message);
         },
     );
@@ -468,11 +482,392 @@ fn stop_recording_inner(app: &AppHandle) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+// ---------- 錄製 session（待命 → 錄製 → 預覽）與浮動控制條 ----------
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogicalRectSer {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone)]
+struct MonitorGeom {
+    id: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+}
+
+struct RecordSession {
+    /// standby | recording | preview
+    phase: String,
+    target: RecordTarget,
+    monitor: MonitorGeom,
+    region_logical: Option<LogicalRectSer>,
+    audio_mode: String,
+    fps: u32,
+    countdown: bool,
+    preview_path: Option<String>,
+    level_monitor: Option<audio::LevelMonitor>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordSessionInfo {
+    phase: String,
+    region: Option<LogicalRectSer>,
+    monitor_width: f64,
+    monitor_height: f64,
+    audio_mode: String,
+    fps: u32,
+    countdown: bool,
+    preview_path: Option<String>,
+    audio_level: f32,
+    elapsed_secs: f64,
+    paused: bool,
+    language: String,
+}
+
+fn monitor_geom(monitor: &xcap::Monitor) -> MonitorGeom {
+    let scale = monitor.scale_factor().unwrap_or(1.0) as f64;
+    #[cfg(target_os = "macos")]
+    let (x, y, w, h) = (
+        monitor.x().unwrap_or(0) as f64,
+        monitor.y().unwrap_or(0) as f64,
+        monitor.width().unwrap_or(0) as f64,
+        monitor.height().unwrap_or(0) as f64,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (x, y, w, h) = (
+        monitor.x().unwrap_or(0) as f64 / scale,
+        monitor.y().unwrap_or(0) as f64 / scale,
+        monitor.width().unwrap_or(0) as f64 / scale,
+        monitor.height().unwrap_or(0) as f64 / scale,
+    );
+    MonitorGeom { id: monitor.id().unwrap_or(0), x, y, width: w, height: h, scale }
+}
+
+fn session_info(app: &AppHandle) -> Option<RecordSessionInfo> {
+    let state = app.state::<AppState>();
+    let session = lock(&state.record_session);
+    let session = session.as_ref()?;
+    let (elapsed, paused, rec_level) = {
+        let slot = lock(&state.recorder);
+        match &*slot {
+            RecorderSlot::Recording(h) => {
+                let st = h.status();
+                (st.elapsed_secs, st.paused, st.audio_level)
+            }
+            _ => (0.0, false, 0.0),
+        }
+    };
+    let level = if session.phase == "recording" {
+        rec_level
+    } else {
+        session
+            .level_monitor
+            .as_ref()
+            .map(|m| audio::read_level(&m.level))
+            .unwrap_or(0.0)
+    };
+    Some(RecordSessionInfo {
+        phase: session.phase.clone(),
+        region: session.region_logical.clone(),
+        monitor_width: session.monitor.width,
+        monitor_height: session.monitor.height,
+        audio_mode: session.audio_mode.clone(),
+        fps: session.fps,
+        countdown: session.countdown,
+        preview_path: session.preview_path.clone(),
+        audio_level: level,
+        elapsed_secs: elapsed,
+        paused,
+        language: settings::load(app).language,
+    })
+}
+
+fn emit_session(app: &AppHandle) {
+    if let Some(info) = session_info(app) {
+        let _ = app.emit("record-session", info);
+    }
+}
+
+/// 托盤錄製狀態：錄製中紅點圖示＋tooltip，結束恢復預設圖示。
+fn set_tray_recording(app: &AppHandle, recording: bool) {
+    let Some(tray) = app.tray_by_id("main-tray") else { return };
+    if recording {
+        // 32x32 紅點（中心實心圓，透明底）
+        let size = 32u32;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - 15.5;
+                let dy = y as f32 - 15.5;
+                if dx * dx + dy * dy <= 11.0 * 11.0 {
+                    let i = ((y * size + x) * 4) as usize;
+                    rgba[i] = 229;
+                    rgba[i + 1] = 57;
+                    rgba[i + 2] = 53;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+        let _ = tray.set_icon(Some(tauri::image::Image::new_owned(rgba, size, size)));
+        let _ = tray.set_tooltip(Some("ScreenCutA — 錄製中"));
+    } else {
+        if let Some(icon) = app.default_window_icon() {
+            let _ = tray.set_icon(Some(icon.clone()));
+        }
+        let _ = tray.set_tooltip(Some("ScreenCutA"));
+    }
+}
+
+const RECBAR_W: f64 = 600.0;
+const RECBAR_H: f64 = 68.0;
+const PREVIEW_H: f64 = 440.0;
+
+fn bar_position(geom: &MonitorGeom, height: f64) -> (f64, f64) {
+    (
+        geom.x + ((geom.width - RECBAR_W) / 2.0).max(0.0),
+        geom.y + (geom.height - height - 28.0).max(0.0),
+    )
+}
+
+/// 建立/重用錄製邊框 overlay 與浮動控制條。
+/// 兩者 content_protected：Windows WDA_EXCLUDEFROMCAPTURE、macOS
+/// NSWindowSharingNone，擷取時不入鏡（Linux 無標準做法，靠邊框畫在
+/// 區域外側、控制條置底降低入鏡）。
+fn ensure_rec_windows(app: &AppHandle, geom: &MonitorGeom) -> Result<(), String> {
+    // 邊框 overlay：全螢幕透明、click-through
+    match app.get_webview_window("recframe") {
+        Some(win) => {
+            let _ = win.set_position(LogicalPosition::new(geom.x, geom.y));
+            let _ = win.set_size(LogicalSize::new(geom.width, geom.height));
+            let _ = win.show();
+        }
+        None => {
+            let win = WebviewWindowBuilder::new(app, "recframe", WebviewUrl::App("recframe".into()))
+                .title("ScreenCutA Record Frame")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .content_protected(true)
+                .position(geom.x, geom.y)
+                .inner_size(geom.width, geom.height)
+                .build()
+                .map_err(|e| format!("無法建立錄製邊框視窗：{e}"))?;
+            let _ = win.set_ignore_cursor_events(true);
+        }
+    }
+    let (bx, by) = bar_position(geom, RECBAR_H);
+    match app.get_webview_window("recbar") {
+        Some(win) => {
+            let _ = win.set_size(LogicalSize::new(RECBAR_W, RECBAR_H));
+            let _ = win.set_position(LogicalPosition::new(bx, by));
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        None => {
+            WebviewWindowBuilder::new(app, "recbar", WebviewUrl::App("recbar".into()))
+                .title("ScreenCutA Record")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .content_protected(true)
+                .position(bx, by)
+                .inner_size(RECBAR_W, RECBAR_H)
+                .build()
+                .map_err(|e| format!("無法建立錄製控制條：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn close_rec_windows(app: &AppHandle) {
+    for label in ["recbar", "recframe"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
+        }
+    }
+}
+
+fn prepare_recording(
+    app: &AppHandle,
+    target: RecordTarget,
+    geom: MonitorGeom,
+    region_logical: Option<LogicalRectSer>,
+) -> Result<RecordSessionInfo, String> {
+    let state = app.state::<AppState>();
+    if lock(&state.record_session).is_some() {
+        return Err("已有進行中的錄製工作階段".into());
+    }
+    if !lock(&state.recorder).phase().can_start() {
+        return Err("已經在錄製中".into());
+    }
+    let s = settings::load(app);
+    hide_main(app);
+    std::thread::sleep(Duration::from_millis(200));
+    if let Err(e) = ensure_rec_windows(app, &geom) {
+        show_main(app);
+        return Err(e);
+    }
+    let session = RecordSession {
+        phase: "standby".into(),
+        target,
+        monitor: geom,
+        region_logical,
+        audio_mode: s.record_audio.clone(),
+        fps: s.record_fps,
+        countdown: s.record_countdown,
+        preview_path: None,
+        level_monitor: Some(audio::LevelMonitor::start(audio::AudioMode::parse(
+            &s.record_audio,
+        ))),
+    };
+    *lock(&state.record_session) = Some(session);
+    emit_session(app);
+    session_info(app).ok_or_else(|| "錄製工作階段建立失敗".to_string())
+}
+
+fn prepare_fullscreen(app: &AppHandle, monitor_id: Option<u32>) -> Result<RecordSessionInfo, String> {
+    let monitor = match monitor_id {
+        Some(id) => capture::find_monitor(Some(id))?,
+        None => app
+            .cursor_position()
+            .ok()
+            .and_then(|pos| capture::monitor_at_physical_point(pos.x as i32, pos.y as i32).ok())
+            .map(Ok)
+            .unwrap_or_else(|| capture::find_monitor(None))?,
+    };
+    let geom = monitor_geom(&monitor);
+    prepare_recording(
+        app,
+        RecordTarget { monitor_id: Some(geom.id), region: None, scale_factor: geom.scale },
+        geom,
+        None,
+    )
+}
+
+fn begin_recording(app: &AppHandle) -> Result<RecordSessionInfo, String> {
+    let (target, audio_mode, fps) = {
+        let state = app.state::<AppState>();
+        let mut guard = lock(&state.record_session);
+        let session = guard.as_mut().ok_or("沒有待命中的錄製")?;
+        if session.phase != "standby" {
+            return Err("錄製不在待命狀態".into());
+        }
+        // 停待命監測，避免與錄製擷取搶裝置
+        session.level_monitor = None;
+        (
+            session.target.clone(),
+            audio::AudioMode::parse(&session.audio_mode),
+            session.fps,
+        )
+    };
+    match start_recording_inner(app, target, Some((audio_mode, fps))) {
+        Ok(_) => {
+            {
+                let state = app.state::<AppState>();
+                let mut guard = lock(&state.record_session);
+                if let Some(session) = guard.as_mut() {
+                    session.phase = "recording".into();
+                }
+            }
+            set_tray_recording(app, true);
+            emit_session(app);
+            session_info(app).ok_or_else(|| "錄製工作階段遺失".to_string())
+        }
+        Err(e) => {
+            // 失敗回待命（重啟音量監測），使用者可調整後再試或取消
+            let state = app.state::<AppState>();
+            let mut guard = lock(&state.record_session);
+            if let Some(session) = guard.as_mut() {
+                session.level_monitor = Some(audio::LevelMonitor::start(audio::AudioMode::parse(
+                    &session.audio_mode.clone(),
+                )));
+            };
+            emit_session(app);
+            Err(e)
+        }
+    }
+}
+
+/// 停止錄製並依 after_record 設定收尾：preview 浮動預覽卡 /
+/// trim 直接進剪輯 / none 回主視窗。回傳檔案路徑。
+fn finish_recording(app: &AppHandle) -> Result<String, String> {
+    let path = stop_recording_inner(app)?;
+    set_tray_recording(app, false);
+    let after = settings::load(app).after_record;
+    let has_session = lock(&app.state::<AppState>().record_session).is_some();
+    if has_session && after == "preview" {
+        let geom = {
+            let state = app.state::<AppState>();
+            let mut guard = lock(&state.record_session);
+            let session = guard.as_mut().unwrap();
+            session.phase = "preview".into();
+            session.preview_path = Some(path.clone());
+            session.monitor.clone()
+        };
+        if let Some(win) = app.get_webview_window("recframe") {
+            let _ = win.close();
+        }
+        if let Some(win) = app.get_webview_window("recbar") {
+            let (bx, by) = bar_position(&geom, PREVIEW_H);
+            let _ = win.set_size(LogicalSize::new(RECBAR_W, PREVIEW_H));
+            let _ = win.set_position(LogicalPosition::new(bx, by));
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        emit_session(app);
+    } else {
+        *lock(&app.state::<AppState>().record_session) = None;
+        close_rec_windows(app);
+        show_main(app);
+        if after == "none" && has_session {
+            let _ = app.emit("recording-saved", serde_json::json!({ "path": path }));
+        } else {
+            let _ = app.emit("recording-done", serde_json::json!({ "path": path }));
+        }
+    }
+    Ok(path)
+}
+
+fn cancel_session(app: &AppHandle) {
+    *lock(&app.state::<AppState>().record_session) = None;
+    close_rec_windows(app);
+    show_main(app);
+}
+
 fn toggle_recording(app: &AppHandle) {
+    // session 優先：待命按熱鍵 = 請控制條開始（含倒數）；預覽按熱鍵 = 關閉預覽
+    let session_phase = lock(&app.state::<AppState>().record_session)
+        .as_ref()
+        .map(|s| s.phase.clone());
+    match session_phase.as_deref() {
+        Some("standby") => {
+            let _ = app.emit("record-begin-request", ());
+            return;
+        }
+        Some("preview") => {
+            cancel_session(app);
+            return;
+        }
+        _ => {}
+    }
     let phase = lock(&app.state::<AppState>().recorder).phase();
     match phase {
         util::RecorderPhase::Recording => {
-            // ffmpeg 已死亡的殘留 handle：先清理再重新開始
+            // ffmpeg 已死亡的殘留 handle：先清理再重新待命
             let finished = {
                 let state = app.state::<AppState>();
                 let slot = lock(&state.recorder);
@@ -480,39 +875,28 @@ fn toggle_recording(app: &AppHandle) {
             };
             if finished {
                 let _ = stop_recording_inner(app);
-                match start_recording_inner(
-                    app,
-                    RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
-                ) {
-                    Ok(_) => show_main(app),
-                    Err(e) => {
-                        show_main(app);
-                        let _ = app.emit("capture-error", e);
-                    }
+                set_tray_recording(app, false);
+                *lock(&app.state::<AppState>().record_session) = None;
+                close_rec_windows(app);
+                if let Err(e) = prepare_fullscreen(app, None) {
+                    show_main(app);
+                    let _ = app.emit("capture-error", e);
                 }
                 return;
             }
-            match stop_recording_inner(app) {
-                Ok(path) => {
-                    show_main(app);
-                    let _ = app.emit("recording-done", serde_json::json!({ "path": path }));
-                }
-                Err(e) => {
-                    show_main(app);
-                    let _ = app.emit("capture-error", e);
-                }
+            if let Err(e) = finish_recording(app) {
+                *lock(&app.state::<AppState>().record_session) = None;
+                close_rec_windows(app);
+                set_tray_recording(app, false);
+                show_main(app);
+                let _ = app.emit("capture-error", e);
             }
         }
         util::RecorderPhase::Idle => {
-            match start_recording_inner(
-                app,
-                RecordTarget { monitor_id: None, region: None, scale_factor: 0.0 },
-            ) {
-                Ok(_) => show_main(app),
-                Err(e) => {
-                    show_main(app);
-                    let _ = app.emit("capture-error", e);
-                }
+            // 熱鍵錄製：進待命控制條（主視窗隱藏，不跳出來入鏡）
+            if let Err(e) = prepare_fullscreen(app, None) {
+                show_main(app);
+                let _ = app.emit("capture-error", e);
             }
         }
         _ => {}
@@ -523,6 +907,7 @@ fn toggle_recording(app: &AppHandle) {
 fn quit_app(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
+        *lock(&app.state::<AppState>().record_session) = None;
         if lock(&app.state::<AppState>().recorder).phase() == util::RecorderPhase::Recording {
             if let Err(e) = stop_recording_inner(&app) {
                 eprintln!("[ScreenCutA] 結束前停止錄製失敗：{e}");
@@ -750,6 +1135,7 @@ fn save_settings(
 ) -> Result<Settings, String> {
     require_main(&window)?;
     settings.record_audio = audio::normalize_audio_mode(&settings.record_audio).into();
+    settings.after_record = settings::normalize_after_record(&settings.after_record).into();
     settings.tab_strip_width = settings::clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = settings::clamp_sidebar_width(settings.sidebar_width);
     // 驗證：ffmpeg 路徑、fps、儲存目錄
@@ -900,21 +1286,24 @@ async fn finish_region_select(
         .ok_or_else(|| "選取範圍無效".to_string())?;
 
         if pending.mode == "record" {
-            // 一律傳實體像素區域；macOS point 換算在 record.rs 依 scale 處理，
-            // 編碼尺寸以第一幀實際像素為準（S2）。
-            show_main(&app);
-            let status = start_recording_inner(
+            // 框選完成進待命控制條（主視窗保持隱藏），按開始倒數後錄製。
+            let monitor = capture::find_monitor(Some(pending.monitor_id))?;
+            let geom = monitor_geom(&monitor);
+            prepare_recording(
                 &app,
                 RecordTarget {
                     monitor_id: Some(pending.monitor_id),
                     region: Some(physical),
                     scale_factor: pending.scale_factor,
                 },
+                geom,
+                Some(LogicalRectSer {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                }),
             )?;
-            let _ = app.emit(
-                "recording-tick",
-                serde_json::json!({ "elapsedSecs": status.elapsed_secs, "paused": false }),
-            );
             Ok(())
         } else {
             let mut img = image::open(&pending.image_path)
@@ -955,30 +1344,22 @@ fn cancel_region_select(app: AppHandle, window: WebviewWindow) -> Result<(), Str
     Ok(())
 }
 
+/// 首頁「錄製全螢幕」：進待命控制條（隱藏主視窗），不立即錄。
 #[tauri::command]
 async fn start_recording(
     app: AppHandle,
     window: WebviewWindow,
     monitor_id: Option<u32>,
-) -> Result<RecordingStatus, String> {
+) -> Result<RecordSessionInfo, String> {
     require_main(&window)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        start_recording_inner(
-            &app,
-            RecordTarget {
-                monitor_id,
-                region: None,
-                scale_factor: 0.0,
-            },
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || prepare_fullscreen(&app, monitor_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn pause_recording(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
-    require_main(&window)?;
+    require_main_or_recbar(&window)?;
     let slot = lock(&state.recorder);
     match &*slot {
         RecorderSlot::Recording(handle) => {
@@ -991,7 +1372,7 @@ fn pause_recording(window: WebviewWindow, state: State<AppState>) -> Result<Reco
 
 #[tauri::command]
 fn resume_recording(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
-    require_main(&window)?;
+    require_main_or_recbar(&window)?;
     let slot = lock(&state.recorder);
     match &*slot {
         RecorderSlot::Recording(handle) => {
@@ -1004,15 +1385,15 @@ fn resume_recording(window: WebviewWindow, state: State<AppState>) -> Result<Rec
 
 #[tauri::command]
 async fn stop_recording(app: AppHandle, window: WebviewWindow) -> Result<String, String> {
-    require_main(&window)?;
-    tauri::async_runtime::spawn_blocking(move || stop_recording_inner(&app))
+    require_main_or_recbar(&window)?;
+    tauri::async_runtime::spawn_blocking(move || finish_recording(&app))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn recording_status(window: WebviewWindow, state: State<AppState>) -> Result<RecordingStatus, String> {
-    require_main(&window)?;
+    require_main_or_recbar(&window)?;
     let slot = lock(&state.recorder);
     Ok(match &*slot {
         RecorderSlot::Recording(handle) => handle.status(),
@@ -1023,6 +1404,7 @@ fn recording_status(window: WebviewWindow, state: State<AppState>) -> Result<Rec
             output_path: None,
             audio_mode: "none".into(),
             audio_warning: None,
+            audio_level: 0.0,
         },
         _ => RecordingStatus {
             recording: false,
@@ -1031,8 +1413,254 @@ fn recording_status(window: WebviewWindow, state: State<AppState>) -> Result<Rec
             output_path: None,
             audio_mode: "none".into(),
             audio_warning: None,
+            audio_level: 0.0,
         },
     })
+}
+
+#[tauri::command]
+fn get_record_session(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<Option<RecordSessionInfo>, String> {
+    if !matches!(window.label(), "main" | "recbar" | "recframe") {
+        return Err("此操作只能由主視窗或錄製視窗執行".into());
+    }
+    Ok(session_info(&app))
+}
+
+#[tauri::command]
+async fn record_session_begin(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<RecordSessionInfo, String> {
+    require_main_or_recbar(&window)?;
+    tauri::async_runtime::spawn_blocking(move || begin_recording(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn record_session_cancel(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_main_or_recbar(&window)?;
+    let phase = lock(&app.state::<AppState>().record_session)
+        .as_ref()
+        .map(|s| s.phase.clone());
+    if phase.as_deref() == Some("recording") {
+        return Err("錄製中不可取消，請先停止".into());
+    }
+    cancel_session(&app);
+    Ok(())
+}
+
+/// 待命時快切音訊來源/FPS：同步持久化到 settings 並重啟音量監測。
+#[tauri::command]
+fn record_session_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    audio_mode: String,
+    fps: u32,
+) -> Result<RecordSessionInfo, String> {
+    require_main_or_recbar(&window)?;
+    if fps == 0 || fps > 60 {
+        return Err("錄製 FPS 必須在 1 到 60 之間".into());
+    }
+    let mode = audio::normalize_audio_mode(&audio_mode).to_string();
+    {
+        let state = app.state::<AppState>();
+        let mut guard = lock(&state.record_session);
+        let session = guard.as_mut().ok_or("沒有進行中的錄製工作階段")?;
+        if session.phase != "standby" {
+            return Err("只能在待命時調整音訊與 FPS".into());
+        }
+        session.audio_mode = mode.clone();
+        session.fps = fps;
+        session.level_monitor = Some(audio::LevelMonitor::start(audio::AudioMode::parse(&mode)));
+    }
+    let mut s = settings::load(&app);
+    s.record_audio = mode;
+    s.record_fps = fps;
+    let _ = settings::save(&app, &s);
+    emit_session(&app);
+    session_info(&app).ok_or_else(|| "錄製工作階段遺失".to_string())
+}
+
+fn preview_path(app: &AppHandle) -> Result<PathBuf, String> {
+    lock(&app.state::<AppState>().record_session)
+        .as_ref()
+        .and_then(|s| s.preview_path.clone())
+        .map(PathBuf::from)
+        .ok_or_else(|| "沒有預覽中的錄影".to_string())
+}
+
+fn set_preview_path(app: &AppHandle, path: &Path) {
+    if let Some(session) = lock(&app.state::<AppState>().record_session).as_mut() {
+        session.preview_path = Some(path.to_string_lossy().into_owned());
+    }
+    emit_session(app);
+}
+
+#[tauri::command]
+fn record_preview_rename(
+    app: AppHandle,
+    window: WebviewWindow,
+    new_name: String,
+) -> Result<String, String> {
+    require_main_or_recbar(&window)?;
+    let current = preview_path(&app)?;
+    let stem = util::sanitize_file_name(new_name.trim().trim_end_matches(".mp4"));
+    if stem.is_empty() || stem == "screencut" && new_name.trim().is_empty() {
+        return Err("檔名不可為空".into());
+    }
+    let parent = current.parent().ok_or("錄影路徑無效")?;
+    let dest = parent.join(format!("{stem}.mp4"));
+    if dest == current {
+        return Ok(current.to_string_lossy().into_owned());
+    }
+    if dest.exists() {
+        return Err("同名檔案已存在".into());
+    }
+    std::fs::rename(&current, &dest).map_err(|e| format!("改名失敗：{e}"))?;
+    set_preview_path(&app, &dest);
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn record_preview_save_as(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<String, String> {
+    require_main_or_recbar(&window)?;
+    let current = preview_path(&app)?;
+    let dest = PathBuf::from(path.trim());
+    if !util::extension_allowed(&dest, &["mp4"]) {
+        return Err("只能另存為 .mp4".into());
+    }
+    let parent = dest.parent().ok_or("另存路徑無效")?;
+    if !parent.is_dir() {
+        return Err("另存目錄不存在".into());
+    }
+    if dest == current {
+        return Ok(current.to_string_lossy().into_owned());
+    }
+    // 存檔視窗已確認覆寫；跨磁碟 rename 失敗時 copy+delete
+    if std::fs::rename(&current, &dest).is_err() {
+        std::fs::copy(&current, &dest).map_err(|e| format!("另存失敗：{e}"))?;
+        let _ = std::fs::remove_file(&current);
+    }
+    grant_asset_file(&app, &dest);
+    set_preview_path(&app, &dest);
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// 複製錄影檔案到系統剪貼簿（Windows CF_HDROP，可貼到檔案總管）。
+#[tauri::command]
+fn record_preview_copy_file(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_main_or_recbar(&window)?;
+    let path = preview_path(&app)?;
+    copy_file_to_clipboard(&path)
+}
+
+#[cfg(windows)]
+fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    // DROPFILES 結構 + UTF-16 路徑（雙 null 結尾）
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0, 0])
+        .collect();
+    let bytes = std::mem::size_of::<DropFiles>() + wide.len() * 2;
+    unsafe {
+        OpenClipboard(None::<HWND>).map_err(|e| format!("開啟剪貼簿失敗：{e}"))?;
+        let result = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| e.to_string())?;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| e.to_string())?;
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("剪貼簿記憶體配置失敗".into());
+            }
+            let header = DropFiles {
+                p_files: std::mem::size_of::<DropFiles>() as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            };
+            std::ptr::copy_nonoverlapping(
+                &header as *const DropFiles as *const u8,
+                ptr,
+                std::mem::size_of::<DropFiles>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr() as *const u8,
+                ptr.add(std::mem::size_of::<DropFiles>()),
+                wide.len() * 2,
+            );
+            let _ = GlobalUnlock(hmem);
+            // CF_HDROP = 15；成功後記憶體所有權歸系統
+            SetClipboardData(15, Some(HANDLE(hmem.0)))
+                .map_err(|e| format!("寫入剪貼簿失敗：{e}"))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_file_to_clipboard(_path: &Path) -> Result<(), String> {
+    Err("此平台尚不支援複製檔案到剪貼簿，請用另存".into())
+}
+
+#[tauri::command]
+fn record_preview_open_trim(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_main_or_recbar(&window)?;
+    let path = preview_path(&app)?;
+    *lock(&app.state::<AppState>().record_session) = None;
+    close_rec_windows(&app);
+    show_main(&app);
+    let _ = app.emit(
+        "recording-done",
+        serde_json::json!({ "path": path.to_string_lossy() }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn record_preview_delete(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_main_or_recbar(&window)?;
+    let path = preview_path(&app)?;
+    std::fs::remove_file(&path).map_err(|e| format!("刪除失敗：{e}"))?;
+    *lock(&app.state::<AppState>().record_session) = None;
+    close_rec_windows(&app);
+    show_main(&app);
+    let _ = app.emit("history-refresh", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn record_preview_close(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    require_main_or_recbar(&window)?;
+    *lock(&app.state::<AppState>().record_session) = None;
+    close_rec_windows(&app);
+    show_main(&app);
+    let _ = app.emit("history-refresh", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -2171,6 +2799,22 @@ pub fn run() {
                         }
                     }
                 }
+                "recbar" => {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        // 控制條被外部關閉：待命/預覽清 session 恢復主視窗；
+                        // 錄製中只關邊框不中斷（熱鍵/托盤仍可停止）
+                        let phase = lock(&app.state::<AppState>().record_session)
+                            .as_ref()
+                            .map(|s| s.phase.clone());
+                        if phase.as_deref() != Some("recording") {
+                            *lock(&app.state::<AppState>().record_session) = None;
+                            if let Some(win) = app.get_webview_window("recframe") {
+                                let _ = win.close();
+                            }
+                            show_main(app);
+                        }
+                    }
+                }
                 _ => {}
             }
         })
@@ -2191,6 +2835,16 @@ pub fn run() {
             resume_recording,
             stop_recording,
             recording_status,
+            get_record_session,
+            record_session_begin,
+            record_session_cancel,
+            record_session_update,
+            record_preview_rename,
+            record_preview_save_as,
+            record_preview_copy_file,
+            record_preview_open_trim,
+            record_preview_delete,
+            record_preview_close,
             ffmpeg_status,
             probe_video,
             trim_video,

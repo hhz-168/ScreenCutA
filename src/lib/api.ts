@@ -51,6 +51,8 @@ export interface Settings {
   hotkeyRecord: string;
   recordFps: number;
   recordAudio: "none" | "system" | "microphone" | "both";
+  recordCountdown: boolean;
+  afterRecord: "preview" | "trim" | "none";
   language: "zh-TW" | "en";
   theme: ThemeId;
   ffmpegPath: string;
@@ -77,6 +79,22 @@ export interface RecordingStatus {
   outputPath: string | null;
   audioMode: string;
   audioWarning: string | null;
+  audioLevel: number;
+}
+
+export interface RecordSessionInfo {
+  phase: "standby" | "recording" | "preview";
+  region: { x: number; y: number; width: number; height: number } | null;
+  monitorWidth: number;
+  monitorHeight: number;
+  audioMode: string;
+  fps: number;
+  countdown: boolean;
+  previewPath: string | null;
+  audioLevel: number;
+  elapsedSecs: number;
+  paused: boolean;
+  language: string;
 }
 
 export interface VideoInfo {
@@ -143,8 +161,22 @@ export const api = {
   finishRegionSelect: (rect: { x: number; y: number; width: number; height: number }) =>
     invoke<void>("finish_region_select", { rect }),
   cancelRegionSelect: () => invoke<void>("cancel_region_select"),
+  /** 錄製全螢幕進待命控制條（不立即錄） */
   startRecording: (monitorId: number | null) =>
-    invoke<RecordingStatus>("start_recording", { monitorId }),
+    invoke<RecordSessionInfo>("start_recording", { monitorId }),
+  getRecordSession: () => invoke<RecordSessionInfo | null>("get_record_session"),
+  recordSessionBegin: () => invoke<RecordSessionInfo>("record_session_begin"),
+  recordSessionCancel: () => invoke<void>("record_session_cancel"),
+  recordSessionUpdate: (audioMode: string, fps: number) =>
+    invoke<RecordSessionInfo>("record_session_update", { audioMode, fps }),
+  recordPreviewRename: (newName: string) =>
+    invoke<string>("record_preview_rename", { newName }),
+  recordPreviewSaveAs: (path: string) =>
+    invoke<string>("record_preview_save_as", { path }),
+  recordPreviewCopyFile: () => invoke<void>("record_preview_copy_file"),
+  recordPreviewOpenTrim: () => invoke<void>("record_preview_open_trim"),
+  recordPreviewDelete: () => invoke<void>("record_preview_delete"),
+  recordPreviewClose: () => invoke<void>("record_preview_close"),
   pauseRecording: () => invoke<RecordingStatus>("pause_recording"),
   resumeRecording: () => invoke<RecordingStatus>("resume_recording"),
   stopRecording: () => invoke<string>("stop_recording"),

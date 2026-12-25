@@ -12,12 +12,12 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::audio::{AudioCapture, AudioMode};
+use crate::audio::{self, AudioCapture, AudioMode, LevelMeter};
 use crate::capture;
 use crate::ffmpeg;
 use crate::util;
@@ -33,6 +33,8 @@ pub struct RecordingStatus {
     pub audio_mode: String,
     /// 音訊降級警告（無則 None）
     pub audio_warning: Option<String>,
+    /// 即時音量 peak 0..1（音量表）
+    pub audio_level: f32,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -50,6 +52,7 @@ pub struct RecorderHandle {
     output_path: PathBuf,
     audio_mode: AudioMode,
     audio_warning: Option<String>,
+    level: LevelMeter,
     child: Arc<Mutex<Option<Child>>>,
     result_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -73,6 +76,7 @@ impl RecorderHandle {
             output_path: Some(self.output_path.to_string_lossy().into_owned()),
             audio_mode: self.audio_mode.as_str().to_string(),
             audio_warning: self.audio_warning.clone(),
+            audio_level: audio::read_level(&self.level),
         }
     }
 
@@ -142,6 +146,7 @@ impl Drop for RecorderHandle {
     }
 }
 
+#[derive(Clone)]
 pub struct RecordTarget {
     pub monitor_id: Option<u32>,
     /// 實體像素區域（相對該螢幕左上角）；None = 全螢幕
@@ -251,8 +256,9 @@ pub fn start_recording(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let wav_path = output_path.with_extension("audio-tmp.wav");
+    let level = audio::new_level_meter();
     let (audio_capture, audio_warning) =
-        AudioCapture::start(audio_mode, wav_path, pause_flag.clone());
+        AudioCapture::start(audio_mode, wav_path, pause_flag.clone(), level.clone());
     let effective_audio_mode = audio_capture
         .as_ref()
         .map(|c| c.effective_mode)
@@ -271,7 +277,7 @@ pub fn start_recording(
         encoder,
         &video_path.to_string_lossy(),
     );
-    let mut child: Child = match Command::new(&ffmpeg_path)
+    let mut child: Child = match util::hidden_command(&ffmpeg_path)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -456,7 +462,7 @@ pub fn start_recording(
                             duration,
                             &output_path_thread.to_string_lossy(),
                         );
-                        let mux_status = Command::new(&ffmpeg_path_thread)
+                        let mux_status = util::hidden_command(&ffmpeg_path_thread)
                             .args(&mux)
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -536,6 +542,7 @@ pub fn start_recording(
         output_path,
         audio_mode: effective_audio_mode,
         audio_warning,
+        level,
         child: child_shared,
         result_rx: Some(result_rx),
         thread: Some(thread),

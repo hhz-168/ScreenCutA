@@ -7,7 +7,6 @@
 //! OCR/oneocr_engine 封裝。
 
 use std::ffi::{c_char, CString};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -18,7 +17,6 @@ use super::{bbox_from_corners, OcrCapability, OcrEngine, OcrLine};
 const ONEOCR_FILES: [&str; 3] = ["oneocr.dll", "oneocr.onemodel", "onnxruntime.dll"];
 /// 模型解密金鑰（公開逆向專案取得，Snipping Tool 11.x）。
 const MODEL_KEY: &[u8] = b"kj)TGtrK>f]b[Piow.gU+nC@s\"\"\"\"\"\"4";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
 // Snipping Tool 偵測與 cache 複製
@@ -34,13 +32,12 @@ fn files_present(dir: &Path) -> bool {
 
 /// Get-AppxPackage 查 Snipping Tool 安裝目錄（子程序，隱藏視窗）。
 fn find_snipping_tool_dir() -> Option<PathBuf> {
-    let out = std::process::Command::new("powershell")
+    let out = crate::util::hidden_command("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "(Get-AppxPackage -Name 'Microsoft.ScreenSketch').InstallLocation",
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
