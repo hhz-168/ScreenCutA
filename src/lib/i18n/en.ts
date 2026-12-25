@@ -145,7 +145,6 @@ export const en: Messages = {
     pasteGroup: "Pasted group",
     ungroup: "Ungroup",
     leaveGroup: "Leave group",
-    selectedGroup: "Group layer selected",
     clearSelection: "Clear selection",
     dragGroup: "Drag to move whole group",
     expandGroup: "Expand group",

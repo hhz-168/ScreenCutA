@@ -143,7 +143,6 @@ export const zhTW = {
     pasteGroup: "貼上群組",
     ungroup: "解除群組",
     leaveGroup: "離開群組",
-    selectedGroup: "已選群組圖層",
     clearSelection: "清除選取",
     dragGroup: "拖曳移動整組",
     expandGroup: "展開群組",

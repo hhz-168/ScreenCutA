@@ -2081,13 +2081,6 @@
     </button>
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => onLayersOpenChange?.(!layersOpen)}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
-    {#if selectedGroupId}
-      <span class="entered-badge">
-        {$t.editor.selectedGroup}: {groups.find((g) => g.id === selectedGroupId)?.name || $t.editor.group}
-        <button class="layer-btn" onclick={() => { selectedGroupId = null; setSelection([]); }}
-          title={$t.editor.clearSelection} aria-label={$t.editor.clearSelection}>✕</button>
-      </span>
-    {/if}
     <span class="spacer"></span>
     <label class="export-opt">{$t.editor.exportPadding}
       <select bind:value={exportPadding} aria-label={$t.editor.exportPadding}>
@@ -2650,10 +2643,6 @@
   /* 標籤被 clamp 貼視野上/左緣（框 top 負數）時落在框內側，四角圓角 */
   .group-label.clamped { border-radius: 7px; border-bottom: 1.5px dashed #a78bfa; }
   .group-label.clamped.active { border-bottom-style: solid; border-bottom-color: #7c3aed; }
-  .entered-badge {
-    display: inline-flex; gap: 4px; align-items: center; padding: 4px 8px;
-    background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 12.5px;
-  }
   .layer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .layer-btn {
     border: none; background: transparent; padding: 3px; border-radius: 5px;
