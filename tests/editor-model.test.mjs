@@ -534,7 +534,7 @@ test("sanitizeToolDefaults: 合併、clamp、未知忽略、缺工具補預設",
   assert.deepEqual(DEFAULT_TOOL_DEFAULTS.rect, {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
-    tornSides: { top: true, right: true, bottom: true, left: true }, stepStart: 1,
+    tornSides: { top: true, right: true, bottom: true, left: true },
   });
   // 各工具預設為獨立物件
   assert.notEqual(DEFAULT_TOOL_DEFAULTS.rect, DEFAULT_TOOL_DEFAULTS.pen);
@@ -1016,7 +1016,7 @@ test("匯出圖檔路徑: 副檔名決定 PNG/JPG, 無/不支援副檔名補 .pn
     { path: "/tmp/dir.with.dot/a.png", format: "png" });
 });
 
-test("步驟起始值: sanitizeStepValue 範圍與工具預設持久化", () => {
+test("步驟號碼: sanitizeStepValue 範圍、舊全域 stepStart 忽略", () => {
   assert.equal(sanitizeStepValue(0), 0);
   assert.equal(sanitizeStepValue(1), 1);
   assert.equal(sanitizeStepValue(-5), 0);
@@ -1024,10 +1024,10 @@ test("步驟起始值: sanitizeStepValue 範圍與工具預設持久化", () => 
   assert.equal(sanitizeStepValue(2.6), 3);
   assert.equal(sanitizeStepValue("3", 7), 7);
   assert.equal(sanitizeStepValue(NaN, 7), 7);
-  const merged = sanitizeToolDefaults({ step: { stepStart: 0 }, rect: { stepStart: 12345 } });
-  assert.equal(merged.step.stepStart, 0);
-  assert.equal(merged.rect.stepStart, 9999);
-  assert.equal(sanitizeToolDefaults({ step: { stepStart: "x" } }).step.stepStart, 1);
+  // 號碼改每分頁獨立：舊設定 toolDefaults.stepStart 讀入忽略，不再出現在預設物件
+  const merged = sanitizeToolDefaults({ step: { stepStart: 8 } });
+  assert.equal("stepStart" in merged.step, false);
+  assert.equal("stepStart" in DEFAULT_TOOL_DEFAULTS.step, false);
   // 重複編號允許：nextStepValue 只作開分頁預設推導
   const dup = [1, 2, 3, 1].map((v, i) => ({ ...base, id: `s${i}`, kind: "step", x: i, y: 0, radius: 18, value: v, fontSize: 19 }));
   assert.equal(nextStepValue(dup), 4);

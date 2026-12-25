@@ -223,7 +223,7 @@
   const FALLBACK_DEFAULT: ToolDefault = {
     color: "#e11d48", strokeWidth: 4, fontSize: 28, opacity: 1,
     paperColor: "#fef3c7", textStyle: "outline", blockSize: 12, arrowHead: true,
-    tornSides: { ...ALL_TORN_SIDES }, stepStart: 1,
+    tornSides: { ...ALL_TORN_SIDES },
   };
   // svelte-ignore state_referenced_locally -- 初始值即可，後續 prop 變更由下方 $effect 同步
   let toolDefaultsState = $state<Record<string, ToolDefault>>(
@@ -320,19 +320,18 @@
     toolDefaultsState = sanitizeToolDefaults(toolDefaultsProp ?? DEFAULT_TOOL_DEFAULTS);
   });
 
-  // 步驟數字下一個號碼（起始值）：null = 尚未手動設定，
-  // 開分頁時以既有步驟最大+1 為準（無步驟則用工具預設 stepStart）；
-  // 手動改起始值或放置後固定為該值並同步工具預設持久化。可重複編號。
+  // 步驟「號碼」單一參數，每分頁獨立（本 Editor 實例即一個分頁）：
+  // 步驟工具時 = 下一個放置號碼（放完 +1、手動改即改下一號、可重複）；
+  // 選取既有步驟時改它 = 改該元件號碼。不讀寫全域工具預設，切分頁不污染。
+  // null = 本分頁尚未手動設定/放置，初始以既有步驟最大+1 為準（無步驟 = 1）。
   let stepNext = $state<number | null>(null);
   const effectiveStepNext = $derived(
     stepNext ?? (annotations.some((a) => a.kind === "step")
       ? nextStepValue(annotations)
-      : defaultForKey("step").stepStart),
+      : 1),
   );
-  function setStepStart(v: number) {
-    const next = sanitizeStepValue(v, effectiveStepNext);
-    stepNext = next;
-    updateToolDefault("step", { stepStart: next });
+  function setStepNext(v: number) {
+    stepNext = sanitizeStepValue(v, effectiveStepNext);
   }
 
   const history = new History<{ annotations: Annotation[]; groups: Group[] }>();
@@ -1021,7 +1020,7 @@
       drag = null;
     } else if (created.kind === "step") {
       drag = null; // 留在步驟工具，連點 1、2、3…
-      setStepStart(created.value + 1); // 起始值自動 +1 顯示下一號（上限 9999）
+      setStepNext(created.value + 1); // 號碼自動 +1 顯示下一號（上限 9999）
       refreshDirty();
     } else {
       drag = { type: "draw", id: created.id, start: point, tool };
@@ -2066,8 +2065,8 @@
       ? selected.arrowHead
       : curDefault.arrowHead,
   );
-  const showStepStart = $derived(tool === "step");
   const selectedSteps = $derived(selectedList.filter((a) => a.kind === "step"));
+  const showStepNumber = $derived(tool === "step" || selectedSteps.length > 0);
   const showBlockSize = $derived(
     tool === "mosaic" || selectedList.some((a) => a.kind === "mosaic"),
   );
@@ -2543,34 +2542,28 @@
           <span class="num">{currentBlockSize}</span>
         </label>
       {/if}
-      {#if showStepStart}
-        <label>{$t.editor.stepStart}
-          <input class="step-num" type="number" min="0" max="9999" step="1"
-            value={effectiveStepNext} aria-label={$t.editor.stepStart}
-            onchange={(e) => {
-              const v = Number(e.currentTarget.value);
-              if (e.currentTarget.value.trim() === "" || !Number.isInteger(v)) {
-                e.currentTarget.value = String(effectiveStepNext);
-                return;
-              }
-              setStepStart(v);
-              e.currentTarget.value = String(effectiveStepNext);
-            }} />
-        </label>
-      {/if}
-      {#if selectedSteps.length}
+      {#if showStepNumber}
         <label>{$t.editor.stepValue}
           <input class="step-num" type="number" min="0" max="9999" step="1"
-            value={selectedSteps[0].value} aria-label={$t.editor.stepValue}
-            onfocus={beginPropEdit}
+            value={tool === "step" ? effectiveStepNext : selectedSteps[0].value}
+            aria-label={$t.editor.stepValue}
+            onfocus={() => { if (tool !== "step") beginPropEdit(); }}
             onchange={(e) => {
+              const cur = tool === "step" ? effectiveStepNext : selectedSteps[0].value;
               const v = Number(e.currentTarget.value);
               if (e.currentTarget.value.trim() === "" || !Number.isInteger(v)) {
-                e.currentTarget.value = String(selectedSteps[0].value);
+                e.currentTarget.value = String(cur);
                 endPropEdit();
                 return;
               }
-              applyProp({ value: sanitizeStepValue(v, selectedSteps[0].value) } as Partial<Annotation>);
+              if (tool === "step") {
+                // 步驟工具：改號碼 = 改下一個放置號碼（本分頁獨立）
+                setStepNext(v);
+                e.currentTarget.value = String(effectiveStepNext);
+              } else {
+                // 選取既有步驟：改號碼 = 改該元件（多選一併、鎖定可改）
+                applyProp({ value: sanitizeStepValue(v, cur) } as Partial<Annotation>);
+              }
               endPropEdit();
             }} />
         </label>

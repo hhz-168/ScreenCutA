@@ -1619,8 +1619,6 @@ export interface ToolDefault {
   arrowHead: boolean;
   /** 手撕邊四邊預設（文字便條/圖片）。 */
   tornSides: TornSides;
-  /** 步驟數字下一個放置號碼（起始值，0..9999，可重複編號）。 */
-  stepStart: number;
 }
 
 function baseToolDefault(): ToolDefault {
@@ -1634,7 +1632,6 @@ function baseToolDefault(): ToolDefault {
     blockSize: 12,
     arrowHead: true,
     tornSides: { ...ALL_TORN_SIDES },
-    stepStart: 1,
   };
 }
 
@@ -1682,7 +1679,7 @@ export function sanitizeToolDefaults(raw: unknown): Record<string, ToolDefault> 
       blockSize: numField(r.blockSize, 2, 128, def.blockSize),
       arrowHead: typeof r.arrowHead === "boolean" ? r.arrowHead : def.arrowHead,
       tornSides: sanitizeTornSides(r.tornSides, true),
-      stepStart: sanitizeStepValue(r.stepStart, def.stepStart),
+      // 舊版 toolDefaults.stepStart（全域起始值）已廢棄：號碼改每分頁獨立，讀入時忽略。
     };
   }
   return result;
