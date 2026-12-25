@@ -1899,3 +1899,24 @@ export function sanitizePastePackage(
     return null;
   }
 }
+
+/** OCR 單行結果（後端回傳，bbox 為辨識圖像素座標）。 */
+export interface OcrLineResult {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number | null;
+}
+
+/**
+ * 把 OCR 行 bbox 從辨識圖座標平移到文件座標：
+ * origin 為辨識圖左上在文件中的位置（全部內容聯集邊界或框選區域左上）。
+ */
+export function offsetOcrLines(
+  lines: readonly OcrLineResult[],
+  origin: Point,
+): OcrLineResult[] {
+  return lines.map((l) => ({ ...l, x: l.x + origin.x, y: l.y + origin.y }));
+}

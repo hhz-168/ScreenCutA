@@ -1,4 +1,5 @@
 mod capture;
+mod ocr;
 mod ffmpeg;
 mod record;
 mod settings;
@@ -2201,6 +2202,8 @@ pub fn run() {
             list_screenshot_tabs,
             read_sidecar,
             write_sidecar,
+            ocr::ocr_capability,
+            ocr::ocr_recognize,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScreenCutA");

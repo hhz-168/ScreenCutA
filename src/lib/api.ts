@@ -103,6 +103,27 @@ export interface PendingRegion {
   scaleFactor: number;
 }
 
+export interface OcrLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number | null;
+}
+
+export interface OcrResult {
+  engine: string;
+  lines: OcrLine[];
+  text: string;
+}
+
+export interface OcrCapability {
+  supported: boolean;
+  engine: string | null;
+  message: string | null;
+}
+
 export const api = {
   getLaunchTarget: () => invoke<{ kind: string; path: string } | null>("get_launch_target"),
   getSettings: () => invoke<Settings>("get_settings"),
@@ -159,4 +180,8 @@ export const api = {
   listScreenshotTabs: () => invoke<HistoryItem[]>("list_screenshot_tabs"),
   readSidecar: (path: string) => invoke<string | null>("read_sidecar", { path }),
   writeSidecar: (path: string, content: string) => invoke<void>("write_sidecar", { path, content }),
+  /** OCR 平台能力（Windows OneOCR/Media.Ocr；mac 二期、Linux 不支援） */
+  ocrCapability: () => invoke<OcrCapability>("ocr_capability"),
+  /** OCR 辨識 PNG base64，回傳行文字與 bbox（圖像素座標） */
+  ocrRecognize: (base64: string) => invoke<OcrResult>("ocr_recognize", { base64Data: base64 }),
 };

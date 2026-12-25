@@ -12,7 +12,7 @@
     curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
     documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
     scrollAxisGeometry, clampScrollPos, wheelDeltaPx, type ScrollAxis,
-    groupLabelPosition, resolveExportImagePath,
+    groupLabelPosition, resolveExportImagePath, offsetOcrLines, type OcrLineResult,
     sanitizeToolDefaults, DEFAULT_TOOL_DEFAULTS, sanitizeStepValue,
     ALL_TORN_SIDES, NO_TORN_SIDES, anyTornSide, sanitizeTornSides,
     createGroup, ungroup, leaveGroup, normalizeGroups, groupMembers, groupBounds, isWholeGroupSelected,
@@ -27,6 +27,7 @@
   type ElbowAnnotation = Extract<Annotation, { kind: "elbow" }>;
   type ImageAnnotation = Extract<Annotation, { kind: "image" }>;
   import { open, save } from "@tauri-apps/plugin-dialog";
+  import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import {
     setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste, decideCopy,
   } from "$lib/clipboard";
@@ -36,7 +37,7 @@
     Undo2, Redo2, Copy, CopyPlus, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, StickyNote,
     Spline, Waypoints, ClipboardPaste, Bookmark, RotateCcw, Group as GroupIcon,
-    ChevronRight, ChevronDown, Crop,
+    ChevronRight, ChevronDown, Crop, ScanText, ScanSearch, X,
   } from "@lucide/svelte";
 
   // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
@@ -113,7 +114,17 @@
    * 群組範圍框/tab 與選取輔助隱藏；放開完成擷取開新分頁，Esc/右鍵取消。
    */
   let cutMode = $state(false);
+  /** 框選用途：capture=裁切開新分頁；ocr=框選辨識文字（複用同一框選模式）。 */
+  let cutPurpose = $state<"capture" | "ocr">("capture");
   let cutDrag = $state<{ start: Point; current: Point } | null>(null);
+  // OCR：平台能力（Windows 才支援，mac 二期/Linux 隱藏入口）、結果面板（右側，與圖層同側切換）
+  let ocrSupported = $state(false);
+  let ocrPanelOpen = $state(false);
+  let ocrBusy = $state(false);
+  let ocrError = $state("");
+  let ocrEngine = $state("");
+  let ocrLines = $state<OcrLineResult[]>([]);
+  let ocrHighlight = $state<number | null>(null);
   const cutBounds = $derived(
     cutDrag ? cutSelectionBounds(cutDrag.start, cutDrag.current) : null);
   let scale = $state(1);
@@ -641,6 +652,9 @@
 
   onMount(() => {
     mount();
+    void api.ocrCapability()
+      .then((c) => { ocrSupported = c.supported; })
+      .catch(() => { ocrSupported = false; });
     const onKeyDown = (e: KeyboardEvent) => {
       if (!active || !loaded) return;
       const target = e.target as HTMLElement | null;
@@ -1102,7 +1116,8 @@
       // 框選太小（誤點）：取消這次框選、不開分頁，留在 cut 模式可重框，Esc 離開
       if (isCutSelectionTooSmall(bounds)) return;
       cutMode = false;
-      void captureCutRegion(bounds);
+      if (cutPurpose === "ocr") void ocrRegion(bounds);
+      else void captureCutRegion(bounds);
       return;
     }
     if (!drag) return;
@@ -1973,7 +1988,8 @@
    */
   function toggleCutMode() {
     if (!loaded || busy || annotations.length === 0) return;
-    if (cutMode) { cancelCutMode(); return; }
+    if (cutMode && cutPurpose === "capture") { cancelCutMode(); return; }
+    cutPurpose = "capture";
     if (editing) commitText();
     ctxMenu = null;
     drag = null;
@@ -2003,6 +2019,131 @@
       onCaptureEditor?.(path);
     } catch (e) { onToast(String(e), true); } finally { busy = false; }
   }
+  /**
+   * OCR：辨識全部內容或框選區域，結果開右側面板（與圖層同側切換）。
+   * 辨識圖一律白底壓平；行 bbox 平移回文件座標供畫布高亮。
+   * 不自動覆蓋剪貼簿（面板按鈕手動複製）。
+   */
+  function openOcrPanel() {
+    ocrPanelOpen = true;
+    if (layersOpen) onLayersOpenChange?.(false);
+  }
+  async function runOcr(canvas: HTMLCanvasElement, origin: Point) {
+    openOcrPanel();
+    ocrBusy = true;
+    ocrError = "";
+    ocrLines = [];
+    ocrHighlight = null;
+    try {
+      const blob = await canvasToBlob(canvas, "image/png");
+      const result = await api.ocrRecognize(await blobToBase64(blob));
+      ocrEngine = result.engine;
+      ocrLines = offsetOcrLines(result.lines, origin);
+    } catch (e) {
+      ocrError = String(e);
+    } finally {
+      ocrBusy = false;
+    }
+  }
+  async function ocrAll() {
+    if (!loaded || busy || ocrBusy || annotations.length === 0) return;
+    if (editing) commitText();
+    busy = true;
+    try {
+      const current = await refreshMosaics();
+      const result = buildExportSvg(current, {
+        scope: "all", padding: 0, background: "white",
+      }, groups);
+      if (!result) throw new Error($t.editor.exportEmpty);
+      if (!exportSizeOk(result.bounds)) {
+        throw new Error(fmt($t.editor.exportTooLarge, {
+          width: result.width, height: result.height,
+        }));
+      }
+      const canvas = await svgToCanvas(result.svg, result.width, result.height);
+      busy = false;
+      await runOcr(canvas, { x: result.bounds.x, y: result.bounds.y });
+    } catch (e) {
+      openOcrPanel();
+      ocrError = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+  function toggleOcrRegion() {
+    if (!loaded || busy || ocrBusy || annotations.length === 0) return;
+    if (cutMode && cutPurpose === "ocr") { cancelCutMode(); return; }
+    if (editing) commitText();
+    ctxMenu = null;
+    drag = null;
+    cutDrag = null;
+    cutPurpose = "ocr";
+    cutMode = true;
+  }
+  async function ocrRegion(bounds: Bounds) {
+    if (!exportSizeOk(bounds)) {
+      openOcrPanel();
+      ocrError = fmt($t.editor.exportTooLarge, {
+        width: bounds.width, height: bounds.height,
+      });
+      return;
+    }
+    busy = true;
+    try {
+      const current = await refreshMosaics();
+      const result = buildCutSvg(current, bounds, groups);
+      const raw = await svgToCanvas(result.svg, result.width, result.height);
+      // 框選圖透明底 -> 白底合成再辨識
+      const canvas = document.createElement("canvas");
+      canvas.width = raw.width;
+      canvas.height = raw.height;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(raw, 0, 0);
+      busy = false;
+      await runOcr(canvas, { x: bounds.x, y: bounds.y });
+    } catch (e) {
+      openOcrPanel();
+      ocrError = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+  async function copyOcrText() {
+    if (!ocrLines.length) return;
+    try {
+      await writeText(ocrLines.map((l) => l.text).join("\n"));
+      onToast($t.editor.ocrCopied);
+    } catch (e) {
+      onToast(fmt($t.editor.copyFailed, { error: String(e) }), true);
+    }
+  }
+  /** OCR 全文貼上為文字物件（放在內容左上，選取可拖移調整）。 */
+  function pasteOcrAsText() {
+    if (!ocrLines.length) return;
+    const text = ocrLines.map((l) => l.text).join("\n");
+    const def = defaultForKey("text");
+    const bounds = contentBounds(annotations, groups);
+    const at = bounds ? { x: bounds.x, y: bounds.y } : { x: 0, y: 0 };
+    const size = estimateTextSize(text, def.fontSize);
+    const ann: TextAnnotation = {
+      id: newId(), color: def.color, strokeWidth: def.strokeWidth, opacity: def.opacity,
+      visible: true, locked: false,
+      kind: "text", x: at.x, y: at.y,
+      width: Math.min(Math.max(size.width, 240), 1200), height: size.height,
+      text, fontSize: def.fontSize, style: "outline",
+      paperColor: def.paperColor, seed: Math.floor(Math.random() * 2 ** 31),
+      tornSides: sanitizeTornSides(def.tornSides, true),
+    };
+    pushHistory();
+    annotations = [...annotations, ann];
+    selectedGroupId = null;
+    setSelection([ann.id]);
+    tool = "select";
+    refreshDirty();
+  }
+
   /** 複製整張畫面圖到系統剪貼簿（無選取時的統一複製；清內部整包）。 */
   async function copyWholeImage() {
     busy = true;
@@ -2093,6 +2234,18 @@
       aria-pressed={cutMode}>
       <Crop size={16} />{$t.editor.capture}
     </button>
+    {#if ocrSupported}
+      <button disabled={!loaded || busy || ocrBusy || annotations.length === 0}
+        onclick={() => void ocrAll()} title={$t.editor.ocrHint} aria-label={$t.editor.ocr}>
+        <ScanText size={16} />{$t.editor.ocr}
+      </button>
+      <button class={[cutMode && cutPurpose === "ocr" && "active-toggle"]}
+        disabled={!loaded || busy || ocrBusy || annotations.length === 0}
+        onclick={toggleOcrRegion} title={$t.editor.ocrRegionHint} aria-label={$t.editor.ocrRegion}
+        aria-pressed={cutMode && cutPurpose === "ocr"}>
+        <ScanSearch size={16} />{$t.editor.ocrRegion}
+      </button>
+    {/if}
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>
     <button onclick={pickScene} aria-label={$t.editor.openScene}><FolderOpen size={16} />{$t.editor.openScene}</button>
     <button class="icon" disabled={!canUndo} onclick={undo} title={$t.editor.undo} aria-label={$t.editor.undo}><Undo2 size={16} /></button>
@@ -2111,7 +2264,7 @@
     <button disabled={!loaded} onclick={() => void pasteAny()} title="{$t.editor.paste} (Ctrl+V)" aria-label={$t.editor.paste}>
       <ClipboardPaste size={16} />{$t.editor.paste}
     </button>
-    <button class={["icon", layersOpen && "active-toggle"]} onclick={() => onLayersOpenChange?.(!layersOpen)}
+    <button class={["icon", layersOpen && "active-toggle"]} onclick={() => { ocrPanelOpen = false; onLayersOpenChange?.(!layersOpen); }}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     <span class="spacer"></span>
     <label class="export-opt">{$t.editor.exportPadding}
@@ -2290,6 +2443,12 @@
                     style="cursor:{handleCursor[handle]}" />
                 {/each}
               {/if}
+            {#if ocrPanelOpen && ocrHighlight !== null && ocrLines[ocrHighlight]}
+              {const hl = $derived(ocrLines[ocrHighlight])}
+              <rect class="ocr-highlight" x={hl.x} y={hl.y} width={hl.width} height={hl.height}
+                fill="rgba(37,99,235,0.18)" stroke="#2563eb" stroke-width={2 / scale}
+                pointer-events="none" />
+            {/if}
           </svg>
           {#if cutMode}
             {#if cutBounds && cutBounds.width > 0 && cutBounds.height > 0}
@@ -2305,7 +2464,7 @@
               <div class="cut-size" style="left:{sx}px;top:{sy}px">{cutBounds.width} × {cutBounds.height}</div>
             {:else}
               <div class="cut-mask" style="inset:0"></div>
-              <div class="cut-hint">{$t.editor.cutHint}</div>
+              <div class="cut-hint">{cutPurpose === "ocr" ? $t.editor.ocrCutHint : $t.editor.cutHint}</div>
             {/if}
           {/if}
           {#each cutMode ? [] : groupFrames as frame (frame.group.id)}
@@ -2469,6 +2628,44 @@
                 </div>
               {/if}
             {/each}
+          </div>
+        </div>
+      {/if}
+      {#if ocrPanelOpen}
+        <div class="layer-panel ocr-panel" aria-label={$t.editor.ocrPanel}>
+          <div class="layer-head">
+            <ScanText size={14} />{$t.editor.ocrPanel}
+            {#if ocrEngine}<span class="muted small">{fmt($t.editor.ocrEngine, { engine: ocrEngine })}</span>{/if}
+            <span class="spacer"></span>
+            <button class="layer-btn" title={$t.editor.ocrClose} aria-label={$t.editor.ocrClose}
+              onclick={() => { ocrPanelOpen = false; ocrHighlight = null; }}>
+              <X size={14} />
+            </button>
+          </div>
+          <div class="ocr-body">
+            {#if ocrBusy}
+              <p class="muted small">{$t.editor.ocrRunning}</p>
+            {:else if ocrError}
+              <p class="ocr-error" role="alert">{ocrError}</p>
+            {:else if ocrLines.length === 0}
+              <p class="muted small">{$t.editor.ocrEmpty}</p>
+            {:else}
+              {#each ocrLines as line, i (i)}
+                <button class={["ocr-line", ocrHighlight === i && "active"]}
+                  onclick={() => (ocrHighlight = ocrHighlight === i ? null : i)}
+                  onmouseenter={() => (ocrHighlight = i)}>
+                  {line.text}
+                </button>
+              {/each}
+            {/if}
+          </div>
+          <div class="ocr-foot">
+            <button disabled={!ocrLines.length || ocrBusy} onclick={() => void copyOcrText()}>
+              <Copy size={14} />{$t.editor.ocrCopyAll}
+            </button>
+            <button disabled={!ocrLines.length || ocrBusy} onclick={pasteOcrAsText}>
+              <Type size={14} />{$t.editor.ocrPasteText}
+            </button>
           </div>
         </div>
       {/if}
@@ -2674,6 +2871,20 @@
     font-weight: 650; font-size: 13px; border-bottom: 1px solid var(--border);
   }
   .layer-list { overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .ocr-panel { width: 260px; }
+  .ocr-body { overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; }
+  .ocr-line {
+    border: none; background: transparent; text-align: left; padding: 5px 7px;
+    border-radius: 7px; font-size: 13px; line-height: 1.45; color: var(--text);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .ocr-line:hover { background: var(--surface-2); }
+  .ocr-line.active { background: var(--accent-soft); color: var(--accent); }
+  .ocr-error { color: var(--danger); font-size: 12.5px; line-height: 1.55; margin: 4px; white-space: pre-wrap; }
+  .ocr-foot {
+    display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
   .layer-row {
     display: flex; gap: 4px; align-items: center; padding: 5px 6px;
     border-radius: 7px; cursor: pointer; font-size: 12.5px; user-select: none;

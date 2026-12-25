@@ -36,3 +36,9 @@ Thumbs.db
 
 # Cargo.lock 必須進版控（CI/release 用 --locked），不要忽略它
 !src-tauri/Cargo.lock
+
+# OneOCR 三檔為 Microsoft 版權軟體，執行時從使用者 Snipping Tool 複製到 cache，絕不入庫
+oneocr.dll
+oneocr.onemodel
+onnxruntime.dll
+oneocr_engine/

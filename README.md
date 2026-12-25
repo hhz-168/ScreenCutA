@@ -35,6 +35,18 @@ Recording and trimming use **ffmpeg**, which is **not bundled** with ScreenCutA.
 - **Linux**: `sudo apt install ffmpeg` (the `.deb` declares it as a dependency), or `scripts/download-ffmpeg.sh` (pinned BtbN LGPL build for x86_64/arm64, SHA-256 verified).
 - **macOS**: `brew install ffmpeg` (native Apple Silicon build). Note: GUI apps don't inherit your shell `PATH`, so if ScreenCutA doesn't find it automatically, set the ffmpeg path in ScreenCutA Settings to `/opt/homebrew/bin/ffmpeg` (Apple Silicon) or `/usr/local/bin/ffmpeg` (Intel). Alternatively `scripts/download-ffmpeg.sh` fetches a pinned static build from evermeet.cx into `ffmpeg/` (x86_64 only, runs via Rosetta 2 on Apple Silicon, and is a GPL build — see the script header).
 
+## OCR (text recognition)
+
+The editor toolbar **OCR** button recognizes all text; **Region OCR** recognizes only the selected area. Results open in a right-side panel: copy all text, paste as a text object, or click a line to highlight it on the canvas. The clipboard is never overwritten automatically.
+
+| Platform | Engine | Notes |
+| --- | --- | --- |
+| Windows | OneOCR primary, Windows.Media.Ocr fallback | See below |
+| macOS | Planned (Vision framework, phase 2) | OCR entry hidden for now |
+| Linux | Not supported | No built-in system OCR; entry hidden |
+
+**Windows pipeline & licensing**: ScreenCutA prefers the OneOCR engine used by Windows 11 Snipping Tool's Text Actions. The three files `oneocr.dll` / `oneocr.onemodel` / `onnxruntime.dll` are **Microsoft copyrighted software and are not bundled or redistributed** (neither in this repo nor in installers). At runtime ScreenCutA detects the user's own installed Snipping Tool and copies the three files into the app cache (`oneocr/` subfolder, ~109 MB) before loading them, because DLLs cannot be loaded directly from the WindowsApps directory. To clear: quit ScreenCutA and delete the `oneocr/` folder in the app cache; it will be re-copied on next OCR use. If Snipping Tool is unavailable (Windows 10 or not installed), it falls back to the public **Windows.Media.Ocr** API; if no language pack is available, install the OCR optional feature for your language under Settings → Time & language → Language & region.
+
 ## Why a built-in SVG editor?
 
 Annotation is an object model (select / move / resize / restyle / undo), which maps naturally onto SVG DOM elements — the same model as the Resizable* objects in MinorTool, whose tool layout and operation style this editor follows. Canvas is used only where pixels are required: mosaic pixelation and final PNG rasterization. Writing the editor in-house keeps the app small, fully offline, and free of a heavy third-party editor bundle.

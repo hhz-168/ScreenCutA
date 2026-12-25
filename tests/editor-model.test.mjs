@@ -1048,3 +1048,15 @@ test("複製貼上群組: 步驟數字原值保留（含重複與 0）不重新�
   const round = parseProject(serializeProject({ annotations: g.annotations, groups: g.groups }));
   assert.deepEqual(round.annotations.filter((a) => a.kind === "step").map((a) => a.value), [1, 2, 1, 0]);
 });
+
+test("offsetOcrLines: bbox 平移到文件座標", async () => {
+  const { offsetOcrLines } = await import("../src/lib/editor-model.ts");
+  const lines = [
+    { text: "第一行", x: 10, y: 20, width: 100, height: 24, confidence: 0.98 },
+    { text: "第二行", x: 10, y: 60, width: 80, height: 24, confidence: null },
+  ];
+  const out = offsetOcrLines(lines, { x: -50, y: 300 });
+  assert.deepEqual(out.map((l) => [l.x, l.y]), [[-40, 320], [-40, 360]]);
+  assert.equal(out[0].text, "第一行");
+  assert.equal(lines[0].x, 10); // 原陣列不變
+});

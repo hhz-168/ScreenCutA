@@ -34,6 +34,18 @@
 - **Linux**：`sudo apt install ffmpeg`（.deb 已宣告相依），或 `scripts/download-ffmpeg.sh`（pin 住的 BtbN LGPL build，支援 x86_64/arm64，SHA-256 驗證）。
 - **macOS**：`brew install ffmpeg`（原生 Apple Silicon build）。注意：GUI app 不繼承 shell 的 `PATH`，若 ScreenCutA 沒自動找到，請在 ScreenCutA 設定把 ffmpeg 路徑指到 `/opt/homebrew/bin/ffmpeg`（Apple Silicon）或 `/usr/local/bin/ffmpeg`（Intel）。或者執行 `scripts/download-ffmpeg.sh`，從 evermeet.cx 下載 pin 住的靜態 build 到 `ffmpeg/`（只有 x86_64，Apple Silicon 上以 Rosetta 2 執行，且為 GPL build，見腳本開頭說明）。
 
+## OCR（文字辨識）
+
+編輯器工具列「OCR」辨識全部內容文字、「框選 OCR」只辨識框選區域；結果開右側面板，可複製全文、貼上為文字物件、點行在畫布上高亮對應位置。不會自動覆蓋剪貼簿。
+
+| 平台 | 引擎 | 說明 |
+| --- | --- | --- |
+| Windows | OneOCR 為主、Windows.Media.Ocr 備援 | 見下 |
+| macOS | 規劃中（Vision framework，二期） | 目前隱藏 OCR 入口 |
+| Linux | 不支援 | 無系統內建 OCR，隱藏 OCR 入口 |
+
+**Windows 管道與授權**：優先使用 Windows 11 Snipping Tool「文字動作」同款 OneOCR 引擎。`oneocr.dll` / `oneocr.onemodel` / `onnxruntime.dll` 三檔為 **Microsoft 版權軟體，ScreenCutA 不打包、不散布**（repo 與安裝包皆不含）；執行時偵測使用者自己已安裝的 Snipping Tool，將三檔複製到 app cache 目錄（`oneocr/` 子目錄，約 109MB）後載入——因為 WindowsApps 目錄不能直接載 DLL。清除方式：關閉 ScreenCutA 後刪除 app cache 下的 `oneocr/` 目錄即可，下次 OCR 會重新複製。找不到 Snipping Tool（Windows 10 或未安裝）時自動退公開的 **Windows.Media.Ocr** API；若無可用語言包，請到「設定 → 時間與語言 → 語言與地區」為繁體中文安裝 OCR（文字辨識）選用功能。
+
 ## 為什麼自寫 SVG 編輯器？
 
 標註是物件模型（選取／移動／縮放／改屬性／undo），天然對應 SVG DOM 元素——與 MinorTool 的 Resizable* 物件同模型，本編輯器參考其工具配置與操作方法。canvas 只用在需要像素的地方：馬賽克處理與最終 PNG 光柵化。自寫讓 app 保持小巧、完全離線，不背第三方編輯器的大 bundle。
