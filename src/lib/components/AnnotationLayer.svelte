@@ -234,10 +234,12 @@
       return;
     }
 
-    // select 工具
+    // select 工具：開始拖曳移動/縮放先暫停，關鍵幀打在固定時間
+    // （播放中拖曳會沿途爆一串關鍵幀；跟隨移動請用錄製軌道）
     if (handle && selectedId) {
       const ann = annotations.find((a) => a.id === selectedId);
       if (ann) {
+        videoEl?.pause();
         drag = { mode: "resize", ann, corner: handle, orig: geometryAt(ann, current), checkpointed: false };
         return;
       }
@@ -245,6 +247,7 @@
     if (hitId) {
       const ann = annotations.find((a) => a.id === hitId);
       if (ann) {
+        videoEl?.pause();
         onSelect(ann.id);
         drag = { mode: "move", ann, startX: p.x, startY: p.y, orig: geometryAt(ann, current), checkpointed: false };
         return;

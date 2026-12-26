@@ -542,6 +542,23 @@ export function applyTrack(
   };
 }
 
+/**
+ * 偵測既有標註關鍵幀數增加（拖曳在新時間打幀），供 UI 回饋。
+ * 新建標註（prev 無此 id）不算，避免新增當下誤報。
+ */
+export function keyframeAdded(
+  prev: readonly VideoAnnotation[],
+  next: readonly VideoAnnotation[],
+): { annId: string; count: number } | null {
+  for (const ann of next) {
+    const before = prev.find((a) => a.id === ann.id);
+    if (before && ann.keyframes.length > before.keyframes.length) {
+      return { annId: ann.id, count: ann.keyframes.length };
+    }
+  }
+  return null;
+}
+
 /** 清除軌道/關鍵幀，回到固定位置（保留目前幾何一幀）。 */
 export function clearKeyframes(ann: VideoAnnotation, atTime: number): VideoAnnotation {
   const g = geometryAt(ann, atTime);

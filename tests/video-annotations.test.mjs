@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
   annAlphaAt, annDisplayAlpha, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
-  buildVideoAnnSvg,
+  buildVideoAnnSvg, keyframeAdded,
 } from "../src/lib/video-annotations.ts";
 
 const seg = (start, end) => ({ id: `s${start}`, start, end, overlays: [] });
@@ -170,4 +170,17 @@ test("標註只在區間內顯示（起點含、終點不含，區間外無殘�
   assert.equal(annVisibleAt(a, 4.99), true);
   assert.equal(annVisibleAt(a, 5), false);
   assert.equal(annVisibleAt(a, 8), false);
+});
+
+test("keyframeAdded：既有標註打新幀才回報，新建不誤報", () => {
+  const a = makeVideoAnn("mosaic", 1, 20, { x: 0, y: 0, width: 100, height: 100 });
+  assert.equal(keyframeAdded([], [a]), null);
+  assert.equal(keyframeAdded([a], [a]), null);
+  const b = upsertKeyframe(a, 3, { x: 400, y: 0, width: 100, height: 100 });
+  assert.deepEqual(keyframeAdded([a], [b]), { annId: a.id, count: 2 });
+  // 同時間拖曳只更新既有幀，不算新增
+  const c = upsertKeyframe(b, 3.01, { x: 420, y: 0, width: 100, height: 100 });
+  assert.equal(keyframeAdded([b], [c]), null);
+  // 兩幀之間插值滑動（Ken 流程：1s 起點、3s 新位置、2s 在中間）
+  assert.equal(geometryAt(b, 2).x, 200);
 });

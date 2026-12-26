@@ -5,7 +5,7 @@
   import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
-    copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes,
+    copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
     MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
   } from "$lib/video-annotations";
   import {
@@ -72,6 +72,7 @@
   let videoBoxW = $state(0);
   let videoBoxH = $state(0);
   // 手動拖移錄軌
+  let previewDown: { x: number; y: number } | null = null;
   let recordingTrack = $state(false);
   let trackSamples: TrackSample[] = [];
   let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
@@ -352,7 +353,14 @@
       return;
     }
     if (checkpoint) pushUndo();
+    // 拖曳在新時間打關鍵幀時即時回饋，讓使用者確認第二幀真的打上了
+    const added = keyframeAdded(anns, next);
     anns = next;
+    if (added) {
+      onToast(fmt($t.trim.annKeyframeAdded, {
+        time: current.toFixed(1), count: added.count,
+      }));
+    }
   }
 
   function updateAnn(ann: VideoAnnotation, checkpoint = false) {
@@ -845,6 +853,15 @@
         <div
           class="ann-overlay"
           style="left:{contentRect.left}px;top:{contentRect.top}px;width:{contentRect.width}px;height:{contentRect.height}px"
+          onpointerdown={(e) => { previewDown = trimMode === "preview" ? { x: e.clientX, y: e.clientY } : null; }}
+          onpointerup={(e) => {
+            if (trimMode !== "preview" || !previewDown) return;
+            const moved = Math.hypot(e.clientX - previewDown.x, e.clientY - previewDown.y);
+            previewDown = null;
+            // 預覽拖曳編輯無反應要明講；單擊維持播放/暫停
+            if (moved > 6) onToast($t.trim.annPreviewNoEdit, true);
+            else togglePlay();
+          }}
         >
           <AnnotationLayer
             annotations={anns}
@@ -905,6 +922,9 @@
             <span class="muted small" title={$t.trim.annKeyframesHint}>
               {fmt($t.trim.annKeyframes, { count: selectedAnn.keyframes.length })}
             </span>
+            {#if selectedAnn.keyframes.length <= 1}
+              <span class="kf-hint small" role="status">{$t.trim.annOneKeyframeHint}</span>
+            {/if}
             <label class="inline small muted">{$t.trim.annStart}
               <input type="number" min="0" step="0.1" style="width:72px"
                 value={intervalEdit?.id === selectedAnn.id && intervalEdit.field === "start" ? intervalEdit.text : selectedAnn.start.toFixed(1)}
@@ -1318,9 +1338,10 @@
     overflow: hidden; text-overflow: ellipsis; pointer-events: none;
     text-shadow: 0 1px 2px rgba(0,0,0,0.6);
   }
+  .kf-hint { color: var(--accent); font-weight: 600; }
   .kf-dot {
-    position: absolute; top: 50%; width: 9px; height: 9px;
-    margin: -4.5px 0 0 -4.5px; background: #fff;
+    position: absolute; top: 50%; width: 13px; height: 13px;
+    margin: -6.5px 0 0 -6.5px; background: #fff;
     transform: rotate(45deg); cursor: pointer; z-index: 2;
     border: 1px solid rgba(0,0,0,0.5);
   }
