@@ -381,3 +381,40 @@ export function stepPlaybackRate(rate: number, dir: 1 | -1): number {
   const next = Math.min(PLAYBACK_RATES.length - 1, Math.max(0, cur + dir));
   return PLAYBACK_RATES[next];
 }
+
+/** 時間軸縮放上限（全覽 1x 到逐秒細節）。 */
+export const TL_ZOOM_MAX = 20;
+
+/** 依影片長度算最大縮放：可視窗至少約 2 秒，短影片不硬拉。 */
+export function maxTimelineZoom(duration: number): number {
+  if (!(duration > 0)) return 1;
+  return Math.min(TL_ZOOM_MAX, Math.max(1, duration / 2));
+}
+
+export function clampTimelineZoom(zoom: number, duration: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.min(maxTimelineZoom(duration), Math.max(1, zoom));
+}
+
+/**
+ * Ctrl+滾輪縮放時保持游標下的時間點不動：
+ * 新 scrollLeft = (舊 scrollLeft + 游標 x) × 倍率比 − 游標 x。
+ */
+export function zoomAnchorScrollLeft(opts: {
+  scrollLeft: number;
+  cursorX: number;
+  oldZoom: number;
+  newZoom: number;
+}): number {
+  if (opts.oldZoom <= 0) return Math.max(0, opts.scrollLeft);
+  return Math.max(
+    0,
+    (opts.scrollLeft + opts.cursorX) * (opts.newZoom / opts.oldZoom) - opts.cursorX,
+  );
+}
+
+/** 刻度間隔：依可視秒數挑，畫面約 ≤12 個刻度。 */
+export function rulerStepSecs(visibleSecs: number): number {
+  const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+  return steps.find((s) => visibleSecs / s <= 12) ?? 600;
+}

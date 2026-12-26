@@ -1207,7 +1207,12 @@ function fmtElapsed(s: number): string {
                       <ClipboardCopy size={16} />
                     </button>
                   {:else if item.kind === "video"}
-                    <button class="ghost" title={$t.history.trim} aria-label={$t.history.trim} onclick={() => openInTrim(item.path)}>
+                    <button
+                      class={["ghost", item.hasProject && "has-project"]}
+                      title={item.hasProject ? $t.history.trimProject : $t.history.trim}
+                      aria-label={item.hasProject ? $t.history.trimProject : $t.history.trim}
+                      onclick={() => openInTrim(item.path)}
+                    >
                       <Scissors size={16} />
                     </button>
                   {:else}
@@ -1628,6 +1633,7 @@ function fmtElapsed(s: number): string {
   .history-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .history-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .history-actions { display: flex; gap: 2px; }
+  .history-actions button.has-project { color: var(--accent); box-shadow: inset 0 -3px 0 var(--accent); }
   .settings-form { display: flex; flex-direction: column; gap: 14px; max-width: 640px; }
   .field { display: flex; flex-direction: column; gap: 6px; }
   .field > span:first-child { font-weight: 600; }

@@ -203,7 +203,8 @@ fn sidecar_path_for(image: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 是否為 sidecar 檔名：結尾 .{png|jpg|jpeg|webp|bmp|gif}.screencut.json（大小寫不敏感）。
+/// 是否為 sidecar 檔名：結尾 .{圖片|影片副檔名}.screencut.json（大小寫不敏感）。
+/// 圖片=標註 sidecar，影片=剪輯專案 sidecar，兩者都不列入歷史清單。
 fn is_sidecar_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     let Some(stem) = lower.strip_suffix(".screencut.json") else {
@@ -211,6 +212,7 @@ fn is_sidecar_name(name: &str) -> bool {
     };
     IMAGE_EXTS
         .iter()
+        .chain(VIDEO_EXTS.iter())
         .any(|ext| stem.len() > ext.len() + 1 && stem.ends_with(&format!(".{ext}")))
 }
 
@@ -233,6 +235,8 @@ struct HistoryItem {
     size_bytes: u64,
     modified_ms: i64,
     thumb_path: Option<String>,
+    /// 影片有剪輯專案 sidecar（歷史剪刀圖示標示/載入用）。
+    has_project: bool,
 }
 
 fn show_main(app: &AppHandle) {
@@ -3001,6 +3005,7 @@ async fn list_history(
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
                 let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+                let has_project = kind == "video" && sidecar_path_for(&path).is_file();
                 items.push(HistoryItem {
                     path: path.to_string_lossy().into_owned(),
                     name: path
@@ -3011,6 +3016,7 @@ async fn list_history(
                     size_bytes,
                     modified_ms,
                     thumb_path: None,
+                    has_project,
                 });
             }
         }
@@ -3101,8 +3107,10 @@ async fn delete_file(
         if let Some(thumb) = thumb {
             let _ = std::fs::remove_file(&thumb);
         }
-        // 圖片刪除成功後一併清掉 sidecar 伴隨標註檔（失敗不影響主刪除結果）
-        if util::extension_allowed(&target, IMAGE_EXTS) {
+        // 圖片/影片刪除成功後一併清掉 sidecar（標註/剪輯專案，失敗不影響主刪除結果）
+        if util::extension_allowed(&target, IMAGE_EXTS)
+            || util::extension_allowed(&target, VIDEO_EXTS)
+        {
             let sidecar = sidecar_path_for(&target);
             if sidecar.exists() {
                 let _ = std::fs::remove_file(&sidecar);
@@ -3159,6 +3167,7 @@ async fn list_screenshot_tabs(
                     size_bytes,
                     modified_ms,
                     thumb_path: None,
+                    has_project: false,
                 });
             }
         }
@@ -3268,6 +3277,103 @@ async fn write_sidecar(
             .unwrap_or(0);
         let temp = screenshot_root.join(format!(
             ".screencut-sidecar-{}-{}.tmp",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&temp, &content).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&temp, &sidecar) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 影片剪輯專案 sidecar 上限（段/標註/關鍵幀 JSON，16MB 綽綽有餘）。
+const MAX_VIDEO_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 驗證影片路徑並回傳 (canonical 影片, sidecar 路徑)。
+/// sidecar 固定為影片同目錄 `<影片檔名>.screencut.json`，不接受任意路徑。
+fn video_project_paths(path: &str) -> Result<(PathBuf, PathBuf), String> {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("不處理符號連結的影片專案".into());
+    }
+    let canonical = util::strip_verbatim_prefix(
+        std::fs::canonicalize(path).map_err(|_| format!("影片不存在：{path}"))?,
+    );
+    if !canonical.is_file() {
+        return Err("路徑不是檔案".into());
+    }
+    if !util::extension_allowed(&canonical, VIDEO_EXTS) {
+        return Err(format!(
+            "不支援的影片類型（允許：{}）",
+            VIDEO_EXTS.join(", ")
+        ));
+    }
+    let sidecar = sidecar_path_for(&canonical);
+    Ok((canonical, sidecar))
+}
+
+/// 讀影片剪輯專案 sidecar；不存在回 Ok(None)，損壞由前端 parse 明示降級。
+#[tauri::command]
+async fn read_video_project(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (canonical, sidecar) = video_project_paths(&path)?;
+        if !sidecar.exists() {
+            return Ok(None);
+        }
+        let canonical_sidecar = util::strip_verbatim_prefix(
+            std::fs::canonicalize(&sidecar).map_err(|e| e.to_string())?,
+        );
+        if !canonical_sidecar.is_file() || canonical_sidecar.parent() != canonical.parent() {
+            return Err("剪輯專案檔不在影片所在目錄".into());
+        }
+        let len = std::fs::metadata(&canonical_sidecar).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_VIDEO_PROJECT_BYTES {
+            return Err("剪輯專案檔太大（上限 16MB）".into());
+        }
+        std::fs::read_to_string(&canonical_sidecar)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 寫影片剪輯專案 sidecar（自動存檔）：格式驗證 + 原子寫入（temp + rename）。
+#[tauri::command]
+async fn write_video_project(
+    window: WebviewWindow,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() as u64 > MAX_VIDEO_PROJECT_BYTES {
+            return Err("剪輯專案檔太大（上限 16MB）".into());
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&content).map_err(|_| "專案內容不是有效的 JSON".to_string())?;
+        if parsed.get("format").and_then(|v| v.as_str()) != Some("screencuta-video-project") {
+            return Err("不是 ScreenCutA 影片剪輯專案檔".into());
+        }
+        let (canonical, sidecar) = video_project_paths(&path)?;
+        let dir = canonical
+            .parent()
+            .ok_or_else(|| "影片路徑沒有目錄".to_string())?
+            .to_path_buf();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = dir.join(format!(
+            ".screencut-video-project-{}-{}.tmp",
             std::process::id(),
             nanos
         ));
@@ -3428,6 +3534,8 @@ pub fn run() {
             list_screenshot_tabs,
             read_sidecar,
             write_sidecar,
+            read_video_project,
+            write_video_project,
             ocr::ocr_capability,
             ocr::ocr_recognize,
             track_face,
@@ -3663,7 +3771,7 @@ mod tests {
         assert!(is_sidecar_name("anim.gif.screencut.json"));
         assert!(!is_sidecar_name("scene.screencut.json"));
         assert!(!is_sidecar_name("shot.png"));
-        assert!(!is_sidecar_name("shot.mp4.screencut.json"));
+        assert!(is_sidecar_name("shot.mp4.screencut.json")); // 影片剪輯專案 sidecar
         assert!(!is_sidecar_name(".png.screencut.json"));
         assert!(!is_sidecar_name("shot.png.screencut.json.bak"));
         assert_eq!(

@@ -10,10 +10,16 @@
     MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
   } from "$lib/video-annotations";
   import {
+    buildVideoProject, serializeVideoProject, parseVideoProject,
+    type VideoProject,
+  } from "$lib/video-project";
+  import {
     fmtTime, clamp, makeSegment, keptDuration, segmentAt, nextKeptTime,
     splitSegmentAt, deleteSegment, setSelectionIn, setSelectionOut,
     estimateExportBytes, estimateGifBytes, fmtBytes,
-    GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, type Segment, type ExportPreset,
+    GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, clampTimelineZoom,
+    maxTimelineZoom, zoomAnchorScrollLeft, rulerStepSecs,
+    type Segment, type ExportPreset,
   } from "$lib/util";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -22,6 +28,7 @@
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
     Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye, ScanFace, ChevronDown, ChevronRight,
+    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut,
   } from "@lucide/svelte";
 
   let {
@@ -82,6 +89,16 @@
   let followProgress = $state<{ done: number; total: number } | null>(null);
   let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
   let manualOpen = $state(false);
+  // 剪輯專案自動存檔（sidecar，比照圖片編輯；無 load/儲存 button）
+  let projectReady = $state(false);
+  let savedProjectSig = $state("");
+  let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let autosaveFailedSig = "";
+  // 左側標註工具列折疊（settings 持久化）
+  let annRailCollapsed = $state(false);
+  // 時間軸縮放：內層寬度 = zoom×可視寬，水平捲動；縮圖/波形/標註軌同座標
+  let tlZoom = $state(1);
+  let tlScrollEl = $state<HTMLDivElement | undefined>(undefined);
   let trackSamples: TrackSample[] = [];
   let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
   let trackRaf = 0;
@@ -165,8 +182,7 @@
   );
   const rulerTicks = $derived.by(() => {
     if (duration <= 0) return [] as { t: number; pct: number }[];
-    const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
-    const step = steps.find((s) => duration / s <= 12) ?? 600;
+    const step = rulerStepSecs(duration / tlZoom);
     const ticks: { t: number; pct: number }[] = [];
     for (let t = 0; t <= duration + 1e-9; t += step) {
       ticks.push({ t, pct: (t / duration) * 100 });
@@ -188,12 +204,15 @@
     return out;
   });
 
-  let exportedSig = $state("");
   const editSig = $derived(
     JSON.stringify(segments.map((s) => [s.start, s.end])) +
-      JSON.stringify(anns) + preset + gifWidth + gifFps,
+      JSON.stringify(anns) + JSON.stringify(lostRanges) +
+      exportTab + preset + gifPresetId + gifWidth + gifFps,
   );
-  const dirty = $derived(!!videoPath && isEdited && editSig !== exportedSig);
+  // dirty = 有編輯且尚未自動存檔成功（存檔後切換影片不跳捨棄確認）
+  const dirty = $derived(
+    !!videoPath && projectReady && isEdited && editSig !== savedProjectSig,
+  );
   $effect(() => {
     onDirtyChange?.(dirty);
   });
@@ -243,6 +262,36 @@
       "face-track-progress",
       (e) => { if (followProgress) followProgress = e.payload; },
     );
+    api.getSettings()
+      .then((st) => { annRailCollapsed = st.annRailCollapsed ?? false; })
+      .catch(() => {});
+    // 載入剪輯專案 sidecar（歷史剪刀圖示點擊即還原；無專案開新剪輯）
+    if (videoPath) {
+      const path = videoPath;
+      api.readVideoProject(path)
+        .then((text) => {
+          if (cancelled) return;
+          if (text) {
+            try {
+              applyVideoProject(parseVideoProject(text, duration));
+              onToast($t.trim.projectLoaded);
+            } catch {
+              // 專案損壞明示降級：開新剪輯，不立即覆寫，等使用者編輯才存
+              onToast($t.trim.projectCorrupt, true);
+            }
+          }
+          savedProjectSig = editSig;
+          projectReady = true;
+        })
+        .catch((e) => {
+          if (cancelled) return;
+          onToast(fmt($t.trim.projectSaveFailed, { error: String(e) }), true);
+          savedProjectSig = editSig;
+          projectReady = true;
+        });
+    } else {
+      projectReady = true;
+    }
     if (videoPath) {
       void (async () => {
         try {
@@ -278,6 +327,11 @@
   });
 
   onDestroy(() => {
+    // 離開前 flush 未存的專案編輯（fire-and-forget）
+    if (autosaveTimer) clearTimeout(autosaveTimer);
+    if (projectReady && videoPath && isEdited && editSig !== savedProjectSig) {
+      void api.writeVideoProject(videoPath, projectContent()).catch(() => {});
+    }
     cancelled = true;
     cancelAnimationFrame(rafId);
     try {
@@ -339,11 +393,101 @@
     }
   }
 
+  /** 還原剪輯專案：段/標註/跟丟段/匯出設定/播放頭。 */
+  function applyVideoProject(proj: VideoProject) {
+    if (proj.segments.length > 0) {
+      segments = proj.segments.map((sg) => makeSegment(sg.start, sg.end));
+      selectedId = segments[0].id;
+    }
+    anns = proj.annotations;
+    lostRanges = proj.lostRanges;
+    exportTab = proj.export.tab;
+    preset = proj.export.preset;
+    gifPresetId = proj.export.gifPresetId;
+    gifWidth = proj.export.gifWidth;
+    gifFps = proj.export.gifFps;
+    selectedAnnId = null;
+    selectedKf = null;
+    if (proj.playhead > 0) seek(proj.playhead);
+  }
+
+  function projectContent(): string {
+    return serializeVideoProject(buildVideoProject({
+      duration,
+      segments: segments.map((sg) => ({ start: sg.start, end: sg.end })),
+      annotations: anns,
+      lostRanges,
+      export: { tab: exportTab, preset, gifPresetId, gifWidth, gifFps },
+      playhead: current,
+      savedAt: new Date().toISOString(),
+    }));
+  }
+
+  // 自動存檔：編輯後 debounce 800ms 寫 sidecar；未編輯不建檔
+  $effect(() => {
+    const sig = editSig;
+    if (!projectReady || !videoPath || !isEdited || sig === savedProjectSig) return;
+    if (autosaveTimer) clearTimeout(autosaveTimer);
+    const path = videoPath;
+    autosaveTimer = setTimeout(() => {
+      api.writeVideoProject(path, projectContent())
+        .then(() => { savedProjectSig = sig; })
+        .catch((e) => {
+          if (autosaveFailedSig !== sig) {
+            autosaveFailedSig = sig;
+            onToast(fmt($t.trim.projectSaveFailed, { error: String(e) }), true);
+          }
+        });
+    }, 800);
+  });
+
   /** 選標註工具：非選取工具先暫停，播放頭不漂移、新增時間準。 */
   function pickAnnTool(toolId: AnnTool) {
     annTool = toolId;
     if (toolId !== "select") videoEl?.pause();
   }
+
+  /** 左側標註工具列折疊切換，持久化 settings（只改這一欄）。 */
+  function toggleAnnRail() {
+    annRailCollapsed = !annRailCollapsed;
+    const next = annRailCollapsed;
+    api.getSettings()
+      .then((st) => api.saveSettings({ ...st, annRailCollapsed: next }))
+      .catch(() => {});
+  }
+
+  /** 時間軸縮放：保持游標（或畫面中心）下的時間點不動。 */
+  function setTlZoom(next: number, cursorX?: number) {
+    const z = clampTimelineZoom(next, duration);
+    const el = tlScrollEl;
+    const cx = cursorX ?? (el ? el.clientWidth / 2 : 0);
+    const sl = el
+      ? zoomAnchorScrollLeft({ scrollLeft: el.scrollLeft, cursorX: cx, oldZoom: tlZoom, newZoom: z })
+      : 0;
+    tlZoom = z;
+    requestAnimationFrame(() => {
+      if (tlScrollEl) tlScrollEl.scrollLeft = z <= 1 ? 0 : sl;
+    });
+  }
+
+  function onTlWheel(e: WheelEvent) {
+    if (!(e.ctrlKey || e.metaKey)) return; // 一般滾輪照常捲頁/橫捲
+    e.preventDefault();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setTlZoom(tlZoom * (e.deltaY < 0 ? 1.25 : 1 / 1.25), e.clientX - rect.left);
+  }
+
+  // 播放跟隨：縮放時播放頭跑出可視範圍就捲過去
+  $effect(() => {
+    const t = current;
+    if (!playing || tlZoom <= 1 || !tlScrollEl || duration <= 0) return;
+    const el = tlScrollEl;
+    const innerW = el.clientWidth * tlZoom;
+    const x = (t / duration) * innerW;
+    if (x < el.scrollLeft + 40 || x > el.scrollLeft + el.clientWidth - 40) {
+      el.scrollLeft = Math.max(0, x - el.clientWidth * 0.2);
+    }
+  });
 
   /** 編輯/預覽切換：進預覽從播放頭播（跳刪除段）；回編輯暫停方便改。 */
   function setTrimMode(mode: "edit" | "preview") {
@@ -840,11 +984,12 @@
     if (!canvas || w <= 0) return;
     const dpr = window.devicePixelRatio || 1;
     const h = 44;
-    canvas.width = Math.round(w * dpr);
+    // 縮放時內層很寬，backing 寬度封頂避免超 canvas 上限，座標等比縮
+    canvas.width = Math.min(8192, Math.round(w * dpr));
     canvas.height = Math.round(h * dpr);
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.scale(canvas.width / w, dpr);
     ctx.clearRect(0, 0, w, h);
     if (peaks.length > 0) {
       ctx.fillStyle = "rgba(120, 160, 220, 0.9)";
@@ -883,7 +1028,6 @@
     busy = true;
     try {
       const path = await fn();
-      exportedSig = editSig;
       onToast(fmt($t.trim.exported, { path }));
     } catch (e) {
       onToast(String(e), true);
@@ -1045,6 +1189,43 @@
       <div class="banner warn" role="status">{$t.trim.previewUnsupported}</div>
     {/if}
     {#if !previewUnsupportedExt}
+      <div class="stage-row">
+      {#if trimMode === "edit"}
+        <!-- 左側標註工具列：可折疊成圖示窄條，預覽模式隱藏 -->
+        <div class={["ann-rail card", annRailCollapsed && "collapsed"]}>
+          <button
+            class="small rail-toggle"
+            onclick={toggleAnnRail}
+            title={annRailCollapsed ? $t.trim.annRailExpand : $t.trim.annRailCollapse}
+            aria-label={annRailCollapsed ? $t.trim.annRailExpand : $t.trim.annRailCollapse}
+            aria-expanded={!annRailCollapsed}
+          >{#if annRailCollapsed}<ChevronsRight size={16} />{:else}<ChevronsLeft size={16} />{/if}</button>
+          {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
+            {@const label = $t.trim[labelKey]}
+            <button
+              class={["small tool-btn rail-tool", annTool === toolId && "active-toggle"]}
+              onclick={() => pickAnnTool(toolId as AnnTool)}
+              aria-pressed={annTool === toolId}
+              aria-label={label}
+              title="{label} — {$t.trim.annHint}"
+            ><Icon size={15} />{#if !annRailCollapsed}<span>{label}</span>{/if}</button>
+          {/each}
+          <div class="rail-style">
+            <label class="inline small muted" title={$t.trim.annColor}>
+              {#if !annRailCollapsed}{$t.trim.annColor}{/if}
+              <input type="color" bind:value={annColor} aria-label={$t.trim.annColor} />
+            </label>
+            {#if !annRailCollapsed}
+              <label class="rail-slider small muted">{$t.trim.annStroke}
+                <input type="range" min="2" max="24" step="1" bind:value={annStroke} aria-label={$t.trim.annStroke} />
+              </label>
+              <label class="rail-slider small muted">{$t.trim.annFont}
+                <input type="range" min="20" max="120" step="2" bind:value={annFont} aria-label={$t.trim.annFont} />
+              </label>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <div class={["video-wrap", recordingTrack && "track-recording"]}>
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <video
@@ -1123,34 +1304,11 @@
       {/if}
       </div>
 
-      <!-- 標註工具列（預覽模式整列隱藏，編輯/預覽切換在播放鈕旁） -->
+      </div>
+
+      <!-- 標註屬性列（工具在左側直列；預覽模式隱藏） -->
       {#if trimMode === "edit"}
       <div class="card ann-bar">
-        <div class="row wrap">
-          {#if trimMode === "edit"}
-            <span class="muted small">{$t.trim.annTools}</span>
-            {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
-              {@const label = $t.trim[labelKey]}
-              <button
-                class={["small tool-btn", annTool === toolId && "active-toggle"]}
-                onclick={() => pickAnnTool(toolId as AnnTool)}
-                aria-pressed={annTool === toolId}
-                aria-label={label}
-                title={label}
-              ><Icon size={15} />{label}</button>
-            {/each}
-            <span class="spacer"></span>
-            <label class="inline small muted">{$t.trim.annColor}
-              <input type="color" bind:value={annColor} aria-label={$t.trim.annColor} />
-            </label>
-            <label class="inline small muted">{$t.trim.annStroke}
-              <input type="range" min="2" max="24" step="1" bind:value={annStroke} style="width:80px" aria-label={$t.trim.annStroke} />
-            </label>
-            <label class="inline small muted">{$t.trim.annFont}
-              <input type="range" min="20" max="120" step="2" bind:value={annFont} style="width:80px" aria-label={$t.trim.annFont} />
-            </label>
-          {/if}
-        </div>
         {#if trimMode === "edit"}
         <div class="ann-props">
 {#if selectedAnn}
@@ -1254,14 +1412,31 @@
           <div class="row wrap ann-props-empty"></div>
         {/if}
         </div>
-        <div class="muted small">{$t.trim.annHint}</div>
         {/if}
       </div>
       {/if}
     {/if}
 
     <div class="card controls">
-      <!-- 時間軸：刻度 + 縮圖軌 + 波形 + 段/把手/播放頭 -->
+      <!-- 時間軸縮放：Ctrl+滾輪（游標中心）/ 滑桿 / 全覽 -->
+      <div class="row tl-zoom-row">
+        <span class="muted small">{$t.trim.timelineZoom}</span>
+        <button class="small" onclick={() => setTlZoom(tlZoom / 1.5)} disabled={tlZoom <= 1}
+          aria-label="{$t.trim.timelineZoom} -"><ZoomOut size={14} /></button>
+        <input
+          type="range" min="1" max={maxTimelineZoom(duration)} step="0.1" value={tlZoom}
+          oninput={(e) => setTlZoom(Number(e.currentTarget.value))}
+          style="width:140px" aria-label={$t.trim.timelineZoom}
+        />
+        <button class="small" onclick={() => setTlZoom(tlZoom * 1.5)}
+          disabled={tlZoom >= maxTimelineZoom(duration)}
+          aria-label="{$t.trim.timelineZoom} +"><ZoomIn size={14} /></button>
+        <span class="muted small time">{tlZoom.toFixed(1)}x</span>
+        <button class="small" onclick={() => setTlZoom(1)} disabled={tlZoom <= 1}>{$t.trim.timelineZoomFit}</button>
+      </div>
+      <!-- 時間軸：刻度 + 縮圖軌 + 波形 + 段/把手/播放頭；縮放時內層變寬水平捲動 -->
+      <div class="tl-scroll" bind:this={tlScrollEl} onwheel={onTlWheel}>
+      <div class="tl-inner" style="width:{tlZoom * 100}%">
       <div
         class="timeline"
         bind:clientWidth={tlWidth}
@@ -1359,6 +1534,9 @@
           <div class="playhead" style="left:{pct(current)}%"></div>
         </div>
       {/if}
+
+      </div>
+      </div>
 
       {#if annDragTip}
         <div class="ann-drag-tip" style="left:{annDragTip.x + 12}px;top:{annDragTip.y - 28}px">{annDragTip.text}</div>
@@ -1688,7 +1866,28 @@
     border-top: 8px solid #ff3b30;
   }
 
-  .video-wrap { position: relative; }
+  .stage-row { display: flex; gap: 12px; align-items: stretch; }
+  .video-wrap { position: relative; flex: 1; min-width: 0; }
+  /* 左側標註工具列：直列，折疊成圖示窄條 */
+  .ann-rail {
+    width: 112px; flex: none; display: flex; flex-direction: column; gap: 6px;
+    padding: 10px 8px; align-self: flex-start;
+  }
+  .ann-rail.collapsed { width: 54px; }
+  .ann-rail .rail-toggle { align-self: flex-end; padding: 4px 6px; }
+  .ann-rail.collapsed .rail-toggle { align-self: center; }
+  .rail-tool { justify-content: flex-start; width: 100%; }
+  .ann-rail.collapsed .rail-tool { justify-content: center; padding: 7px 0; }
+  .rail-style {
+    display: flex; flex-direction: column; gap: 8px;
+    border-top: 1px solid var(--border); padding-top: 10px; margin-top: 2px;
+  }
+  .rail-slider { display: flex; flex-direction: column; gap: 2px; }
+  .rail-slider input { width: 100%; }
+  /* 時間軸縮放捲動區 */
+  .tl-scroll { overflow-x: auto; overflow-y: hidden; }
+  .tl-inner { min-width: 100%; display: flex; flex-direction: column; gap: 6px; }
+  .tl-zoom-row { gap: 8px; }
   .ann-overlay { position: absolute; }
   .ann-bar { display: flex; flex-direction: column; gap: 8px; }
   .ann-track {

@@ -55,6 +55,9 @@ pub struct Settings {
     pub sidebar_width: u32,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// 剪輯頁左側標註工具列折疊狀態（折疊=圖示窄條）。
+    #[serde(default)]
+    pub ann_rail_collapsed: bool,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -156,6 +159,7 @@ impl Default for Settings {
             tab_strip_collapsed: false,
             sidebar_width: SIDEBAR_DEFAULT_W,
             sidebar_collapsed: false,
+            ann_rail_collapsed: false,
         }
     }
 }

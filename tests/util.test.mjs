@@ -30,6 +30,10 @@ import {
   fmtBytes,
   PLAYBACK_RATES,
   stepPlaybackRate,
+  maxTimelineZoom,
+  clampTimelineZoom,
+  zoomAnchorScrollLeft,
+  rulerStepSecs,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -211,4 +215,20 @@ test("播放倍速檔位含 0.1 下限，步進到端點停住", () => {
   assert.equal(stepPlaybackRate(0.1, -1), 0.1);
   assert.equal(stepPlaybackRate(1.5, 1), 2);
   assert.equal(stepPlaybackRate(2, 1), 2);
+});
+
+test("timeline zoom: 上限依長度、clamp、游標錨點、刻度", () => {
+  assert.equal(maxTimelineZoom(0), 1);
+  assert.equal(maxTimelineZoom(3), 1.5);
+  assert.equal(maxTimelineZoom(33), 16.5);
+  assert.equal(maxTimelineZoom(600), 20);
+  assert.equal(clampTimelineZoom(0.5, 33), 1);
+  assert.equal(clampTimelineZoom(99, 33), 16.5);
+  assert.equal(clampTimelineZoom(Number.NaN, 33), 1);
+  // 游標下時間點不動：(100+200)*2-200=400
+  assert.equal(zoomAnchorScrollLeft({ scrollLeft: 100, cursorX: 200, oldZoom: 1, newZoom: 2 }), 400);
+  assert.equal(zoomAnchorScrollLeft({ scrollLeft: 400, cursorX: 200, oldZoom: 2, newZoom: 1 }), 100);
+  assert.equal(rulerStepSecs(33), 5);
+  assert.equal(rulerStepSecs(3.3), 0.5);
+  assert.equal(rulerStepSecs(600), 60);
 });

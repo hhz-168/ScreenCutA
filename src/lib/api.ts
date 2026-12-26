@@ -66,6 +66,8 @@ export interface Settings {
   /** 最左側主選單欄寬度 px（148–360）與折疊狀態，跨重啟記住。 */
   sidebarWidth: number;
   sidebarCollapsed: boolean;
+  /** 剪輯頁左側標註工具列折疊狀態。 */
+  annRailCollapsed: boolean;
 }
 
 export interface FfmpegStatus {
@@ -150,6 +152,8 @@ export interface HistoryItem {
   thumbPath?: string | null;
   /** 若後端未做 camelCase rename 時的欄位名（前端兩者都讀） */
   thumb_path?: string | null;
+  /** 影片有剪輯專案 sidecar（剪刀圖示載入還原） */
+  hasProject?: boolean;
 }
 
 export interface PendingRegion {
@@ -259,6 +263,10 @@ export const api = {
   listScreenshotTabs: () => invoke<HistoryItem[]>("list_screenshot_tabs"),
   readSidecar: (path: string) => invoke<string | null>("read_sidecar", { path }),
   writeSidecar: (path: string, content: string) => invoke<void>("write_sidecar", { path, content }),
+  /** 影片剪輯專案 sidecar（自動存檔；不存在回 null） */
+  readVideoProject: (path: string) => invoke<string | null>("read_video_project", { path }),
+  writeVideoProject: (path: string, content: string) =>
+    invoke<void>("write_video_project", { path, content }),
   /** OCR 平台能力（Windows OneOCR/Media.Ocr；mac 二期、Linux 不支援） */
   ocrCapability: () => invoke<OcrCapability>("ocr_capability"),
   /** OCR 辨識 PNG base64，回傳行文字與 bbox（圖像素座標） */
