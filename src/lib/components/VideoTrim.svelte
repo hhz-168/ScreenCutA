@@ -6,7 +6,7 @@
   import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
-    copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
+    deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
     clipAnnInterval, subtractRanges, duplicateVideoAnn,
     MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
   } from "$lib/video-annotations";
@@ -28,7 +28,7 @@
   import {
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
-    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye, ScanFace, ChevronDown, ChevronRight,
+    Flashlight, Captions, Grid2x2, Droplets, Eye, ScanFace, ScanText, BoxSelect,
     ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X,
   } from "@lucide/svelte";
 
@@ -83,13 +83,13 @@
   let selectedKf = $state<{ annId: string; t: number } | null>(null);
   let videoBoxW = $state(0);
   let videoBoxH = $state(0);
-  // 手動拖移錄軌
   let previewDown: { x: number; y: number } | null = null;
-  let recordingTrack = $state(false);
-  // 人臉自動跟隨
+  // 跟隨（人臉/文字/物件）：進度、跟丟段、上次使用的跟隨種類（重新跟隨沿用）
   let followProgress = $state<{ done: number; total: number } | null>(null);
   let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
-  let manualOpen = $state(false);
+  let lastFollowKind = $state<"face" | "text" | "object">("face");
+  // 文字跟隨需平台 OCR；Linux 無內建 OCR，入口完全不出現
+  let ocrSupported = $state(false);
   // 剪輯專案自動存檔（sidecar，比照圖片編輯；無 load/儲存 button）
   let projectReady = $state(false);
   let savedProjectSig = $state("");
@@ -100,20 +100,11 @@
   // 時間軸縮放：內層寬度 = zoom×可視寬，水平捲動；縮圖/波形/標註軌同座標
   let tlZoom = $state(1);
   let tlScrollEl = $state<HTMLDivElement | undefined>(undefined);
-  let trackSamples: TrackSample[] = [];
-  let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
-  let trackRaf = 0;
   const selectedAnn = $derived(anns.find((a) => a.id === selectedAnnId) ?? null);
-  const canAutoFollow = $derived(
+  const canFollow = $derived(
     !!selectedAnn && ["mosaic", "blur", "spotlight", "rect"].includes(selectedAnn.kind),
   );
 
-  // 複製前一幀需有「前一幀」可複製；清除軌道需先有軌道，否則 disabled 不給按了沒反應
-  const canCopyPrevKf = $derived(
-    !!selectedAnn && selectedAnn.keyframes.length > 1 &&
-      selectedAnn.keyframes.some((k) => k.t < current - 0.02),
-  );
-  const canClearTrack = $derived(!!selectedAnn && selectedAnn.keyframes.length > 1);
   // 出現/消失輸入即時生效，編輯中的文字不被格式化覆寫
   let intervalEdit = $state<{ id: string; field: "start" | "end"; text: string } | null>(null);
   const annTools: { id: AnnTool; icon: typeof MousePointer2; labelKey: "annSelect" | "annRect" | "annArrow" | "annText" | "annStep" | "annPen" | "annSpotlight" | "annSubtitle" | "annMosaic" | "annBlur" }[] = [
@@ -249,6 +240,8 @@
   }
 
   onMount(() => {
+    // 文字跟隨入口只在有平台 OCR 時出現（Linux 完全隱藏）
+    api.ocrCapability().then((c) => (ocrSupported = c.supported)).catch(() => {});
     window.addEventListener("keydown", onKey);
     // 右鍵選單：點選單外/Esc 關閉
     const onWinPointerDown = (e: PointerEvent) => {
@@ -260,7 +253,7 @@
     window.addEventListener("pointerdown", onWinPointerDown, true);
     window.addEventListener("keydown", onWinKeyDown);
     const unlistenProgress = listen<{ done: number; total: number }>(
-      "face-track-progress",
+      "track-progress",
       (e) => { if (followProgress) followProgress = e.payload; },
     );
     api.getSettings()
@@ -600,11 +593,23 @@
     const followable = ["mosaic", "blur", "spotlight", "rect"].includes(ann.kind);
     const items: CtxItem[] = [];
     if (followable && trimMode === "edit") {
-      items.push({
-        label: $t.trim.annAutoFollow,
-        disabled: !!followProgress,
-        action: () => { selectedAnnId = ann.id; void startAutoFollow(false); },
-      });
+      items.push(
+        {
+          label: $t.trim.annFaceFollow,
+          disabled: !!followProgress,
+          action: () => { selectedAnnId = ann.id; void startFollow("face", false); },
+        },
+        ...(ocrSupported ? [{
+          label: $t.trim.annTextFollow,
+          disabled: !!followProgress,
+          action: () => { selectedAnnId = ann.id; void startFollow("text", false); },
+        }] : []),
+        {
+          label: $t.trim.annObjectFollow,
+          disabled: !!followProgress,
+          action: () => { selectedAnnId = ann.id; void startFollow("object", false); },
+        },
+      );
     }
     items.push(
       { label: $t.trim.ctxDuplicate, action: () => duplicateAnn(ann) },
@@ -721,23 +726,29 @@
   }
 
 
-  /** 人臉自動跟隨：框住目標後分析區間，結果產生關鍵幀軌道。fromCurrent=從播放頭重新跟隨。 */
-  async function startAutoFollow(fromCurrent = false) {
+  /** 跟隨：框住目標後分析區間，結果產生關鍵幀軌道。fromCurrent=從播放頭重新跟隨。 */
+  async function startFollow(kind: "face" | "text" | "object", fromCurrent = false) {
     const ann = selectedAnn;
     if (!ann || !videoPath || followProgress) return;
     const { geometryAt } = await import("$lib/video-annotations");
     const from = fromCurrent ? Math.max(ann.start, Math.min(current, ann.end - 0.1)) : ann.start;
     const initial = geometryAt(ann, from);
     videoEl?.pause();
+    lastFollowKind = kind;
     followProgress = { done: 0, total: 1 };
     try {
-      const result = await api.trackFace(videoPath, from, ann.end, initial);
+      const result = kind === "face"
+        ? await api.trackFace(videoPath, from, ann.end, initial)
+        : kind === "text"
+          ? await api.trackText(videoPath, from, ann.end, initial)
+          : await api.trackObject(videoPath, from, ann.end, initial);
       if (result.coverage <= 0 || result.samples.length === 0) {
-        onToast($t.trim.annAutoFollowNone, true);
+        onToast(kind === "object" ? $t.trim.annObjectFollowNone : $t.trim.annFaceFollowNone, true);
         return;
       }
       pushUndo();
-      const expand = ann.kind === "mosaic" || ann.kind === "blur" ? 0.15 : 0;
+      // 人臉跟隨馬賽克/模糊擴 15% 防露臉；文字/物件框即目標本身不擴
+      const expand = kind === "face" && (ann.kind === "mosaic" || ann.kind === "blur") ? 0.15 : 0;
       const samples = result.samples.map((sm) => {
         const dw = sm.width * expand;
         const dh = sm.height * expand;
@@ -750,60 +761,24 @@
       const next = applyTrack(ann, samples);
       anns = anns.map((a) => (a.id === ann.id ? next : a));
       lostRanges = { ...lostRanges, [ann.id]: result.lost };
-      onToast(fmt($t.trim.annAutoFollowDone, {
-        coverage: Math.round(result.coverage * 100),
-        lost: result.lost.length,
-      }));
+      if (kind === "text" && result.targetText) {
+        onToast(fmt($t.trim.annTextFollowDone, {
+          text: result.targetText,
+          coverage: Math.round(result.coverage * 100),
+          lost: result.lost.length,
+        }));
+      } else {
+        onToast(fmt($t.trim.annFollowDone, {
+          coverage: Math.round(result.coverage * 100),
+          lost: result.lost.length,
+        }));
+      }
       seek(ann.start);
     } catch (e) {
       onToast(String(e), true);
     } finally {
       followProgress = null;
     }
-  }
-
-  // ---- 手動拖移錄軌 ----
-  function startTrackRecording() {
-    const ann = selectedAnn;
-    if (!ann || !videoEl) return;
-    pushUndo();
-    trackSamples = [];
-    trackGeom = null;
-    recordingTrack = true;
-    seek(ann.start);
-    videoEl.playbackRate = rate;
-    videoEl.play().catch(() => {});
-    const tick = () => {
-      if (!recordingTrack) return;
-      if (trackGeom && videoEl) {
-        trackSamples.push({ t: videoEl.currentTime, ...trackGeom });
-      }
-      if (videoEl && videoEl.currentTime >= ann.end - 0.02) {
-        stopTrackRecording();
-        return;
-      }
-      trackRaf = requestAnimationFrame(tick);
-    };
-    trackRaf = requestAnimationFrame(tick);
-  }
-
-  function stopTrackRecording() {
-    if (!recordingTrack) return;
-    recordingTrack = false;
-    cancelAnimationFrame(trackRaf);
-    videoEl?.pause();
-    const ann = selectedAnn;
-    if (ann && trackSamples.length > 1) {
-      const next = applyTrack(ann, trackSamples);
-      anns = anns.map((a) => (a.id === ann.id ? next : a));
-      onToast(fmt($t.trim.annTrackSaved, { count: next.keyframes.length }));
-    } else {
-      // 沒拖到東西：明講沒錄到，並撤掉開始時壓的 undo 快照
-      undoStack.pop();
-      onToast($t.trim.annTrackEmpty, true);
-    }
-    trackSamples = [];
-    trackGeom = null;
   }
 
   function doSplit() {
@@ -1238,38 +1213,36 @@
           </div>
 
           <div class="row wrap">
-            {#if canAutoFollow}
+            {#if canFollow}
               {#if followProgress}
                 <span class="small follow-progress" role="status">
-                  {fmt($t.trim.annAutoFollowRunning, { done: followProgress.done, total: followProgress.total })}
+                  {fmt($t.trim.annFollowRunning, { done: followProgress.done, total: followProgress.total })}
                 </span>
                 <progress value={followProgress.done} max={Math.max(1, followProgress.total)}></progress>
-                <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annAutoFollowCancel}</button>
+                <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annFollowCancel}</button>
               {:else}
-                <button class="primary small" onclick={() => startAutoFollow(false)}
-                  title={$t.trim.annAutoFollowHint} aria-label={$t.trim.annAutoFollow}>
-                  <ScanFace size={15} />{$t.trim.annAutoFollow}
+                <button class="primary small" onclick={() => startFollow("face", false)}
+                  title={$t.trim.annFaceFollowHint} aria-label={$t.trim.annFaceFollow}>
+                  <ScanFace size={15} />{$t.trim.annFaceFollow}
+                </button>
+                {#if ocrSupported}
+                  <button class="small" onclick={() => startFollow("text", false)}
+                    title={$t.trim.annTextFollowHint} aria-label={$t.trim.annTextFollow}>
+                    <ScanText size={15} />{$t.trim.annTextFollow}
+                  </button>
+                {/if}
+                <button class="small" onclick={() => startFollow("object", false)}
+                  title={$t.trim.annObjectFollowHint} aria-label={$t.trim.annObjectFollow}>
+                  <BoxSelect size={15} />{$t.trim.annObjectFollow}
                 </button>
                 {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
-                  <button class="small" onclick={() => startAutoFollow(true)}>{$t.trim.annAutoFollowRefollow}</button>
+                  <button class="small" onclick={() => startFollow(lastFollowKind, true)}>{$t.trim.annFollowRefollow}</button>
                   <span class="lost-hint small" role="status">{$t.trim.annLostHint}</span>
                 {/if}
               {/if}
             {/if}
-            <button class="small" onclick={() => (manualOpen = !manualOpen)} aria-expanded={manualOpen}>
-              {#if manualOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}{$t.trim.annManualAdjust}
-            </button>
           </div>
           <div class="row wrap">
-
-            {#if manualOpen}
-            <span class="muted small" title={$t.trim.annKeyframesHint}>
-              {fmt($t.trim.annKeyframes, { count: selectedAnn.keyframes.length })}
-            </span>
-            {#if selectedAnn.keyframes.length <= 1}
-              <span class="kf-hint small" role="status">{$t.trim.annOneKeyframeHint}</span>
-            {/if}
-            {/if}
             <label class="inline small muted">{$t.trim.annStart}
               <input type="number" min="0" step="0.1" style="width:72px"
                 value={intervalEdit?.id === selectedAnn.id && intervalEdit.field === "start" ? intervalEdit.text : selectedAnn.start.toFixed(1)}
@@ -1301,42 +1274,14 @@
                 onchange={(e) => updateAnn({ ...selectedAnn!, fade: e.currentTarget.checked })} />
               {$t.trim.annFade}
             </label>
-            {#if manualOpen}
-            <button class="small" disabled={!canCopyPrevKf} title={$t.trim.annCopyPrevKfHint}
-              onclick={() => {
-                pushUndo();
-                updateAnn(copyPrevKeyframe(selectedAnn!, current));
-                onToast(fmt($t.trim.annCopyPrevKfDone, { time: current.toFixed(1) }));
-              }}
-              aria-label={$t.trim.annCopyPrevKf}><Copy size={14} />{$t.trim.annCopyPrevKf}</button>
-            {#if recordingTrack}
-              <button class="small recording-btn" onclick={stopTrackRecording} aria-label={$t.trim.annStopTrack}>
-                <Circle size={14} />{$t.trim.annRecordingBtn}
-              </button>
-            {:else}
-              <button class="small" onclick={startTrackRecording} aria-label={$t.trim.annRecordTrack}>
-                <Circle size={14} />{$t.trim.annRecordTrack}
-              </button>
-            {/if}
-            <button class="small" disabled={!canClearTrack} title={$t.trim.annClearTrackHint}
-              onclick={() => {
-                pushUndo();
-                updateAnn(clearKeyframes(selectedAnn!, current));
-                onToast($t.trim.annTrackCleared);
-              }}
-              aria-label={$t.trim.annClearTrack}>{$t.trim.annClearTrack}</button>
-            {/if}
             <button class="small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
               <Trash2 size={14} />{$t.trim.annDelete}
             </button>
           </div>
-          {#if recordingTrack}
-            <div class="recording-hint small" role="status">{$t.trim.annRecording}</div>
-          {/if}
         </div>
         {/if}
       {/if}
-      <div class={["video-wrap", recordingTrack && "track-recording"]}>
+      <div class="video-wrap">
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <video
         bind:this={videoEl}
@@ -1390,12 +1335,10 @@
             strokeWidth={annStroke}
             fontSize={annFont}
             selectedId={selectedAnnId}
-            recording={recordingTrack}
             previewMode={trimMode === "preview"}
             videoEl={videoEl}
             onChange={onAnnsChange}
             onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
-            onTrackDrag={(geom) => { trackGeom = geom; }}
             onCorrectDrag={(span) => {
               if (lostRanges[span.annId]?.length) {
                 lostRanges = { ...lostRanges,
@@ -1957,7 +1900,6 @@
     background: rgba(0,0,0,0.85); color: #fff; font-size: 12px;
     padding: 3px 8px; border-radius: 4px; font-variant-numeric: tabular-nums;
   }
-  .kf-hint { color: var(--accent); font-weight: 600; }
   .lost-hint { color: #dc2626; font-weight: 600; }
   .follow-progress { font-variant-numeric: tabular-nums; font-weight: 600; }
   .lost-seg {
@@ -1986,16 +1928,6 @@
     background: var(--accent); color: #fff; font-weight: 800;
     box-shadow: none;
   }
-  /* 錄軌中：按鈕變紅閃爍、影片紅框、提示紅字 */
-  .recording-btn {
-    background: #dc2626; color: #fff; border-color: #dc2626; font-weight: 700;
-    animation: rec-pulse 1.2s ease-in-out infinite;
-  }
-  @keyframes rec-pulse { 50% { filter: brightness(1.35); } }
-  .video-wrap.track-recording {
-    outline: 3px solid #dc2626; outline-offset: 2px; border-radius: var(--radius);
-  }
-  .recording-hint { color: #dc2626; font-weight: 700; }
   .export-tabs { display: flex; flex-direction: column; gap: 10px; }
   /* 右鍵 app 選單：同編輯器 ctx-menu 視覺，fixed 定位跟游標 */
   .ctx-menu {

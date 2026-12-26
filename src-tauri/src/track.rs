@@ -72,6 +72,9 @@ pub struct FaceTrackResult {
     pub coverage: f64,
     pub total_frames: usize,
     pub detected_frames: usize,
+    /// 文字跟隨辨識到的目標文字（人臉/物件跟隨為 null）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_text: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -674,7 +677,600 @@ pub fn track_face(
         coverage: detected_frames as f64 / total_frames as f64,
         total_frames,
         detected_frames,
+        target_text: None,
     })
+}
+
+
+// ---------------------------------------------------------------------------
+// 物件跟隨（模板比對 NCC）與文字跟隨（逐幀 OCR 關聯），v0.14.0。
+// 共用抽幀串流、平滑、跟丟停最後位置與結果組裝；取消共用 CANCEL。
+// ---------------------------------------------------------------------------
+
+/// 結果組裝：tracked 為分析影格座標，sx/sy 換回來源座標。
+fn build_result(
+    mut tracked: Vec<(FaceBox, bool)>,
+    start: f64,
+    end: f64,
+    fps: f64,
+    sx: f64,
+    sy: f64,
+    target_text: Option<String>,
+) -> FaceTrackResult {
+    let total_frames = tracked.len();
+    let detected_frames = tracked.iter().filter(|(_, hit)| *hit).count();
+    smooth(&mut tracked);
+    let mut samples = Vec::with_capacity(total_frames);
+    let mut lost: Vec<LostRange> = Vec::new();
+    let mut lost_start: Option<f64> = None;
+    for (i, (b, hit)) in tracked.iter().enumerate() {
+        let t = start + i as f64 / fps;
+        samples.push(TrackSample {
+            t,
+            x: b.x / sx,
+            y: b.y / sy,
+            width: b.width / sx,
+            height: b.height / sy,
+        });
+        if !hit && lost_start.is_none() {
+            lost_start = Some(t);
+        }
+        if *hit {
+            if let Some(ls) = lost_start.take() {
+                lost.push(LostRange { start: ls, end: t });
+            }
+        }
+    }
+    if let Some(ls) = lost_start {
+        lost.push(LostRange { start: ls, end });
+    }
+    FaceTrackResult {
+        samples,
+        lost,
+        coverage: if total_frames > 0 {
+            detected_frames as f64 / total_frames as f64
+        } else {
+            0.0
+        },
+        total_frames,
+        detected_frames,
+        target_text,
+    }
+}
+
+/// ffmpeg pipe 串流抽幀（rgb24），逐幀 callback；回傳 (fw, fh, 幀數, sx, sy)。
+#[allow(clippy::too_many_arguments)]
+fn stream_frames(
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    fps: f64,
+    analysis_width: u32,
+    video_w: u32,
+    video_h: u32,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+    mut on_frame: impl FnMut(&[u8], u32, u32, usize) -> Result<(), String>,
+) -> Result<(u32, u32, usize, f64, f64), String> {
+    if !(end > start) || end - start > MAX_INTERVAL_SECS {
+        return Err("跟隨區間不合法（太長或起訖錯誤）".into());
+    }
+    if video_w == 0 || video_h == 0 {
+        return Err("影片尺寸未知".into());
+    }
+    CANCEL.store(false, Ordering::SeqCst);
+    let fw = analysis_width.min(video_w);
+    let fh = (((video_h as f64 * fw as f64 / video_w as f64) / 2.0).round() * 2.0)
+        .clamp(2.0, 4096.0) as u32;
+    let total = (((end - start) * fps).ceil() as usize).max(1);
+    let args: Vec<String> = [
+        "-v", "error",
+        "-ss", &format!("{start:.3}"),
+        "-to", &format!("{end:.3}"),
+        "-i", &input.to_string_lossy(),
+        "-vf", &format!("fps={fps},scale={fw}:{fh}"),
+        "-f", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut child = util::hidden_command(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
+    let mut stdout = child.stdout.take().ok_or("ffmpeg stdout 不可用")?;
+    let frame_bytes = (fw * fh * 3) as usize;
+    let mut idx = 0usize;
+    let mut result: Result<(), String> = Ok(());
+    loop {
+        if CANCEL.load(Ordering::SeqCst) {
+            result = Err("已取消跟隨".into());
+            break;
+        }
+        let mut buf = vec![0u8; frame_bytes];
+        match stdout.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(_) => break,
+        }
+        if let Err(e) = on_frame(&buf, fw, fh, idx) {
+            result = Err(e);
+            break;
+        }
+        idx += 1;
+        on_progress(idx.min(total), total);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    result?;
+    if idx == 0 {
+        return Err("抽不到影格，無法跟隨".into());
+    }
+    on_progress(idx, idx);
+    Ok((fw, fh, idx, fw as f64 / video_w as f64, fh as f64 / video_h as f64))
+}
+
+fn to_gray(rgb: &[u8], fw: u32, fh: u32) -> Vec<f32> {
+    let mut g = Vec::with_capacity((fw * fh) as usize);
+    for px in rgb.chunks_exact(3) {
+        g.push(0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32);
+    }
+    g
+}
+
+/// 整數倍降採樣灰階（區塊平均）。
+fn downsample(gray: &[f32], w: usize, h: usize, factor: usize) -> (Vec<f32>, usize, usize) {
+    if factor <= 1 {
+        return (gray.to_vec(), w, h);
+    }
+    let ow = w / factor;
+    let oh = h / factor;
+    let mut out = vec![0f32; ow * oh];
+    for y in 0..oh {
+        for x in 0..ow {
+            let mut sum = 0f32;
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    sum += gray[(y * factor + dy) * w + x * factor + dx];
+                }
+            }
+            out[y * ow + x] = sum / (factor * factor) as f32;
+        }
+    }
+    (out, ow, oh)
+}
+
+/// 積分圖（sum 與 sum of squares），供 NCC 局部平均/變異 O(1) 查詢。
+struct Integral {
+    w: usize,
+    sum: Vec<f64>,
+    sq: Vec<f64>,
+}
+
+impl Integral {
+    fn new(gray: &[f32], w: usize, h: usize) -> Self {
+        let iw = w + 1;
+        let mut sum = vec![0f64; iw * (h + 1)];
+        let mut sq = vec![0f64; iw * (h + 1)];
+        for y in 0..h {
+            let mut row_sum = 0f64;
+            let mut row_sq = 0f64;
+            for x in 0..w {
+                let v = gray[y * w + x] as f64;
+                row_sum += v;
+                row_sq += v * v;
+                sum[(y + 1) * iw + x + 1] = sum[y * iw + x + 1] + row_sum;
+                sq[(y + 1) * iw + x + 1] = sq[y * iw + x + 1] + row_sq;
+            }
+        }
+        Self { w: iw, sum, sq }
+    }
+    fn rect(table: &[f64], iw: usize, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        table[(y + h) * iw + x + w] - table[y * iw + x + w]
+            - table[(y + h) * iw + x] + table[y * iw + x]
+    }
+    fn sum_at(&self, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        Self::rect(&self.sum, self.w, x, y, w, h)
+    }
+    fn sq_at(&self, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        Self::rect(&self.sq, self.w, x, y, w, h)
+    }
+}
+
+/// NCC 模板（已去平均 + 範數）。
+struct Template {
+    w: usize,
+    h: usize,
+    centered: Vec<f32>,
+    norm: f64,
+}
+
+impl Template {
+    fn new(pixels: Vec<f32>, w: usize, h: usize) -> Option<Self> {
+        if w < 4 || h < 4 || pixels.len() != w * h {
+            return None;
+        }
+        let mean = pixels.iter().sum::<f32>() as f64 / pixels.len() as f64;
+        let centered: Vec<f32> = pixels.iter().map(|v| (*v as f64 - mean) as f32).collect();
+        let norm = centered.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+        if norm < 1e-6 {
+            return None; // 純色模板無特徵，NCC 無意義
+        }
+        Some(Self { w, h, centered, norm })
+    }
+
+    /// 在灰階影格 (x,y) 處的 NCC 分數 -1..1。
+    fn ncc_at(&self, gray: &[f32], gw: usize, integral: &Integral, x: usize, y: usize) -> f64 {
+        let n = (self.w * self.h) as f64;
+        let local_sum = integral.sum_at(x, y, self.w, self.h);
+        let local_sq = integral.sq_at(x, y, self.w, self.h);
+        let local_var = (local_sq - local_sum * local_sum / n).max(0.0);
+        if local_var < 1e-6 {
+            return -1.0;
+        }
+        // sum(centered * patch) = sum(centered * (patch - local_mean))（centered 總和為 0）
+        let mut cross = 0f64;
+        for ty in 0..self.h {
+            let row = (y + ty) * gw + x;
+            let trow = ty * self.w;
+            for tx in 0..self.w {
+                cross += self.centered[trow + tx] as f64 * gray[row + tx] as f64;
+            }
+        }
+        cross / (self.norm * local_var.sqrt())
+    }
+
+    /// 搜尋窗內最佳位置：粗搜 step 2 再細修 ±2。回傳 (x, y, score)。
+    fn search(
+        &self,
+        gray: &[f32],
+        gw: usize,
+        gh: usize,
+        center: (i64, i64),
+        radius: i64,
+    ) -> Option<(usize, usize, f64)> {
+        if gw < self.w || gh < self.h {
+            return None;
+        }
+        let max_x = (gw - self.w) as i64;
+        let max_y = (gh - self.h) as i64;
+        let integral = Integral::new(gray, gw, gh);
+        let scan = |x0: i64, x1: i64, y0: i64, y1: i64, step: i64,
+                    best: &mut Option<(usize, usize, f64)>| {
+            let mut y = y0.max(0);
+            while y <= y1.min(max_y) {
+                let mut x = x0.max(0);
+                while x <= x1.min(max_x) {
+                    let s = self.ncc_at(gray, gw, &integral, x as usize, y as usize);
+                    if best.map(|b| s > b.2).unwrap_or(true) {
+                        *best = Some((x as usize, y as usize, s));
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        };
+        let mut best = None;
+        scan(center.0 - radius, center.0 + radius, center.1 - radius, center.1 + radius, 2, &mut best);
+        if let Some((bx, by, _)) = best {
+            scan(bx as i64 - 2, bx as i64 + 2, by as i64 - 2, by as i64 + 2, 1, &mut best);
+        }
+        best
+    }
+}
+
+const OBJECT_FPS: f64 = 6.0;
+const OBJECT_WIDTH: u32 = 960;
+const OBJECT_SCORE_THRESHOLD: f64 = 0.55;
+
+/// 物件跟隨：初始框內影像為模板，NCC 逐幀追蹤（固定尺寸，不追縮放/旋轉）。
+#[allow(clippy::too_many_arguments)]
+pub fn track_object(
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    let mut template: Option<Template> = None;
+    let mut factor = 1usize;
+    // 降採樣座標系的目前位置（模板左上）與速度
+    let mut pos: Option<(i64, i64)> = None;
+    let mut velocity = (0i64, 0i64);
+    let mut lost_streak = 0usize;
+    let mut tracked: Vec<(FaceBox, bool)> = Vec::new();
+    // 分析座標初始框（首幀才知 fw/fh，先存來源框）
+    let mut scales = (1.0f64, 1.0f64);
+
+    let (_, _, _, sx, sy) = stream_frames(
+        ffmpeg, input, start, end, OBJECT_FPS, OBJECT_WIDTH, video_w, video_h, on_progress,
+        |rgb, fw, fh, idx| {
+            let sx = fw as f64 / video_w as f64;
+            let sy = fh as f64 / video_h as f64;
+            scales = (sx, sy);
+            let init = FaceBox {
+                x: initial.x * sx,
+                y: initial.y * sy,
+                width: initial.width * sx,
+                height: initial.height * sy,
+            };
+            let gray = to_gray(rgb, fw, fh);
+            if idx == 0 {
+                // 降採樣倍率：模板最大邊 ≤64（搜尋成本控制），最小邊盡量 ≥8
+                let mut f = 1usize;
+                while (init.width / (f * 2) as f64) >= 8.0
+                    && (init.height / (f * 2) as f64) >= 8.0
+                    && (init.width.max(init.height) / f as f64) > 64.0
+                {
+                    f *= 2;
+                }
+                factor = f;
+                let (small, sw, _sh) = downsample(&gray, fw as usize, fh as usize, factor);
+                let tx = ((init.x / factor as f64).round() as i64).clamp(0, sw as i64 - 4);
+                let ty = ((init.y / factor as f64).round() as i64).clamp(0, (fh as usize / factor) as i64 - 4);
+                let tw = ((init.width / factor as f64).round() as usize).clamp(4, sw - tx as usize);
+                let th = ((init.height / factor as f64).round() as usize)
+                    .clamp(4, (fh as usize / factor) - ty as usize);
+                let mut pixels = Vec::with_capacity(tw * th);
+                for y in 0..th {
+                    for x in 0..tw {
+                        pixels.push(small[(ty as usize + y) * sw + tx as usize + x]);
+                    }
+                }
+                template = Some(Template::new(pixels, tw, th).ok_or(
+                    "框內幾乎是純色，沒有可追蹤的特徵，請框住有紋理/邊緣的物件",
+                )?);
+                pos = Some((tx, ty));
+                tracked.push((init, true));
+                return Ok(());
+            }
+            let tpl = template.as_ref().unwrap();
+            let (small, sw, sh) = downsample(&gray, fw as usize, fh as usize, factor);
+            let (px, py) = pos.unwrap();
+            let predicted = (px + velocity.0, py + velocity.1);
+            let diag = ((tpl.w * tpl.w + tpl.h * tpl.h) as f64).sqrt() as i64;
+            let radius = (diag + lost_streak as i64 * 8).clamp(24, 96);
+            match tpl.search(&small, sw, sh, predicted, radius) {
+                Some((bx, by, score)) if score >= OBJECT_SCORE_THRESHOLD => {
+                    if lost_streak == 0 {
+                        velocity = (bx as i64 - px, by as i64 - py);
+                    } else {
+                        velocity = (0, 0);
+                    }
+                    pos = Some((bx as i64, by as i64));
+                    lost_streak = 0;
+                    tracked.push((
+                        FaceBox {
+                            x: bx as f64 * factor as f64,
+                            y: by as f64 * factor as f64,
+                            width: init.width,
+                            height: init.height,
+                        },
+                        true,
+                    ));
+                }
+                _ => {
+                    lost_streak += 1;
+                    velocity = (0, 0);
+                    let last = tracked.last().map(|t| t.0).unwrap_or(init);
+                    tracked.push((last, false));
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let _ = scales;
+    Ok(build_result(tracked, start, end, OBJECT_FPS, sx, sy, None))
+}
+
+/// 文字正規化：去空白/標點、小寫，供相似度比較。
+fn normalize_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Levenshtein 相似度 0..1（1=相同）。
+fn text_similarity(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let dist = prev[b.len()] as f64;
+    1.0 - dist / a.len().max(b.len()) as f64
+}
+
+const TEXT_FPS: f64 = 3.0;
+const TEXT_WIDTH: u32 = 1280;
+const TEXT_SIM_THRESHOLD: f64 = 0.55;
+
+/// 文字跟隨：首幀框內 OCR 取得目標文字，逐幀全幀 OCR 找同文字位置。
+/// OCR 不可用（Linux）由呼叫端先擋；此處引擎錯誤直接回報。
+#[allow(clippy::too_many_arguments)]
+pub fn track_text(
+    app: &tauri::AppHandle,
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    let mut target: Option<String> = None;
+    let mut target_norm = String::new();
+    // 初始文字行 bbox（分析座標）與初始框的相對偏移/尺寸比
+    let mut line0: Option<FaceBox> = None;
+    let mut last: Option<FaceBox> = None;
+    let mut velocity = (0.0f64, 0.0f64);
+    let mut tracked: Vec<(FaceBox, bool)> = Vec::new();
+
+    let (_, _, _, sx, sy) = stream_frames(
+        ffmpeg, input, start, end, TEXT_FPS, TEXT_WIDTH, video_w, video_h, on_progress,
+        |rgb, fw, fh, idx| {
+            let sx = fw as f64 / video_w as f64;
+            let sy = fh as f64 / video_h as f64;
+            let init = FaceBox {
+                x: initial.x * sx,
+                y: initial.y * sy,
+                width: initial.width * sx,
+                height: initial.height * sy,
+            };
+            let img = image::RgbaImage::from_fn(fw, fh, |x, y| {
+                let i = ((y * fw + x) * 3) as usize;
+                image::Rgba([rgb[i], rgb[i + 1], rgb[i + 2], 255])
+            });
+            if idx == 0 {
+                // 框內擴 20% 裁切 OCR 取得目標文字
+                let pad_x = init.width * 0.2;
+                let pad_y = init.height * 0.2;
+                let cx = (init.x - pad_x).max(0.0);
+                let cy = (init.y - pad_y).max(0.0);
+                let cw = (init.width + pad_x * 2.0).min(fw as f64 - cx).max(1.0);
+                let ch = (init.height + pad_y * 2.0).min(fh as f64 - cy).max(1.0);
+                let crop = image::imageops::crop_imm(
+                    &img, cx as u32, cy as u32, cw as u32, ch as u32,
+                )
+                .to_image();
+                let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
+                let text = lines
+                    .iter()
+                    .map(|l| l.text.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if normalize_text(&text).is_empty() {
+                    return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+                }
+                // 初始行 bbox = 所有行聯集（裁切座標 → 分析座標）
+                let mut union: Option<FaceBox> = None;
+                for l in &lines {
+                    let b = FaceBox {
+                        x: cx + l.x,
+                        y: cy + l.y,
+                        width: l.width,
+                        height: l.height,
+                    };
+                    union = Some(match union {
+                        None => b,
+                        Some(u) => FaceBox {
+                            x: u.x.min(b.x),
+                            y: u.y.min(b.y),
+                            width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
+                            height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
+                        },
+                    });
+                }
+                line0 = union;
+                target_norm = normalize_text(&text);
+                target = Some(text);
+                last = Some(init);
+                tracked.push((init, true));
+                return Ok(());
+            }
+            let (_, lines) = crate::ocr::recognize_image(app, &img)?;
+            let base = line0.unwrap_or(init);
+            let (lx, ly) = last.unwrap_or(init).center();
+            let predicted = (lx + velocity.0, ly + velocity.1);
+            let diag = (init.width.powi(2) + init.height.powi(2)).sqrt().max(40.0);
+            // 候選：每一行 + 全部行聯集（多行文字）
+            let mut candidates: Vec<(String, FaceBox)> = lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.text.clone(),
+                        FaceBox { x: l.x, y: l.y, width: l.width, height: l.height },
+                    )
+                })
+                .collect();
+            if lines.len() > 1 {
+                let mut union: Option<FaceBox> = None;
+                for l in &lines {
+                    let b = FaceBox { x: l.x, y: l.y, width: l.width, height: l.height };
+                    union = Some(match union {
+                        None => b,
+                        Some(u) => FaceBox {
+                            x: u.x.min(b.x),
+                            y: u.y.min(b.y),
+                            width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
+                            height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
+                        },
+                    });
+                }
+                if let Some(u) = union {
+                    candidates.push((
+                        lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "),
+                        u,
+                    ));
+                }
+            }
+            let best = candidates
+                .iter()
+                .map(|(text, b)| {
+                    let sim = text_similarity(&normalize_text(text), &target_norm);
+                    let (cx, cy) = b.center();
+                    let dist = ((cx - predicted.0).powi(2) + (cy - predicted.1).powi(2)).sqrt();
+                    // 相似度為主、位置連續性為輔（同文字多處時選近的）
+                    (b, sim, sim - (dist / diag) * 0.05)
+                })
+                .filter(|(_, sim, _)| *sim >= TEXT_SIM_THRESHOLD)
+                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+            match best {
+                Some((line, _, _)) => {
+                    // 標註框跟文字行走：偏移與尺寸比沿用初始關係
+                    let ratio_w = if base.width > 0.0 {
+                        (line.width / base.width).clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let ratio_h = if base.height > 0.0 {
+                        (line.height / base.height).clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let next = FaceBox {
+                        x: line.x + (init.x - base.x) * ratio_w,
+                        y: line.y + (init.y - base.y) * ratio_h,
+                        width: init.width * ratio_w,
+                        height: init.height * ratio_h,
+                    };
+                    let (nx, ny) = next.center();
+                    velocity = (nx - lx, ny - ly);
+                    last = Some(next);
+                    tracked.push((next, true));
+                }
+                None => {
+                    velocity = (0.0, 0.0);
+                    tracked.push((last.unwrap_or(init), false));
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(build_result(tracked, start, end, TEXT_FPS, sx, sy, target))
 }
 
 #[cfg(test)]
@@ -751,6 +1347,48 @@ mod tests {
         assert!((b.x - 304.0).abs() < 0.1);
         assert!((b.y - 304.0).abs() < 0.1);
         assert!((b.width - 64.0).abs() < 0.1);
+    }
+
+
+    #[test]
+    fn ncc_template_finds_shifted_object() {
+        // 64x48 灰階，隨機紋理物件 16x12 從 (8,10) 移到 (30,22)
+        let (w, h) = (64usize, 48usize);
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            ((seed >> 16) % 200) as f32 + 30.0
+        };
+        let patch: Vec<f32> = (0..16 * 12).map(|_| rnd()).collect();
+        let make = |ox: usize, oy: usize| {
+            let mut g = vec![20f32; w * h];
+            for y in 0..12 {
+                for x in 0..16 {
+                    g[(oy + y) * w + ox + x] = patch[y * 16 + x];
+                }
+            }
+            g
+        };
+        let tpl = Template::new(patch.clone(), 16, 12).unwrap();
+        let frame = make(30, 22);
+        let (bx, by, score) = tpl.search(&frame, w, h, (8, 10), 40).unwrap();
+        assert_eq!((bx, by), (30, 22));
+        assert!(score > 0.99, "score={score}");
+        // 物件消失（全平）分數低
+        let blank = vec![20f32; w * h];
+        let (_, _, s2) = tpl.search(&blank, w, h, (30, 22), 10).unwrap();
+        assert!(s2 < OBJECT_SCORE_THRESHOLD);
+        // 純色模板拒絕
+        assert!(Template::new(vec![100f32; 64], 8, 8).is_none());
+    }
+
+    #[test]
+    fn text_similarity_and_normalize() {
+        assert_eq!(normalize_text(" Hello, 世界！123 "), "hello世界123");
+        assert_eq!(text_similarity("hello", "hello"), 1.0);
+        assert!(text_similarity("screencuta", "screencutb") > 0.85);
+        assert!(text_similarity("abc", "xyz") < 0.2);
+        assert_eq!(text_similarity("", "abc"), 0.0);
     }
 
     #[test]

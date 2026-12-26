@@ -284,9 +284,15 @@ export const api = {
   ocrCapability: () => invoke<OcrCapability>("ocr_capability"),
   /** OCR 辨識 PNG base64，回傳行文字與 bbox（圖像素座標） */
   ocrRecognize: (base64: string) => invoke<OcrResult>("ocr_recognize", { base64Data: base64 }),
-  /** 人臉自動跟隨：分析區間內初始框最近的人臉軌道（進度事件 face-track-progress） */
+  /** 人臉跟隨：分析區間內初始框最近的人臉軌道（進度事件 track-progress） */
   trackFace: (path: string, start: number, end: number, initial: FaceBoxArg) =>
     invoke<FaceTrackResult>("track_face", { path, start, end, initial }),
+  /** 物件跟隨：模板比對 NCC 追蹤初始框內物件 */
+  trackObject: (path: string, start: number, end: number, initial: FaceBoxArg) =>
+    invoke<FaceTrackResult>("track_object", { path, start, end, initial }),
+  /** 文字跟隨：框內 OCR 取得文字後逐幀 OCR 定位（Linux 無 OCR，入口隱藏） */
+  trackText: (path: string, start: number, end: number, initial: FaceBoxArg) =>
+    invoke<FaceTrackResult>("track_text", { path, start, end, initial }),
   cancelFaceTrack: () => invoke<void>("cancel_face_track"),
 };
 
@@ -297,4 +303,6 @@ export interface FaceTrackResult {
   coverage: number;
   totalFrames: number;
   detectedFrames: number;
+  /** 文字跟隨辨識到的目標文字 */
+  targetText?: string;
 }

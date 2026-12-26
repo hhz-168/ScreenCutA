@@ -138,17 +138,17 @@ fn join_lines(lines: &[OcrLine]) -> String {
 }
 
 #[cfg(windows)]
-fn capability(app: &AppHandle) -> OcrCapability {
+pub(crate) fn capability(app: &AppHandle) -> OcrCapability {
     windows::capability(app)
 }
 
 #[cfg(target_os = "macos")]
-fn capability(_app: &AppHandle) -> OcrCapability {
+pub(crate) fn capability(_app: &AppHandle) -> OcrCapability {
     macos_vision::capability()
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn capability(_app: &AppHandle) -> OcrCapability {
+pub(crate) fn capability(_app: &AppHandle) -> OcrCapability {
     OcrCapability {
         supported: false,
         engine: None,
@@ -257,5 +257,27 @@ mod tests {
             OcrLine { text: "第二行".into(), x: 0.0, y: 2.0, width: 1.0, height: 1.0, confidence: Some(0.9) },
         ];
         assert_eq!(join_lines(&lines), "第一行\n第二行");
+    }
+}
+
+/// 內部辨識介面（文字跟隨逐幀 OCR 用）：回傳 (引擎名, 行)。
+/// Linux 無內建 OCR 直接錯誤（前端隱藏入口，不會呼叫到）。
+pub(crate) fn recognize_image(
+    app: &AppHandle,
+    img: &image::RgbaImage,
+) -> Result<(&'static str, Vec<OcrLine>), String> {
+    #[cfg(windows)]
+    {
+        windows::recognize(app, img)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        Ok(("vision", macos_vision::recognize(img)?))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app, img);
+        Err("此平台尚不支援 OCR".to_string())
     }
 }

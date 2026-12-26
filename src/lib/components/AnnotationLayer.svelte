@@ -242,7 +242,7 @@
     }
 
     // select 工具拖曳：暫停時打固定時間關鍵幀；播放中（尤其 0.1x）邊播邊修——
-    // 不暫停，拖曳取樣打幀覆蓋自動跟隨軌道（跟丟段手動修正）。
+    // 不暫停，拖曳取樣打幀覆蓋跟隨軌道（跟丟段手動修正）。
     const playingNow = !!videoEl && !videoEl.paused;
     const nowT = videoEl?.currentTime ?? current;
     if (handle && selectedId) {
