@@ -293,7 +293,7 @@ export const api = {
   /** 文字跟隨首幀 probe：框內 OCR 文字供確認/修改（* ? 萬用） */
   ocrTextProbe: (path: string, at: number, initial: FaceBoxArg) =>
     invoke<string>("ocr_text_probe", { path, at, initial }),
-  /** 文字跟隨：確認樣式後 3fps 逐幀 OCR 定位＋位移補償（Linux 無 OCR，入口隱藏） */
+  /** 文字跟隨：確認樣式後 6fps 逐幀 OCR 定位（Linux 無 OCR，入口隱藏） */
   trackText: (path: string, start: number, end: number, initial: FaceBoxArg,
     pattern?: string, allMatches = false) =>
     invoke<FaceTrackResult>("track_text", { path, start, end, initial, pattern: pattern ?? null, allMatches }),

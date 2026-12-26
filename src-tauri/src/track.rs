@@ -724,57 +724,11 @@ fn build_result(
     sy: f64,
     target_text: Option<String>,
 ) -> FaceTrackResult {
-    build_result_upsampled(tracked, start, end, fps, sx, sy, target_text, 1)
-}
-
-/// 位移補償升採樣：3fps OCR 樣本之間以單調三次 Hermite 補中點
-/// （速度由相鄰樣本估計並夾在單調範圍），等速精確、加速/減速比線性
-/// 插值貼近真實運動；段端點相同（靜止）時中點不動，起步不提前
-/// （v0.14.2 不回歸）；跟丟段維持線性（停最後位置語意不變）。
-fn compensated_midpoint(
-    prev: Option<FaceBox>,
-    a: FaceBox,
-    b: FaceBox,
-    next: Option<FaceBox>,
-    dt: f64,
-) -> FaceBox {
-    fn mid(p_prev: Option<f64>, pa: f64, pb: f64, p_next: Option<f64>, dt: f64) -> f64 {
-        let slope = (pb - pa) / dt;
-        if slope == 0.0 {
-            return pa;
-        }
-        // 端點速度：中央差分，夾在 [0, 2*slope] 同號範圍保單調不 overshoot
-        let vel = |p0: Option<f64>, p1: f64, p2: f64| -> f64 {
-            let v = match p0 {
-                Some(q) => (p2 - q) / (2.0 * dt),
-                None => slope,
-            };
-            let (lo, hi) = if slope > 0.0 { (0.0, 2.0 * slope) } else { (2.0 * slope, 0.0) };
-            let _ = p1;
-            v.clamp(lo, hi)
-        };
-        let m0 = vel(p_prev, pa, pb);
-        let m1 = match p_next {
-            Some(q) => {
-                let v = (q - pa) / (2.0 * dt);
-                let (lo, hi) = if slope > 0.0 { (0.0, 2.0 * slope) } else { (2.0 * slope, 0.0) };
-                v.clamp(lo, hi)
-            }
-            None => slope,
-        };
-        let v = (pa + pb) / 2.0 + (m0 - m1) * dt / 8.0;
-        v.clamp(pa.min(pb), pa.max(pb))
-    }
-    FaceBox {
-        x: mid(prev.map(|q| q.x), a.x, b.x, next.map(|q| q.x), dt),
-        y: mid(prev.map(|q| q.y), a.y, b.y, next.map(|q| q.y), dt),
-        width: mid(prev.map(|q| q.width), a.width, b.width, next.map(|q| q.width), dt),
-        height: mid(prev.map(|q| q.height), a.height, b.height, next.map(|q| q.height), dt),
-    }
+    build_result_inner(tracked, start, end, fps, sx, sy, target_text)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_result_upsampled(
+fn build_result_inner(
     mut tracked: Vec<(FaceBox, bool)>,
     start: f64,
     end: f64,
@@ -782,7 +736,6 @@ fn build_result_upsampled(
     sx: f64,
     sy: f64,
     target_text: Option<String>,
-    upsample: usize,
 ) -> FaceTrackResult {
     let total_frames = tracked.len();
     let detected_frames = tracked.iter().filter(|(_, hit)| *hit).count();
@@ -799,34 +752,6 @@ fn build_result_upsampled(
             width: b.width / sx,
             height: b.height / sy,
         });
-        // 位移補償中點（僅文字跟隨 upsample=2：3fps OCR → 6fps 軌道）
-        if upsample >= 2 && i + 1 < tracked.len() {
-            let (nb, nhit) = tracked[i + 1];
-            let dt = 1.0 / fps;
-            let m = if *hit && nhit {
-                compensated_midpoint(
-                    if i > 0 { Some(tracked[i - 1].0) } else { None },
-                    *b,
-                    nb,
-                    tracked.get(i + 2).map(|q| q.0),
-                    dt,
-                )
-            } else {
-                FaceBox {
-                    x: (b.x + nb.x) / 2.0,
-                    y: (b.y + nb.y) / 2.0,
-                    width: (b.width + nb.width) / 2.0,
-                    height: (b.height + nb.height) / 2.0,
-                }
-            };
-            samples.push(TrackSample {
-                t: t + dt / 2.0,
-                x: m.x / sx,
-                y: m.y / sy,
-                width: m.width / sx,
-                height: m.height / sy,
-            });
-        }
         if !hit && lost_start.is_none() {
             lost_start = Some(t);
         }
@@ -1321,9 +1246,11 @@ fn pick_text_candidate<'a>(
         .map(|(b, sim, _)| (b, sim))
 }
 
-/// 文字跟隨取樣率（v0.15.0 由 5fps 降至 3fps，幀間位移以
-/// 單調三次補償升採樣至 6fps 軌道，OCR 次數少 40%）。
-const TEXT_FPS: f64 = 3.0;
+/// 文字跟隨取樣率 6fps（v0.15.3 由 3fps 改回：3fps+Hermite 位移補償
+/// 實測效果差——樣本間隔 333ms，方向反轉/加減速中點偏離、OCR 抖動
+/// 持續更久，且固定成本（pipeline 載入/抽幀/fallback）占比高，速度
+/// 沒快多少。6fps 線性插值，反轉精確、不放大抖動。）
+const TEXT_FPS: f64 = 6.0;
 const TEXT_SIM_THRESHOLD: f64 = 0.55;
 /// 搜尋區裁切 OCR 的接受門檻：相似度夠高就用裁切結果，低於此（或找到的
 /// 框貼著裁切邊緣、可能被截斷）整幀 OCR 再找一次保準確度。剖面實測
@@ -1740,7 +1667,7 @@ fn track_text_all(
     let mut tracks: Vec<TextTrackResult> = Vec::new();
     let mut primary: Option<FaceTrackResult> = None;
     for tg in targets {
-        let r = build_result_upsampled(tg.tracked, start, end, TEXT_FPS, sx, sy, Some(text.clone()), 2);
+        let r = build_result(tg.tracked, start, end, TEXT_FPS, sx, sy, Some(text.clone()));
         tracks.push(TextTrackResult {
             samples: r.samples.clone(),
             lost: r.lost.clone(),
@@ -1806,7 +1733,7 @@ pub fn probe_text(
 /// 文字跟隨：首幀框內 OCR 取得目標文字，逐幀 OCR 找同文字位置。
 /// 加速（v0.14.3）：批次平行 OCR（每執行緒獨立 pipeline）+ 預測位置
 /// 周圍搜尋區原尺寸裁切（不掃整幀）；裁切找不到/相似度低時整幀 OCR
-/// fallback 保準確度；相鄰相同幀跳過 OCR。3fps 原尺寸＋位移補償升採樣、相似權重
+/// fallback 保準確度；相鄰相同幀跳過 OCR。6fps 原尺寸、相似權重
 /// 最高、時間對齊（round=up）不變。
 /// v0.14.4 剖面：瓶頸是 OneOCR 本體固定成本（搜尋區 70 萬像素約
 /// 190ms/幀、16 萬像素約 123ms/幀，2 執行緒平行；4 執行緒因引擎
@@ -2047,7 +1974,7 @@ pub fn track_text(
                 break;
             }
         }
-        Ok(build_result_upsampled(tracked, start, end, TEXT_FPS, sx, sy, Some(text), 2))
+        Ok(build_result(tracked, start, end, TEXT_FPS, sx, sy, Some(text)))
     };
     let result = run(&mut stdout);
     let _ = child.kill();
@@ -2305,20 +2232,4 @@ mod tests {
         assert_eq!(sim, 1.0);
     }
 
-    #[test]
-    fn compensated_midpoint_no_early_and_accel() {
-        let b = |x: f64| FaceBox { x, y: 0.0, width: 50.0, height: 50.0 };
-        // 靜止段中點不動（起步不提前）
-        let m = compensated_midpoint(Some(b(100.0)), b(100.0), b(100.0), Some(b(150.0)), 1.0 / 3.0);
-        assert_eq!(m.x, 100.0);
-        // 等速：中點恰線性
-        let m = compensated_midpoint(Some(b(50.0)), b(100.0), b(150.0), Some(b(200.0)), 1.0 / 3.0);
-        assert!((m.x - 125.0).abs() < 1e-9);
-        // 加速（位移 10 -> 30 -> 50）：中點應小於線性中點（前半段較慢）
-        let m = compensated_midpoint(Some(b(90.0)), b(100.0), b(130.0), Some(b(180.0)), 1.0 / 3.0);
-        assert!(m.x < 115.0 && m.x >= 100.0, "accel mid={}", m.x);
-        // 減速：中點大於線性中點且不 overshoot
-        let m = compensated_midpoint(Some(b(50.0)), b(100.0), b(130.0), Some(b(140.0)), 1.0 / 3.0);
-        assert!(m.x > 115.0 && m.x <= 130.0, "decel mid={}", m.x);
-    }
 }

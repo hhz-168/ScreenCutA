@@ -253,7 +253,7 @@ export const zhTW = {
     previewEqualsExport: "預覽效果＝匯出 MP4",
     annFaceFollow: "人臉跟隨",
     annTextFollow: "文字跟隨",
-    annTextFollowHint: "框住文字後按文字跟隨，先 OCR 一張確認文字（可用 * ? 萬用比對），再 3fps 逐幀定位",
+    annTextFollowHint: "框住文字後按文字跟隨，先 OCR 一張確認文字（可用 * ? 萬用比對），再 6fps 逐幀定位",
     annTextFollowDone: "文字跟隨完成「{text}」，覆蓋 {coverage}%，{lost} 段跟丟",
     annTextConfirmTitle: "確認要跟隨的文字",
     annTextConfirmHint: "可修改辨識結果；* = 任意多字、? = 任意一字（例：字幕第?集、目標*）",

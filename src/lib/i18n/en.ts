@@ -255,7 +255,7 @@ export const en: Messages = {
     previewEqualsExport: "Preview = exported MP4",
     annFaceFollow: "Face follow",
     annTextFollow: "Text follow",
-    annTextFollowHint: "Frame text, confirm the OCR result (wildcards * ? supported), then it is located at 3fps",
+    annTextFollowHint: "Frame text, confirm the OCR result (wildcards * ? supported), then it is located at 6fps",
     annTextFollowDone: "Text follow done \"{text}\", {coverage}% covered, {lost} lost segment(s)",
     annTextConfirmTitle: "Confirm text to follow",
     annTextConfirmHint: "Edit the OCR result if needed; * = any run of characters, ? = any single character",
