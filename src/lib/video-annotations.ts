@@ -47,7 +47,7 @@ export interface VideoAnnotation {
 export const DEFAULT_ANN_SECS = 3;
 export const ANN_FADE_SECS = 0.3;
 export const MAX_VIDEO_ANNS = 64;
-export const MAX_KEYFRAMES = 200;
+export const MAX_KEYFRAMES = 600;
 export const MIN_ANN_SECS = 0.1;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -529,7 +529,12 @@ export function applyTrack(
   ann: VideoAnnotation,
   samples: readonly TrackSample[],
 ): VideoAnnotation {
-  const trackKfs = trackToKeyframes(samples)
+  const span = samples.length > 1 ? samples[samples.length - 1].t - samples[0].t : 0;
+  const trackKfs = trackToKeyframes(samples, {
+    // 自適應抽稀：長區間自動拉大間隔，關鍵幀數不爆上限、匯出表達式不爆長
+    minInterval: Math.max(0.1, span / 500),
+    minMove: 1,
+  })
     .filter((k) => k.t >= ann.start - 0.001 && k.t <= ann.end + 0.001)
     .map((k) => ({ ...k, t: clamp(k.t, ann.start, ann.end) }));
   if (trackKfs.length === 0) return ann;

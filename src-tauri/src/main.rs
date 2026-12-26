@@ -6,6 +6,11 @@ fn main() {
     #[cfg(debug_assertions)]
     {
         let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(|a| a.as_str()) == Some("--track-test") {
+            let video = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let num = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            std::process::exit(screencuta_lib::cli_track_test(video, num(3), num(4), num(5), num(6)));
+        }
         if args.get(1).map(|a| a.as_str()) == Some("--self-test") {
             let dir = args.get(2).map(|s| s.as_str()).unwrap_or(".");
             let record_secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);

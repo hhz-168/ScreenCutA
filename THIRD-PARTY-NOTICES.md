@@ -13,6 +13,7 @@ section).
 | [Lucide](https://github.com/lucide-icons/lucide) (`@lucide/svelte`) | ISC | Copyright (c) Lucide Icons and Contributors |
 | [Tauri](https://github.com/tauri-apps/tauri) 2 | MIT OR Apache-2.0 | Copyright (c) 2019–present Tauri contributors |
 | [xcap](https://github.com/nashaofu/xcap) 0.10.2 | Apache-2.0 | Screen/window capture |
+| [YuNet face detection model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (weights converted to `yunet-weights.bin`, embedded; inference engine written for ScreenCutA) | MIT | Copyright (c) 2020 Shiqi Yu; license text in `src-tauri/assets/YUNET-LICENSE.txt` |
 | Other Rust crates and npm packages | Mostly MIT / Apache-2.0 / ISC / BSD | Full dependency list: `src-tauri/Cargo.lock`, `pnpm-lock.yaml`; each package's license text ships in its crate/package |
 
 MIT / ISC / Apache-2.0 full texts are the standard SPDX texts

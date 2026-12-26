@@ -263,4 +263,17 @@ export const api = {
   ocrCapability: () => invoke<OcrCapability>("ocr_capability"),
   /** OCR 辨識 PNG base64，回傳行文字與 bbox（圖像素座標） */
   ocrRecognize: (base64: string) => invoke<OcrResult>("ocr_recognize", { base64Data: base64 }),
+  /** 人臉自動跟隨：分析區間內初始框最近的人臉軌道（進度事件 face-track-progress） */
+  trackFace: (path: string, start: number, end: number, initial: FaceBoxArg) =>
+    invoke<FaceTrackResult>("track_face", { path, start, end, initial }),
+  cancelFaceTrack: () => invoke<void>("cancel_face_track"),
 };
+
+export interface FaceBoxArg { x: number; y: number; width: number; height: number }
+export interface FaceTrackResult {
+  samples: { t: number; x: number; y: number; width: number; height: number }[];
+  lost: { start: number; end: number }[];
+  coverage: number;
+  totalFrames: number;
+  detectedFrames: number;
+}

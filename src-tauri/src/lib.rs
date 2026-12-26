@@ -4,6 +4,7 @@ mod ocr;
 mod ffmpeg;
 mod record;
 mod settings;
+mod track;
 mod transparency;
 mod util;
 
@@ -2320,6 +2321,49 @@ async fn timeline_assets(
     .map_err(|e| e.to_string())?
 }
 
+/// 人臉自動跟隨：分析標註區間內初始框最近的人臉軌道（進度事件 face-track-progress）。
+#[tauri::command]
+async fn track_face(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    start: f64,
+    end: f64,
+    initial: track::FaceBox,
+) -> Result<track::FaceTrackResult, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
+        let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        let app_progress = app.clone();
+        track::track_face(
+            &ffmpeg_path,
+            &input,
+            start,
+            end,
+            initial,
+            info.width,
+            info.height,
+            &move |done, total| {
+                let _ = app_progress.emit(
+                    "face-track-progress",
+                    track::TrackProgress { done, total },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_face_track(window: WebviewWindow) -> Result<(), String> {
+    require_main(&window)?;
+    track::request_cancel();
+    Ok(())
+}
+
 #[tauri::command]
 async fn extract_frame(
     app: AppHandle,
@@ -3386,9 +3430,33 @@ pub fn run() {
             write_sidecar,
             ocr::ocr_capability,
             ocr::ocr_recognize,
+            track_face,
+            cancel_face_track,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ScreenCutA");
+}
+
+/// CLI 人臉跟隨測試（debug only）：`--track-test <影片> <x> <y> <w> <h>`，輸出 JSON。
+#[cfg(debug_assertions)]
+pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64) -> i32 {
+    let run = || -> Result<serde_json::Value, String> {
+        let input = ffmpeg::validate_input_file(video, VIDEO_EXTS)?;
+        let ffmpeg_path = ffmpeg::find_ffmpeg("")
+            .ok_or_else(|| "找不到 ffmpeg".to_string())?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        let result = track::track_face(
+            &ffmpeg_path, &input, 0.0, info.duration_secs,
+            track::FaceBox { x, y, width: w, height: h },
+            info.width, info.height,
+            &|done, total| eprintln!("progress {done}/{total}"),
+        )?;
+        serde_json::to_value(&result).map_err(|e| e.to_string())
+    };
+    match run() {
+        Ok(v) => { println!("{v}"); 0 }
+        Err(e) => { eprintln!("track-test failed: {e}"); 1 }
+    }
 }
 
 /// CLI 自我測試（不開 GUI）：`screencuta --self-test <輸出目錄>`

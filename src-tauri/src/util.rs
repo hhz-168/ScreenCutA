@@ -794,7 +794,7 @@ impl BurnPayload {
 }
 
 pub const MAX_BURN_ITEMS: usize = 64;
-pub const MAX_BURN_POINTS: usize = 400;
+pub const MAX_BURN_POINTS: usize = 650;
 
 fn validate_burn_interval(start: f64, end: f64, kept: f64) -> Result<(), String> {
     if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {

@@ -15,11 +15,12 @@
     GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, type Segment, type ExportPreset,
   } from "$lib/util";
   import { convertFileSrc } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
-    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye,
+    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye, ScanFace, ChevronDown, ChevronRight,
   } from "@lucide/svelte";
 
   let {
@@ -74,10 +75,18 @@
   // 手動拖移錄軌
   let previewDown: { x: number; y: number } | null = null;
   let recordingTrack = $state(false);
+  // 人臉自動跟隨
+  let followProgress = $state<{ done: number; total: number } | null>(null);
+  let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
+  let manualOpen = $state(false);
   let trackSamples: TrackSample[] = [];
   let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
   let trackRaf = 0;
   const selectedAnn = $derived(anns.find((a) => a.id === selectedAnnId) ?? null);
+  const canAutoFollow = $derived(
+    !!selectedAnn && ["mosaic", "blur", "spotlight", "rect"].includes(selectedAnn.kind),
+  );
+
   // 複製前一幀需有「前一幀」可複製；清除軌道需先有軌道，否則 disabled 不給按了沒反應
   const canCopyPrevKf = $derived(
     !!selectedAnn && selectedAnn.keyframes.length > 1 &&
@@ -218,6 +227,10 @@
 
   onMount(() => {
     window.addEventListener("keydown", onKey);
+    const unlistenProgress = listen<{ done: number; total: number }>(
+      "face-track-progress",
+      (e) => { if (followProgress) followProgress = e.payload; },
+    );
     if (videoPath) {
       void (async () => {
         try {
@@ -244,7 +257,10 @@
           if (!cancelled) timelineLoading = false;
         });
     }
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      void unlistenProgress.then((u) => u());
+    };
   });
 
   onDestroy(() => {
@@ -405,6 +421,48 @@
     if (!Number.isFinite(v) || text.trim() === "") return;
     if (field === "start") setAnnInterval(ann, v, ann.end, true);
     else setAnnInterval(ann, ann.start, v, true);
+  }
+
+
+  /** 人臉自動跟隨：框住目標後分析區間，結果產生關鍵幀軌道。fromCurrent=從播放頭重新跟隨。 */
+  async function startAutoFollow(fromCurrent = false) {
+    const ann = selectedAnn;
+    if (!ann || !videoPath || followProgress) return;
+    const { geometryAt } = await import("$lib/video-annotations");
+    const from = fromCurrent ? Math.max(ann.start, Math.min(current, ann.end - 0.1)) : ann.start;
+    const initial = geometryAt(ann, from);
+    videoEl?.pause();
+    followProgress = { done: 0, total: 1 };
+    try {
+      const result = await api.trackFace(videoPath, from, ann.end, initial);
+      if (result.coverage <= 0 || result.samples.length === 0) {
+        onToast($t.trim.annAutoFollowNone, true);
+        return;
+      }
+      pushUndo();
+      const expand = ann.kind === "mosaic" || ann.kind === "blur" ? 0.15 : 0;
+      const samples = result.samples.map((sm) => {
+        const dw = sm.width * expand;
+        const dh = sm.height * expand;
+        return {
+          t: sm.t,
+          x: sm.x - dw / 2, y: sm.y - dh / 2,
+          width: sm.width + dw, height: sm.height + dh,
+        };
+      });
+      const next = applyTrack(ann, samples);
+      anns = anns.map((a) => (a.id === ann.id ? next : a));
+      lostRanges = { ...lostRanges, [ann.id]: result.lost };
+      onToast(fmt($t.trim.annAutoFollowDone, {
+        coverage: Math.round(result.coverage * 100),
+        lost: result.lost.length,
+      }));
+      seek(ann.start);
+    } catch (e) {
+      onToast(String(e), true);
+    } finally {
+      followProgress = null;
+    }
   }
 
   // ---- 手動拖移錄軌 ----
@@ -917,13 +975,39 @@
         </div>
         {#if trimMode === "edit"}
         <div class="ann-props">
-        {#if selectedAnn}
+{#if selectedAnn}
           <div class="row wrap">
+            {#if canAutoFollow}
+              {#if followProgress}
+                <span class="small follow-progress" role="status">
+                  {fmt($t.trim.annAutoFollowRunning, { done: followProgress.done, total: followProgress.total })}
+                </span>
+                <progress value={followProgress.done} max={Math.max(1, followProgress.total)}></progress>
+                <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annAutoFollowCancel}</button>
+              {:else}
+                <button class="primary small" onclick={() => startAutoFollow(false)}
+                  title={$t.trim.annAutoFollowHint} aria-label={$t.trim.annAutoFollow}>
+                  <ScanFace size={15} />{$t.trim.annAutoFollow}
+                </button>
+                {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
+                  <button class="small" onclick={() => startAutoFollow(true)}>{$t.trim.annAutoFollowRefollow}</button>
+                  <span class="lost-hint small" role="status">{$t.trim.annLostHint}</span>
+                {/if}
+              {/if}
+            {/if}
+            <button class="small" onclick={() => (manualOpen = !manualOpen)} aria-expanded={manualOpen}>
+              {#if manualOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}{$t.trim.annManualAdjust}
+            </button>
+          </div>
+          <div class="row wrap">
+
+            {#if manualOpen}
             <span class="muted small" title={$t.trim.annKeyframesHint}>
               {fmt($t.trim.annKeyframes, { count: selectedAnn.keyframes.length })}
             </span>
             {#if selectedAnn.keyframes.length <= 1}
               <span class="kf-hint small" role="status">{$t.trim.annOneKeyframeHint}</span>
+            {/if}
             {/if}
             <label class="inline small muted">{$t.trim.annStart}
               <input type="number" min="0" step="0.1" style="width:72px"
@@ -956,6 +1040,7 @@
                 onchange={(e) => updateAnn({ ...selectedAnn!, fade: e.currentTarget.checked })} />
               {$t.trim.annFade}
             </label>
+            {#if manualOpen}
             <button class="small" disabled={!canCopyPrevKf} title={$t.trim.annCopyPrevKfHint}
               onclick={() => {
                 pushUndo();
@@ -979,6 +1064,7 @@
                 onToast($t.trim.annTrackCleared);
               }}
               aria-label={$t.trim.annClearTrack}>{$t.trim.annClearTrack}</button>
+            {/if}
             <button class="small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
               <Trash2 size={14} />{$t.trim.annDelete}
             </button>
@@ -1059,6 +1145,21 @@
               onpointerdown={(e) => onAnnBlockDown(e, ann)}
             >
               <span class="ann-block-label">{ann.kind === "text" || ann.kind === "subtitle" ? ann.text || ann.kind : ann.kind}</span>
+              {#each lostRanges[ann.id] ?? [] as lost (lost.start)}
+                <span
+                  class="lost-seg"
+                  style="left:{ann.end > ann.start ? ((lost.start - ann.start) / (ann.end - ann.start)) * 100 : 0}%;width:{ann.end > ann.start ? ((lost.end - lost.start) / (ann.end - ann.start)) * 100 : 0}%"
+                  role="button"
+                  tabindex="-1"
+                  aria-label="lost {fmtTime(lost.start)}"
+                  title={$t.trim.annLostHint}
+                  onpointerdown={(e) => {
+                    e.stopPropagation();
+                    selectedAnnId = ann.id;
+                    seek(lost.start);
+                  }}
+                ></span>
+              {/each}
               {#each ann.keyframes as kf (kf.t)}
                 <span
                   class={["kf-dot", selectedKf?.annId === ann.id && Math.abs(selectedKf.t - kf.t) < 0.02 && "selected"]}
@@ -1339,6 +1440,13 @@
     text-shadow: 0 1px 2px rgba(0,0,0,0.6);
   }
   .kf-hint { color: var(--accent); font-weight: 600; }
+  .lost-hint { color: #dc2626; font-weight: 600; }
+  .follow-progress { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .lost-seg {
+    position: absolute; top: 0; bottom: 0; min-width: 3px;
+    background: repeating-linear-gradient(45deg, rgba(220,38,38,0.95) 0 5px, rgba(127,29,29,0.95) 5px 10px);
+    cursor: pointer; z-index: 1;
+  }
   .kf-dot {
     position: absolute; top: 50%; width: 13px; height: 13px;
     margin: -6.5px 0 0 -6.5px; background: #fff;
