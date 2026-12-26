@@ -1167,9 +1167,11 @@ fn pick_text_candidate<'a>(
 
 const TEXT_FPS: f64 = 5.0;
 const TEXT_SIM_THRESHOLD: f64 = 0.55;
-/// 搜尋區裁切 OCR 的接受門檻：相似度夠高就用裁切結果，低於此整幀 OCR
-/// 再找一次（保準確度，避免裁切邊緣截斷/目標已移出搜尋區）。
-const TEXT_CROP_ACCEPT_SIM: f64 = 0.9;
+/// 搜尋區裁切 OCR 的接受門檻：相似度夠高就用裁切結果，低於此（或找到的
+/// 框貼著裁切邊緣、可能被截斷）整幀 OCR 再找一次保準確度。剖面實測
+/// 0.9 門檻讓約 9% 幀白跑整幀 OCR（每幀多約 150ms），0.75 已足以
+/// 確認是同一段文字。
+const TEXT_CROP_ACCEPT_SIM: f64 = 0.75;
 /// 平行 OCR 執行緒上限（每執行緒一份 OneOCR pipeline，控制模型記憶體；
 /// OneOCR 內部已多緒，實測 2 執行緒最快，4/8 反而變慢且記憶體大增）。
 const TEXT_MAX_THREADS: usize = 2;
@@ -1200,6 +1202,11 @@ fn frame_hash(rgb: &[u8]) -> u64 {
 
 /// 搜尋區（原尺寸座標）：預測框周圍外擴，速度越快/批次越長擴越大，
 /// clamp 在影格內。回傳 (x, y, w, h)。
+/// 剖面（v0.14.4）：舊版左右各外擴至少 160px、寬框甚至外擴整個框寬，
+/// 620px 字幕框搜尋區達約 1860×450（70 萬像素），OneOCR 每幀約 190ms；
+/// 外擴改框寬 25%（48–192px）/框高 75%（32–96px）後面積約 1/3.4，
+/// 每幀降至約 169ms（寬字幕）/75ms（小框）。預測已含速度外推，
+/// 外擴只需吸收預測誤差；真的移出搜尋區時整幀 fallback 保準確度。
 fn search_region(
     predicted_center: (f64, f64),
     init: FaceBox,
@@ -1208,12 +1215,12 @@ fn search_region(
     fw: u32,
     fh: u32,
 ) -> (u32, u32, u32, u32) {
-    let pad_x = (init.width)
-        .max(velocity.0.abs() * batch_len as f64 * 0.6)
-        .max(160.0);
-    let pad_y = (init.height * 2.0)
-        .max(velocity.1.abs() * batch_len as f64 * 0.6)
-        .max(100.0);
+    let pad_x = (init.width * 0.25)
+        .clamp(48.0, 192.0)
+        .max((velocity.0.abs() * batch_len as f64 * 0.6).min(320.0));
+    let pad_y = (init.height * 0.75)
+        .clamp(32.0, 96.0)
+        .max((velocity.1.abs() * batch_len as f64 * 0.6).min(160.0));
     let x0 = (predicted_center.0 - init.width / 2.0 - pad_x).max(0.0);
     let y0 = (predicted_center.1 - init.height / 2.0 - pad_y).max(0.0);
     let x1 = (predicted_center.0 + init.width / 2.0 + pad_x).min(fw as f64);
@@ -1371,6 +1378,11 @@ fn ocr_frames_parallel(
 /// 周圍搜尋區原尺寸裁切（不掃整幀）；裁切找不到/相似度低時整幀 OCR
 /// fallback 保準確度；相鄰相同幀跳過 OCR。5fps 原尺寸、相似權重
 /// 最高、時間對齊（round=up）不變。
+/// v0.14.4 剖面：瓶頸是 OneOCR 本體固定成本（搜尋區 70 萬像素約
+/// 190ms/幀、16 萬像素約 123ms/幀，2 執行緒平行；4 執行緒因引擎
+/// 內部已多緒幾乎無增益），抽幀/hash/裁切/關聯合計不到 6%。
+/// 修復：搜尋區外擴縮小、fallback 門檻 0.9→0.75＋貼邊判斷、
+/// pipeline 平行預載（載入不再串行化）。
 /// OCR 不可用（Linux）由呼叫端先擋；此處引擎錯誤直接回報。
 #[allow(clippy::too_many_arguments)]
 pub fn track_text(
@@ -1385,6 +1397,13 @@ pub fn track_text(
     on_progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<FaceTrackResult, String> {
     CANCEL.store(false, Ordering::SeqCst);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, TEXT_MAX_THREADS);
+    // 平行預載 OCR pipeline（每 slot 約 1 秒模型載入），與 ffmpeg 抽幀重疊，
+    // 不讓首幀/第一批等載入；pool 已載入時為 no-op。
+    crate::ocr::prewarm(app, threads);
     let (mut child, mut stdout, fw, fh, total, sx, sy) = spawn_frame_stream(
         ffmpeg, input, start, end, TEXT_FPS, video_w, video_w, video_h,
     )?;
@@ -1395,10 +1414,6 @@ pub fn track_text(
         width: initial.width * sx,
         height: initial.height * sy,
     };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, TEXT_MAX_THREADS);
     let batch_size = text_batch_size(frame_bytes, threads);
     let ocr_done = AtomicUsize::new(0);
 
@@ -1524,14 +1539,23 @@ pub fn track_text(
                 if region == (0, 0, fw, fh) {
                     continue;
                 }
-                let sim = lines_per_frame[i]
-                    .as_ref()
-                    .and_then(|lines| {
-                        associate_text(lines, &target_norm, predicted[i], init, base)
-                    })
-                    .map(|(_, s)| s)
-                    .unwrap_or(0.0);
-                if sim < TEXT_CROP_ACCEPT_SIM {
+                let found = lines_per_frame[i].as_ref().and_then(|lines| {
+                    associate_text(lines, &target_norm, predicted[i], init, base)
+                });
+                // 相似度低、找不到、或框貼著裁切邊緣（可能截斷）才整幀重跑
+                let need_fallback = match &found {
+                    None => true,
+                    Some((b, sim)) => {
+                        *sim < TEXT_CROP_ACCEPT_SIM
+                            || (region.0 > 0 && b.x <= region.0 as f64 + 4.0)
+                            || (region.1 > 0 && b.y <= region.1 as f64 + 4.0)
+                            || (region.0 + region.2 < fw
+                                && b.x + b.width >= (region.0 + region.2) as f64 - 4.0)
+                            || (region.1 + region.3 < fh
+                                && b.y + b.height >= (region.1 + region.3) as f64 - 4.0)
+                    }
+                };
+                if need_fallback {
                     fallback_jobs.push((i, (0, 0, fw, fh)));
                 }
             }
@@ -1762,6 +1786,8 @@ mod tests {
         let (x, y, w, h) = search_region((200.0, 125.0), init, (0.0, 0.0), 8, 2560, 1440);
         assert!(x <= 100 && y <= 100 && x + w >= 300 && y + h >= 150);
         assert!(x + w <= 2560 && y + h <= 1440);
+        // 靜止時搜尋區不應遠大於框本身（OneOCR 成本隨面積，v0.14.4 剖面）
+        assert!(w <= 320 && h <= 140, "搜尋區過大: {w}x{h}");
         // 貼邊 clamp
         let (x, y, w, h) = search_region((30.0, 20.0), init, (0.0, 0.0), 8, 556, 864);
         assert_eq!((x, y), (0, 0));

@@ -269,6 +269,15 @@ pub(crate) fn recognize_image(
     recognize_image_slot(app, img, 0)
 }
 
+/// 平行預載 OCR pipeline（文字跟隨開始時呼叫，與抽幀重疊載入時間；
+/// mac Vision/Linux 無狀態，no-op）。
+pub(crate) fn prewarm(app: Option<&AppHandle>, slots: usize) {
+    #[cfg(windows)]
+    windows::prewarm(app, slots);
+    #[cfg(not(windows))]
+    let _ = (app, slots);
+}
+
 /// 指定 OCR pool slot 辨識（文字跟隨平行逐幀用，每執行緒一個 slot；
 /// mac Vision 無狀態忽略 slot）。
 pub(crate) fn recognize_image_slot(

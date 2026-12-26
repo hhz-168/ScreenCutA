@@ -379,26 +379,53 @@ fn pool_slot(slot: usize) -> Arc<Mutex<Option<OneOcr>>> {
     pool[slot].clone()
 }
 
+/// 解析引擎目錄（ensure_cached 可能複製檔案/查 Snipping Tool，串行化；
+/// 只解析一次，之後各 slot 的模型載入可平行，v0.14.4 剖面：每份
+/// pipeline 載入約 1 秒，舊版在 INIT 鎖內載入讓多 slot 串行等待）。
+fn engine_dir(app: Option<&AppHandle>) -> Result<PathBuf, String> {
+    let _init = ONEOCR_INIT.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+    let mut cached = ONEOCR_DIR.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+    if cached.is_none() {
+        *cached = Some(ensure_cached(app)?);
+    }
+    Ok(cached.clone().unwrap())
+}
+
+fn ensure_slot_loaded(
+    app: Option<&AppHandle>,
+    slot: usize,
+) -> Result<Arc<Mutex<Option<OneOcr>>>, String> {
+    let slot_arc = pool_slot(slot);
+    {
+        let mut guard = slot_arc.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+        if guard.is_none() {
+            let dir = engine_dir(app)?;
+            // 模型載入在 slot 鎖內、INIT 鎖外：不同 slot 可平行載入，
+            // 同 slot 只載入一次。
+            *guard = Some(OneOcr::load(&dir)?);
+        }
+    }
+    Ok(slot_arc)
+}
+
+/// 平行預載前 `slots` 份 pipeline（背景執行緒，失敗忽略，正式辨識時
+/// 會再試並回報錯誤）。已載入的 slot 直接跳過。
+pub fn prewarm(app: Option<&AppHandle>, slots: usize) {
+    for slot in 0..slots.min(8) {
+        let app = app.cloned();
+        std::thread::spawn(move || {
+            let _ = ensure_slot_loaded(app.as_ref(), slot);
+        });
+    }
+}
+
 fn recognize_oneocr(
     app: Option<&AppHandle>,
     img: &image::RgbaImage,
     slot: usize,
 ) -> Result<Vec<OcrLine>, String> {
-    let slot_arc = pool_slot(slot);
+    let slot_arc = ensure_slot_loaded(app, slot)?;
     let mut guard = slot_arc.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
-    if guard.is_none() {
-        let _init = ONEOCR_INIT.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
-        if guard.is_none() {
-            let dir = {
-                let mut cached = ONEOCR_DIR.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
-                if cached.is_none() {
-                    *cached = Some(ensure_cached(app)?);
-                }
-                cached.clone().unwrap()
-            };
-            *guard = Some(OneOcr::load(&dir)?);
-        }
-    }
     guard.as_mut().unwrap().recognize(img)
 }
 
