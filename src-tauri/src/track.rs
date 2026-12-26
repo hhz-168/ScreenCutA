@@ -759,16 +759,22 @@ fn stream_frames(
         return Err("影片尺寸未知".into());
     }
     CANCEL.store(false, Ordering::SeqCst);
-    let fw = analysis_width.min(video_w);
-    let fh = (((video_h as f64 * fw as f64 / video_w as f64) / 2.0).round() * 2.0)
-        .clamp(2.0, 4096.0) as u32;
+    // analysis_width >= 原寬時用原尺寸（不縮放、高度也不取偶數，避免 OCR 小字糊掉）
+    let (fw, fh) = if analysis_width >= video_w {
+        (video_w, video_h)
+    } else {
+        let fw = analysis_width;
+        let fh = (((video_h as f64 * fw as f64 / video_w as f64) / 2.0).round() * 2.0)
+            .clamp(2.0, 4096.0) as u32;
+        (fw, fh)
+    };
     let total = (((end - start) * fps).ceil() as usize).max(1);
     let args: Vec<String> = [
         "-v", "error",
         "-ss", &format!("{start:.3}"),
         "-to", &format!("{end:.3}"),
         "-i", &input.to_string_lossy(),
-        "-vf", &format!("fps={fps},scale={fw}:{fh}"),
+        "-vf", &if fw == video_w && fh == video_h { format!("fps={fps}") } else { format!("fps={fps},scale={fw}:{fh}") },
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "-",
@@ -1088,6 +1094,11 @@ fn text_similarity(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }
+    // 包含關係（OCR 把目標字與鄰字黏成一行/拆行）給高分，仍低於完全相同
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if short.len() >= 2 && long.windows(short.len()).any(|w| w == short.as_slice()) {
+        return 0.7 + 0.3 * (short.len() as f64 / long.len() as f64);
+    }
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0usize; b.len() + 1];
     for i in 1..=a.len() {
@@ -1102,8 +1113,29 @@ fn text_similarity(a: &str, b: &str) -> f64 {
     1.0 - dist / a.len().max(b.len()) as f64
 }
 
-const TEXT_FPS: f64 = 3.0;
-const TEXT_WIDTH: u32 = 1280;
+/// 文字跟隨候選挑選：文字相似權重為主（最高分者勝），位置連續性僅作
+/// 同分附近的 tie-break（最多影響 0.02 相似度），不讓位置壓過文字。
+fn pick_text_candidate<'a>(
+    candidates: &'a [(String, FaceBox)],
+    target_norm: &str,
+    predicted: (f64, f64),
+    diag: f64,
+) -> Option<(&'a FaceBox, f64)> {
+    candidates
+        .iter()
+        .map(|(text, b)| {
+            let sim = text_similarity(&normalize_text(text), target_norm);
+            let (cx, cy) = b.center();
+            let dist = ((cx - predicted.0).powi(2) + (cy - predicted.1).powi(2)).sqrt();
+            let score = sim - (dist / diag.max(1.0)).min(2.0) * 0.01;
+            (b, sim, score)
+        })
+        .filter(|(_, sim, _)| *sim >= TEXT_SIM_THRESHOLD)
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(b, sim, _)| (b, sim))
+}
+
+const TEXT_FPS: f64 = 5.0;
 const TEXT_SIM_THRESHOLD: f64 = 0.55;
 
 /// 文字跟隨：首幀框內 OCR 取得目標文字，逐幀全幀 OCR 找同文字位置。
@@ -1129,7 +1161,7 @@ pub fn track_text(
     let mut tracked: Vec<(FaceBox, bool)> = Vec::new();
 
     let (_, _, _, sx, sy) = stream_frames(
-        ffmpeg, input, start, end, TEXT_FPS, TEXT_WIDTH, video_w, video_h, on_progress,
+        ffmpeg, input, start, end, TEXT_FPS, video_w, video_w, video_h, on_progress,
         |rgb, fw, fh, idx| {
             let sx = fw as f64 / video_w as f64;
             let sy = fh as f64 / video_h as f64;
@@ -1139,10 +1171,13 @@ pub fn track_text(
                 width: initial.width * sx,
                 height: initial.height * sy,
             };
-            let img = image::RgbaImage::from_fn(fw, fh, |x, y| {
-                let i = ((y * fw + x) * 3) as usize;
-                image::Rgba([rgb[i], rgb[i + 1], rgb[i + 2], 255])
-            });
+            // RGB24 -> RGBA 快速轉換（原尺寸逐像素 closure 太慢）
+            let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+            for px in rgb.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            let img = image::RgbaImage::from_raw(fw, fh, rgba)
+                .ok_or("影格轉換失敗")?;
             if idx == 0 {
                 // 框內擴 20% 裁切 OCR 取得目標文字
                 let pad_x = init.width * 0.2;
@@ -1196,7 +1231,7 @@ pub fn track_text(
             let (lx, ly) = last.unwrap_or(init).center();
             let predicted = (lx + velocity.0, ly + velocity.1);
             let diag = (init.width.powi(2) + init.height.powi(2)).sqrt().max(40.0);
-            // 候選：每一行 + 全部行聯集（多行文字）
+            // 候選：每一行 + 連續 2~4 行組合聯集（OCR 拆行/多行目標文字）
             let mut candidates: Vec<(String, FaceBox)> = lines
                 .iter()
                 .map(|l| {
@@ -1206,40 +1241,32 @@ pub fn track_text(
                     )
                 })
                 .collect();
-            if lines.len() > 1 {
-                let mut union: Option<FaceBox> = None;
-                for l in &lines {
-                    let b = FaceBox { x: l.x, y: l.y, width: l.width, height: l.height };
-                    union = Some(match union {
-                        None => b,
-                        Some(u) => FaceBox {
-                            x: u.x.min(b.x),
-                            y: u.y.min(b.y),
-                            width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
-                            height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
-                        },
-                    });
-                }
-                if let Some(u) = union {
-                    candidates.push((
-                        lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "),
-                        u,
-                    ));
+            for n in 2..=4usize.min(lines.len()) {
+                for w in lines.windows(n) {
+                    let mut union: Option<FaceBox> = None;
+                    for l in w {
+                        let b = FaceBox { x: l.x, y: l.y, width: l.width, height: l.height };
+                        union = Some(match union {
+                            None => b,
+                            Some(u) => FaceBox {
+                                x: u.x.min(b.x),
+                                y: u.y.min(b.y),
+                                width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
+                                height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
+                            },
+                        });
+                    }
+                    if let Some(u) = union {
+                        candidates.push((
+                            w.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "),
+                            u,
+                        ));
+                    }
                 }
             }
-            let best = candidates
-                .iter()
-                .map(|(text, b)| {
-                    let sim = text_similarity(&normalize_text(text), &target_norm);
-                    let (cx, cy) = b.center();
-                    let dist = ((cx - predicted.0).powi(2) + (cy - predicted.1).powi(2)).sqrt();
-                    // 相似度為主、位置連續性為輔（同文字多處時選近的）
-                    (b, sim, sim - (dist / diag) * 0.05)
-                })
-                .filter(|(_, sim, _)| *sim >= TEXT_SIM_THRESHOLD)
-                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+            let best = pick_text_candidate(&candidates, &target_norm, predicted, diag);
             match best {
-                Some((line, _, _)) => {
+                Some((line, _)) => {
                     // 標註框跟文字行走：偏移與尺寸比沿用初始關係
                     let ratio_w = if base.width > 0.0 {
                         (line.width / base.width).clamp(0.5, 2.0)
@@ -1389,6 +1416,31 @@ mod tests {
         assert!(text_similarity("screencuta", "screencutb") > 0.85);
         assert!(text_similarity("abc", "xyz") < 0.2);
         assert_eq!(text_similarity("", "abc"), 0.0);
+        // 包含關係高分但低於完全相同
+        let contain = text_similarity("hello", "helloworld");
+        assert!(contain > 0.8 && contain < 1.0, "contain={contain}");
+    }
+
+    #[test]
+    fn pick_text_candidate_similarity_beats_distance() {
+        // 近處錯字 vs 遠處正確文字：相似權重為主，選正確文字
+        let cands = vec![
+            ("完全不同".to_string(), bx(100.0, 100.0)),
+            ("目標文字".to_string(), bx(800.0, 400.0)),
+        ];
+        let (b, sim) = pick_text_candidate(&cands, "目標文字", (125.0, 125.0), 100.0).unwrap();
+        assert_eq!(b.x, 800.0);
+        assert_eq!(sim, 1.0);
+        // 同文字兩處：位置 tie-break 選近的
+        let cands2 = vec![
+            ("目標文字".to_string(), bx(800.0, 400.0)),
+            ("目標文字".to_string(), bx(120.0, 110.0)),
+        ];
+        let (b2, _) = pick_text_candidate(&cands2, "目標文字", (125.0, 125.0), 100.0).unwrap();
+        assert_eq!(b2.x, 120.0);
+        // 全部低於門檻回 None（跟丟）
+        let cands3 = vec![("毫不相干".to_string(), bx(100.0, 100.0))];
+        assert!(pick_text_candidate(&cands3, "目標文字", (125.0, 125.0), 100.0).is_none());
     }
 
     #[test]

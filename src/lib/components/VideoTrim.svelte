@@ -29,7 +29,7 @@
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
     Flashlight, Captions, Grid2x2, Droplets, Eye, ScanFace, ScanText, BoxSelect,
-    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X,
+    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X, Maximize,
   } from "@lucide/svelte";
 
   let {
@@ -100,6 +100,13 @@
   // 時間軸縮放：內層寬度 = zoom×可視寬，水平捲動；縮圖/波形/標註軌同座標
   let tlZoom = $state(1);
   let tlScrollEl = $state<HTMLDivElement | undefined>(undefined);
+  // 影片區縮放/平移：stage（影片+標註層）一起 transform，標註座標不變
+  let viewZoom = $state(1);
+  let viewPan = $state({ x: 0, y: 0 });
+  let videoWrapEl = $state<HTMLDivElement | undefined>(undefined);
+  let panDrag: { startX: number; startY: number; panX: number; panY: number } | null = null;
+  let spaceHeld = false;
+  let spacePanned = false;
   const selectedAnn = $derived(anns.find((a) => a.id === selectedAnnId) ?? null);
   const canFollow = $derived(
     !!selectedAnn && ["mosaic", "blur", "spotlight", "rect"].includes(selectedAnn.kind),
@@ -123,6 +130,68 @@
   const annLaneCount = $derived(
     anns.length ? Math.max(...annLanes.values()) + 1 : 0,
   );
+  function clampPan() {
+    if (viewZoom <= 1) { viewPan = { x: 0, y: 0 }; return; }
+    const w = videoBoxW || 1, h = videoBoxH || 1;
+    viewPan = {
+      x: clamp(viewPan.x, w - w * viewZoom - 80, 80),
+      y: clamp(viewPan.y, h - h * viewZoom - 80, 80),
+    };
+  }
+  function setViewZoom(next: number, cx?: number, cy?: number) {
+    const z = clamp(next, 1, 8);
+    if (cx !== undefined && cy !== undefined && viewZoom > 0) {
+      viewPan = {
+        x: cx - ((cx - viewPan.x) * z) / viewZoom,
+        y: cy - ((cy - viewPan.y) * z) / viewZoom,
+      };
+    }
+    viewZoom = z;
+    clampPan();
+  }
+  function resetView() { viewZoom = 1; viewPan = { x: 0, y: 0 }; }
+  function onVideoWheel(e: WheelEvent) {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const rect = videoWrapEl?.getBoundingClientRect();
+    if (!rect) return;
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    setViewZoom(viewZoom * factor, e.clientX - rect.left, e.clientY - rect.top);
+  }
+  function onVideoPointerDownCapture(e: PointerEvent) {
+    // 平移：中鍵 / Alt+左鍵 / 空白鍵+左鍵（不與畫標註、拖標註衝突）
+    if (!(e.button === 1 || (e.button === 0 && (e.altKey || spaceHeld || (trimMode === "preview" && viewZoom > 1))))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    panDrag = { startX: e.clientX, startY: e.clientY, panX: viewPan.x, panY: viewPan.y };
+    if (spaceHeld) spacePanned = true;
+    // window 監聽：拖過屬性浮窗等覆蓋區也不斷（pointer capture 不可靠）
+    window.addEventListener("pointermove", onVideoPointerMove);
+    window.addEventListener("pointerup", onVideoPointerUp, { once: true });
+  }
+  function onVideoPointerMove(e: PointerEvent) {
+    if (!panDrag) return;
+    viewPan = {
+      x: panDrag.panX + (e.clientX - panDrag.startX),
+      y: panDrag.panY + (e.clientY - panDrag.startY),
+    };
+    clampPan();
+  }
+  function onVideoPointerUp(e: PointerEvent) {
+    if (panDrag && trimMode === "preview" && viewZoom > 1 && e.button === 0 && !spaceHeld && !e.altKey) {
+      const moved = Math.hypot(e.clientX - panDrag.startX, e.clientY - panDrag.startY);
+      if (moved <= 6) togglePlay();
+    }
+    panDrag = null;
+    window.removeEventListener("pointermove", onVideoPointerMove);
+  }
+  function onVideoDblClickCapture(e: MouseEvent) {
+    if (viewZoom <= 1) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resetView();
+  }
+
   // 影片內容矩形（letterbox 內實際畫面，標註層對齊用）
   const contentRect = $derived.by(() => {
     if (!info || info.width <= 0 || videoBoxW <= 0 || videoBoxH <= 0) return null;
@@ -243,6 +312,7 @@
     // 文字跟隨入口只在有平台 OCR 時出現（Linux 完全隱藏）
     api.ocrCapability().then((c) => (ocrSupported = c.supported)).catch(() => {});
     window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
     // 右鍵選單：點選單外/Esc 關閉
     const onWinPointerDown = (e: PointerEvent) => {
       if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
@@ -314,6 +384,7 @@
     }
     return () => {
       window.removeEventListener("keydown", onKey);
+    window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("pointerdown", onWinPointerDown, true);
       window.removeEventListener("keydown", onWinKeyDown);
       void unlistenProgress.then((u) => u());
@@ -815,7 +886,11 @@
     if ((e.ctrlKey || e.metaKey) && key.toLowerCase() === "z") {
       e.preventDefault();
       undo();
-    } else if (key === " " || key.toLowerCase() === "k") {
+    } else if (key === " ") {
+      // 空白鍵：按住+拖曳平移影片；放開且沒平移才播放/暫停
+      e.preventDefault();
+      if (!e.repeat) { spaceHeld = true; spacePanned = false; }
+    } else if (key.toLowerCase() === "k") {
       e.preventDefault();
       togglePlay();
     } else if (key.toLowerCase() === "j" && e.shiftKey) {
@@ -862,6 +937,13 @@
     } else if (key === "End") {
       seek(segments[segments.length - 1]?.end ?? duration);
     }
+  }
+
+  function onKeyUp(e: KeyboardEvent) {
+    if (e.key !== " " || !spaceHeld) return;
+    spaceHeld = false;
+    if (!spacePanned && active && videoPath) togglePlay();
+    spacePanned = false;
   }
 
   // 時間軸拖曳：播放頭 scrub / 雙把手選區
@@ -1281,7 +1363,13 @@
         </div>
         {/if}
       {/if}
-      <div class="video-wrap">
+      <div class="video-wrap" bind:this={videoWrapEl}
+        onwheel={onVideoWheel}
+        onpointerdowncapture={onVideoPointerDownCapture}
+        ondblclickcapture={onVideoDblClickCapture}
+        role="presentation"
+      >
+      <div class="video-stage" style="transform: translate({viewPan.x}px, {viewPan.y}px) scale({viewZoom})">
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <video
         bind:this={videoEl}
@@ -1355,6 +1443,16 @@
           />
         </div>
       {/if}
+      </div>
+      <div class="view-zoom-bar" role="group" aria-label={$t.trim.videoZoom}>
+        <button class="small" onclick={() => setViewZoom(viewZoom / 1.25)} disabled={viewZoom <= 1}
+          title={$t.trim.videoZoomHint} aria-label="{$t.trim.videoZoom} -"><ZoomOut size={14} /></button>
+        <span class="small time">{Math.round(viewZoom * 100)}%</span>
+        <button class="small" onclick={() => setViewZoom(viewZoom * 1.25)} disabled={viewZoom >= 8}
+          title={$t.trim.videoZoomHint} aria-label="{$t.trim.videoZoom} +"><ZoomIn size={14} /></button>
+        <button class="small" onclick={resetView} disabled={viewZoom <= 1}
+          title={$t.trim.videoZoomFit} aria-label={$t.trim.videoZoomFit}><Maximize size={14} /></button>
+      </div>
       </div>
 
       </div>
@@ -1827,7 +1925,14 @@
 
   .stage-row { display: flex; gap: 12px; align-items: stretch; position: relative; --rail-w: 168px; }
   .stage-row.rail-collapsed { --rail-w: 54px; }
-  .video-wrap { position: relative; flex: 1; min-width: 0; }
+  .video-wrap { position: relative; flex: 1; min-width: 0; overflow: hidden; border-radius: var(--radius); }
+  .video-stage { transform-origin: 0 0; }
+  .view-zoom-bar {
+    position: absolute; top: 8px; right: 8px; z-index: 5;
+    display: flex; align-items: center; gap: 4px;
+    background: rgba(0,0,0,0.55); border-radius: 8px; padding: 3px 6px;
+  }
+  .view-zoom-bar .time { color: #fff; min-width: 40px; text-align: center; }
   /* 左側標註工具列（緊湊）：工具 2 欄格狀圖示+小標籤，折疊成圖示窄條 */
   .ann-rail {
     width: 168px; flex: none; display: flex; flex-direction: column; gap: 6px;
