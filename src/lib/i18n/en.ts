@@ -259,6 +259,8 @@ export const en: Messages = {
     annAutoFollowRunning: "Analyzing {done}/{total}",
     annAutoFollowCancel: "Cancel",
     annAutoFollowDone: "Follow done, {coverage}% covered, {lost} lost segment(s)",
+    annCorrected: "Manually corrected {from}s–{to}s (overrides auto track)",
+    annClipHint: "Drag to clip annotation start/end",
     annAutoFollowNone: "No face detected: make sure the box frames a face visible in the interval",
     annAutoFollowRefollow: "Re-follow from here",
     annLostHint: "Red segments are lost (held at last position); click to jump, fix position, then re-follow",

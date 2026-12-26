@@ -257,6 +257,8 @@ export const zhTW = {
     annAutoFollowRunning: "跟隨分析中 {done}/{total}",
     annAutoFollowCancel: "取消",
     annAutoFollowDone: "跟隨完成，覆蓋 {coverage}%，{lost} 段跟丟",
+    annCorrected: "已手動修正 {from}s–{to}s 位置（覆蓋自動軌道）",
+    annClipHint: "拖曳調整標註出現/消失時間（clip）",
     annAutoFollowNone: "沒有偵測到人臉：確認框住的是人臉、區間內臉有出現",
     annAutoFollowRefollow: "從此處重新跟隨",
     annLostHint: "紅色段跟丟（停在最後位置防露臉），點紅段跳過去拖正後可重新跟隨",

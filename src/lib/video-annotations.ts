@@ -153,6 +153,46 @@ export function upsertKeyframe(
   return { ...ann, keyframes: kfs.sort((a, b) => a.t - b.t) };
 }
 
+/**
+ * Clip 標註區間（拖標註軌邊緣/改出現消失時間）：區間外關鍵幀移除，
+ * 新邊界以原軌道插值幾何補一幀，clip 後位置不跳。
+ */
+export function clipAnnInterval(
+  ann: VideoAnnotation,
+  start: number,
+  end: number,
+  duration: number,
+): VideoAnnotation {
+  const s = clamp(start, 0, Math.max(0, duration - MIN_ANN_SECS));
+  const e = clamp(end, s + MIN_ANN_SECS, Math.max(s + MIN_ANN_SECS, duration));
+  const inside = sortedKfs(ann).filter((k) => k.t > s + 0.02 && k.t < e - 0.02);
+  const keyframes = [
+    { t: s, ...geometryAt(ann, s) },
+    ...inside,
+    ...(e - s > 0.04 ? [{ t: e, ...geometryAt(ann, e) }] : []),
+  ];
+  // 靜態標註（單幀）clip 後仍只留起點一幀，避免誤判有 motion
+  const dedup = ann.keyframes.length <= 1 ? [keyframes[0]] : keyframes;
+  return { ...ann, start: s, end: e, keyframes: dedup };
+}
+
+/** 從跟丟紅段扣除已手動修正的區間，回傳剩餘紅段。 */
+export function subtractRanges(
+  ranges: readonly { start: number; end: number }[],
+  from: number,
+  to: number,
+): { start: number; end: number }[] {
+  const lo = Math.min(from, to);
+  const hi = Math.max(from, to);
+  const out: { start: number; end: number }[] = [];
+  for (const r of ranges) {
+    if (hi <= r.start || lo >= r.end) { out.push({ ...r }); continue; }
+    if (lo > r.start) out.push({ start: r.start, end: lo });
+    if (hi < r.end) out.push({ start: hi, end: r.end });
+  }
+  return out.filter((r) => r.end - r.start > 0.02);
+}
+
 /** 刪除關鍵幀（至少保留一個，刪到剩一個回原物件）。 */
 export function deleteKeyframe(ann: VideoAnnotation, t: number): VideoAnnotation {
   if (ann.keyframes.length <= 1) return ann;

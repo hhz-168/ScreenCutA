@@ -6,6 +6,7 @@
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
     copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
+    clipAnnInterval, subtractRanges,
     MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
   } from "$lib/video-annotations";
   import {
@@ -370,7 +371,7 @@
     }
     if (checkpoint) pushUndo();
     // 拖曳在新時間打關鍵幀時即時回饋，讓使用者確認第二幀真的打上了
-    const added = keyframeAdded(anns, next);
+    const added = playing ? null : keyframeAdded(anns, next);
     anns = next;
     if (added) {
       onToast(fmt($t.trim.annKeyframeAdded, {
@@ -401,10 +402,13 @@
         start: s.toFixed(1), end: e.toFixed(1),
       }), true);
     }
-    const keyframes = ann.keyframes.map((k) =>
-      Math.abs(k.t - ann.start) < 0.02 ? { ...k, t: s } : { ...k, t: clamp(k.t, s, e) },
-    );
-    updateAnn({ ...ann, start: s, end: e, keyframes });
+    updateAnn(clipAnnInterval(ann, s, e, duration));
+    if (lostRanges[ann.id]?.length) {
+      lostRanges = { ...lostRanges, [ann.id]: subtractRanges(
+        lostRanges[ann.id].map((r) => ({
+          start: clamp(r.start, s, e), end: clamp(r.end, s, e),
+        })), -1, -0.5) };
+    }
   }
 
   /** 出現/消失秒數輸入：打字即時生效，離開欄位時夾值提示。 */
@@ -626,16 +630,18 @@
   }
 
 
-  // 標註軌色塊：拖移改出現時間、拖邊改長度、點選跳播放頭
+  // 標註軌色塊：拖身移區間、拖邊 clip 長度、點選（未拖）跳播放頭
+  let annDragTip = $state<{ x: number; y: number; text: string } | null>(null);
   function onAnnBlockDown(e: PointerEvent, ann: VideoAnnotation) {
     const el = e.currentTarget as HTMLElement;
     const track = el.parentElement as HTMLElement;
     const rect = el.getBoundingClientRect();
-    const edge = e.clientX - rect.left < 8 ? "start"
-      : rect.right - e.clientX < 8 ? "end" : "move";
+    const edgeAttr = (e.target as HTMLElement).closest<HTMLElement>("[data-edge]")?.dataset.edge;
+    const edge = edgeAttr === "start" || edgeAttr === "end" ? edgeAttr
+      : e.clientX - rect.left < 12 ? "start"
+      : rect.right - e.clientX < 12 ? "end" : "move";
     selectedAnnId = ann.id;
     selectedKf = null;
-    seek(ann.start);
     pushUndo();
     const startX = e.clientX;
     const orig = { start: ann.start, end: ann.end };
@@ -657,10 +663,20 @@
       } else {
         setAnnInterval(cur, orig.start, orig.end + dt);
       }
+      const now = anns.find((a) => a.id === ann.id);
+      if (now) {
+        annDragTip = {
+          x: ev.clientX, y: ev.clientY,
+          text: `${now.start.toFixed(1)}s – ${now.end.toFixed(1)}s（${(now.end - now.start).toFixed(1)}s）`,
+        };
+      }
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      annDragTip = null;
+      // 沒拖動 = 點選：跳到區間起點（拖邊 clip 不跳，播放頭不被搶）
+      if (Math.abs(ev.clientX - startX) < 3) seek(ann.start);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -938,6 +954,16 @@
             onChange={onAnnsChange}
             onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
             onTrackDrag={(geom) => { trackGeom = geom; }}
+            onCorrectDrag={(span) => {
+              if (lostRanges[span.annId]?.length) {
+                lostRanges = { ...lostRanges,
+                  [span.annId]: subtractRanges(lostRanges[span.annId], span.from, span.to) };
+              }
+              onToast(fmt($t.trim.annCorrected, {
+                from: Math.min(span.from, span.to).toFixed(1),
+                to: Math.max(span.from, span.to).toFixed(1),
+              }));
+            }}
             onEmptyDoubleClick={togglePlay}
             onToolDone={(shift) => { if (!shift) annTool = "select"; }}
           />
@@ -1144,6 +1170,8 @@
               aria-label="{ann.kind} {fmtTime(ann.start)}-{fmtTime(ann.end)}"
               onpointerdown={(e) => onAnnBlockDown(e, ann)}
             >
+              <span class="ann-edge left" data-edge="start" title={$t.trim.annClipHint}></span>
+              <span class="ann-edge right" data-edge="end" title={$t.trim.annClipHint}></span>
               <span class="ann-block-label">{ann.kind === "text" || ann.kind === "subtitle" ? ann.text || ann.kind : ann.kind}</span>
               {#each lostRanges[ann.id] ?? [] as lost (lost.start)}
                 <span
@@ -1179,6 +1207,10 @@
           {/each}
           <div class="playhead" style="left:{pct(current)}%"></div>
         </div>
+      {/if}
+
+      {#if annDragTip}
+        <div class="ann-drag-tip" style="left:{annDragTip.x + 12}px;top:{annDragTip.y - 28}px">{annDragTip.text}</div>
       {/if}
 
       <!-- 播放控制 -->
@@ -1438,6 +1470,27 @@
     font-size: 10px; color: #fff; padding: 0 6px; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; pointer-events: none;
     text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  }
+  .ann-edge {
+    position: absolute; top: 0; bottom: 0; width: 14px; z-index: 3;
+    cursor: ew-resize; touch-action: none;
+  }
+  .ann-edge.left { left: 0; border-radius: 4px 0 0 4px; }
+  .ann-edge.right { right: 0; border-radius: 0 4px 4px 0; }
+  .ann-edge::after {
+    content: ""; position: absolute; top: 4px; bottom: 4px; width: 3px;
+    border-radius: 2px; background: rgba(255,255,255,0.9);
+    box-shadow: 0 0 2px rgba(0,0,0,0.6);
+  }
+  .ann-edge.left::after { left: 3px; }
+  .ann-edge.right::after { right: 3px; }
+  .ann-block:hover .ann-edge, .ann-block.selected .ann-edge {
+    background: rgba(0,0,0,0.25);
+  }
+  .ann-drag-tip {
+    position: fixed; z-index: 50; pointer-events: none;
+    background: rgba(0,0,0,0.85); color: #fff; font-size: 12px;
+    padding: 3px 8px; border-radius: 4px; font-variant-numeric: tabular-nums;
   }
   .kf-hint { color: var(--accent); font-weight: 600; }
   .lost-hint { color: #dc2626; font-weight: 600; }

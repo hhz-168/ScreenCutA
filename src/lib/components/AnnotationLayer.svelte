@@ -28,6 +28,7 @@
     onChange,
     onSelect,
     onTrackDrag,
+    onCorrectDrag,
     onEmptyDoubleClick,
     onToolDone,
   }: {
@@ -50,6 +51,8 @@
     onSelect: (id: string | null) => void;
     /** 錄軌拖移中：即時幾何（父層依播放時間取樣）；null = 放開 */
     onTrackDrag?: (geom: Bounds | null) => void;
+    /** 播放中手動拖曳修正結束：修正區間（父層更新跟丟紅段/回饋） */
+    onCorrectDrag?: (span: { annId: string; from: number; to: number }) => void;
     /** 空白處雙擊（覆蓋影片點擊播放的替代入口） */
     onEmptyDoubleClick?: () => void;
     /** 新增標註完成（父層切回選取工具；shift=true 連續畫不切） */
@@ -140,8 +143,8 @@
 
   type Drag =
     | { mode: "draw"; ann: VideoAnnotation; startX: number; startY: number; shift: boolean }
-    | { mode: "move"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds; checkpointed: boolean }
-    | { mode: "resize"; ann: VideoAnnotation; corner: string; orig: Bounds; checkpointed: boolean }
+    | { mode: "move"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds; checkpointed: boolean; playing: boolean; fromT: number; lastT: number; lastGeom: Bounds | null }
+    | { mode: "resize"; ann: VideoAnnotation; corner: string; orig: Bounds; checkpointed: boolean; playing: boolean; fromT: number; lastT: number; lastGeom: Bounds | null }
     | { mode: "track"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds };
   let drag: Drag | null = null;
 
@@ -234,26 +237,38 @@
       return;
     }
 
-    // select 工具：開始拖曳移動/縮放先暫停，關鍵幀打在固定時間
-    // （播放中拖曳會沿途爆一串關鍵幀；跟隨移動請用錄製軌道）
+    // select 工具拖曳：暫停時打固定時間關鍵幀；播放中（尤其 0.1x）邊播邊修——
+    // 不暫停，拖曳取樣打幀覆蓋自動跟隨軌道（跟丟段手動修正）。
+    const playingNow = !!videoEl && !videoEl.paused;
+    const nowT = videoEl?.currentTime ?? current;
     if (handle && selectedId) {
       const ann = annotations.find((a) => a.id === selectedId);
       if (ann) {
-        videoEl?.pause();
-        drag = { mode: "resize", ann, corner: handle, orig: geometryAt(ann, current), checkpointed: false };
+        drag = { mode: "resize", ann, corner: handle, orig: geometryAt(ann, nowT), checkpointed: false, playing: playingNow, fromT: nowT, lastT: -1, lastGeom: null };
         return;
       }
     }
     if (hitId) {
       const ann = annotations.find((a) => a.id === hitId);
       if (ann) {
-        videoEl?.pause();
         onSelect(ann.id);
-        drag = { mode: "move", ann, startX: p.x, startY: p.y, orig: geometryAt(ann, current), checkpointed: false };
+        drag = { mode: "move", ann, startX: p.x, startY: p.y, orig: geometryAt(ann, nowT), checkpointed: false, playing: playingNow, fromT: nowT, lastT: -1, lastGeom: null };
         return;
       }
     }
     onSelect(null);
+  }
+
+  /** 播放中拖曳修正：標註跟手（liveGeom），依影片時間取樣打幀覆蓋軌道。 */
+  function applyPlayingGeom(ann: VideoAnnotation, geom: Bounds) {
+    if (!drag || (drag.mode !== "move" && drag.mode !== "resize")) return;
+    drag.lastGeom = geom;
+    liveGeom = { id: ann.id, geom };
+    const t = videoEl?.currentTime ?? current;
+    if (Math.abs(t - drag.lastT) >= 0.04) {
+      drag.lastT = t;
+      replace(upsertKeyframe(ann, t, geom));
+    }
   }
 
   function onPointerMove(e: PointerEvent) {
@@ -297,7 +312,8 @@
         x: drag.orig.x + (p.x - drag.startX),
         y: drag.orig.y + (p.y - drag.startY),
       };
-      replace(applyGeom(ann, geom));
+      if (drag.playing) applyPlayingGeom(ann, geom);
+      else replace(applyGeom(ann, geom));
     } else if (drag.mode === "resize") {
       if (!drag.checkpointed) {
         onChange(annotations, true);
@@ -321,7 +337,8 @@
             height: (o.height >= 0 ? 1 : -1) * (ny2 - ny1),
           }
         : { x: nx1, y: ny1, width: nx2 - nx1, height: ny2 - ny1 };
-      replace(applyGeom(ann, geom));
+      if (drag.playing) applyPlayingGeom(ann, geom);
+      else replace(applyGeom(ann, geom));
     } else if (drag.mode === "track") {
       const geom = {
         ...drag.orig,
@@ -348,6 +365,13 @@
     if (drag.mode === "track") {
       liveGeom = null;
       onTrackDrag?.(null);
+    }
+    if ((drag.mode === "move" || drag.mode === "resize") && drag.playing && drag.lastGeom) {
+      const ann = annotations.find((a) => a.id === drag!.ann.id) ?? drag.ann;
+      const t = videoEl?.currentTime ?? current;
+      replace(upsertKeyframe(ann, t, drag.lastGeom));
+      liveGeom = null;
+      onCorrectDrag?.({ annId: ann.id, from: drag.fromT, to: t });
     }
     drag = null;
   }

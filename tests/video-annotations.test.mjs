@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
   annAlphaAt, annDisplayAlpha, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
-  buildVideoAnnSvg, keyframeAdded,
+  buildVideoAnnSvg, keyframeAdded, clipAnnInterval, subtractRanges,
 } from "../src/lib/video-annotations.ts";
 
 const seg = (start, end) => ({ id: `s${start}`, start, end, overlays: [] });
@@ -183,4 +183,33 @@ test("keyframeAdded：既有標註打新幀才回報，新建不誤報", () => {
   assert.equal(keyframeAdded([b], [c]), null);
   // 兩幀之間插值滑動（Ken 流程：1s 起點、3s 新位置、2s 在中間）
   assert.equal(geometryAt(b, 2).x, 200);
+});
+
+test("clipAnnInterval：拖邊 clip 區間，邊界補插值幀、區間外幀移除、靜態不增幀", () => {
+  let a = { ...makeVideoAnn("mosaic", 0, 20, { x: 0, y: 0, width: 100, height: 100 }), end: 10 };
+  a = upsertKeyframe(a, 10, { x: 1000, y: 0, width: 100, height: 100 });
+  const c = clipAnnInterval(a, 2, 6, 20);
+  assert.equal(c.start, 2);
+  assert.equal(c.end, 6);
+  assert.equal(geometryAt(c, 2).x, 200);
+  assert.equal(geometryAt(c, 6).x, 600);
+  assert.ok(c.keyframes.every((k) => k.t >= 2 && k.t <= 6));
+  // 連續 clip 不爆幀
+  const c2 = clipAnnInterval(c, 3, 5, 20);
+  assert.ok(c2.keyframes.length <= 4);
+  assert.equal(geometryAt(c2, 4).x, 400);
+  // 超出影片夾住、最小長度
+  const c3 = clipAnnInterval(a, -5, 99, 20);
+  assert.equal(c3.start, 0);
+  assert.equal(c3.end, 20);
+  const st = clipAnnInterval(makeVideoAnn("rect", 2, 20), 3, 4, 20);
+  assert.equal(st.keyframes.length, 1);
+  assert.equal(hasMotion(st), false);
+});
+
+test("subtractRanges：手動修正區間從跟丟紅段扣除", () => {
+  assert.deepEqual(subtractRanges([{ start: 2, end: 8 }], 4, 6),
+    [{ start: 2, end: 4 }, { start: 6, end: 8 }]);
+  assert.deepEqual(subtractRanges([{ start: 2, end: 8 }], 1, 9), []);
+  assert.deepEqual(subtractRanges([{ start: 2, end: 8 }], 9, 10), [{ start: 2, end: 8 }]);
 });
