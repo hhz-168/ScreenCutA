@@ -51,3 +51,22 @@ test("video project: 損壞/格式不符 throw，壞項淨化夾值", () => {
   assert.equal(back.export.gifWidth, 1920);
   assert.equal(back.playhead, 33);
 });
+
+test("video project: followKind/followPattern 記在標註、舊檔相容、壞值淨化", () => {
+  const mk = (extra) => JSON.stringify({
+    format: "screencuta-video-project", version: 1, duration: 33,
+    segments: [{ start: 0, end: 33 }],
+    annotations: [{ id: "a1", kind: "blur", start: 1, end: 9, keyframes: [], ...extra }],
+    lostRanges: {}, export: {}, playhead: 0,
+  });
+  const back = parseVideoProject(mk({ followKind: "text", followPattern: "目標*", followAll: true }), 33);
+  assert.equal(back.annotations[0].followKind, "text");
+  assert.equal(back.annotations[0].followPattern, "目標*");
+  assert.equal(back.annotations[0].followAll, true);
+  const old = parseVideoProject(mk({}), 33);
+  assert.equal(old.annotations[0].followKind, undefined);
+  const bad = parseVideoProject(mk({ followKind: "nope", followPattern: 42, followAll: "yes" }), 33);
+  assert.equal(bad.annotations[0].followKind, undefined);
+  assert.equal(bad.annotations[0].followPattern, undefined);
+  assert.equal(bad.annotations[0].followAll, undefined);
+});

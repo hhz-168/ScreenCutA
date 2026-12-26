@@ -14,6 +14,9 @@ export type VideoAnnKind =
   | "rect" | "arrow" | "text" | "step" | "pen"
   | "spotlight" | "subtitle" | "mosaic" | "blur";
 
+/** 跟隨種類（記在每個標註自己身上，不是全域上次）。 */
+export type FollowKind = "face" | "text" | "object";
+
 export interface AnnKeyframe {
   /** 影片絕對時間（秒） */
   t: number;
@@ -42,6 +45,12 @@ export interface VideoAnnotation {
   /** step 號碼 */
   value: number;
   keyframes: AnnKeyframe[];
+  /** 此標註用的跟隨種類（選取時按鈕 selected 顯示這個；舊專案無此欄位時推斷上次種類） */
+  followKind?: FollowKind;
+  /** 文字跟隨確認過的文字/萬用 pattern（缺口重新跟隨沿用，不再跳確認框） */
+  followPattern?: string;
+  /** 文字跟隨全畫面開關（缺口重新跟隨沿用） */
+  followAll?: boolean;
 }
 
 export const DEFAULT_ANN_SECS = 3;

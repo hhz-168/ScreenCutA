@@ -76,6 +76,13 @@ function sanitizeAnn(raw: unknown, duration: number): VideoAnnotation | null {
     text: typeof r.text === "string" ? r.text.slice(0, 2000) : "",
     fontSize: clamp(num(r.fontSize, 48), 8, 400),
     value: Math.round(clamp(num(r.value, 1), 0, 9999)),
+    ...(r.followKind === "face" || r.followKind === "text" || r.followKind === "object"
+      ? { followKind: r.followKind }
+      : {}),
+    ...(typeof r.followPattern === "string" && r.followPattern
+      ? { followPattern: r.followPattern.slice(0, 500) }
+      : {}),
+    ...(r.followAll === true ? { followAll: true } : {}),
     keyframes,
   };
 }

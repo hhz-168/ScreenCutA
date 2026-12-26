@@ -118,6 +118,11 @@
   const canFollow = $derived(
     !!selectedAnn && ["mosaic", "blur", "spotlight", "rect"].includes(selectedAnn.kind),
   );
+  // 跟隨種類記在每個標註自己身上：選哪個標註，selected 就顯示它用的種類；
+  // 沒跟隨過的新標註（或舊專案無欄位）才用上次種類當預設。
+  const selectedFollowKind = $derived(selectedAnn?.followKind ?? lastFollowKind);
+  // 點軌道跟丟缺口浮出的「從缺口重新跟隨」入口
+  let gapPrompt = $state<{ annId: string; start: number; end: number; x: number; y: number } | null>(null);
 
   // 出現/消失輸入即時生效，編輯中的文字不被格式化覆寫
   let intervalEdit = $state<{ id: string; field: "start" | "end"; text: string } | null>(null);
@@ -812,11 +817,14 @@
     kind: "face" | "text" | "object",
     fromCurrent = false,
     textOpts?: { pattern: string; all: boolean },
+    fromTime?: number,
   ) {
     const ann = selectedAnn;
     if (!ann || !videoPath || followProgress || textProbing) return;
     const { geometryAt } = await import("$lib/video-annotations");
-    const from = fromCurrent ? Math.max(ann.start, Math.min(current, ann.end - 0.1)) : ann.start;
+    const from = fromTime !== undefined
+      ? Math.max(ann.start, Math.min(fromTime, ann.end - 0.1))
+      : fromCurrent ? Math.max(ann.start, Math.min(current, ann.end - 0.1)) : ann.start;
     const initial = geometryAt(ann, from);
     videoEl?.pause();
     lastFollowKind = kind;
@@ -837,6 +845,14 @@
       }
       return;
     }
+    // 種類記在這個標註身上（文字連確認過的 pattern/全畫面一起記，缺口重跟沿用）
+    anns = anns.map((a) => a.id === ann.id ? {
+      ...a,
+      followKind: kind,
+      ...(kind === "text" && textOpts
+        ? { followPattern: textOpts.pattern, followAll: textOpts.all }
+        : {}),
+    } : a);
     followProgress = { done: 0, total: 1 };
     try {
       const result = kind === "face"
@@ -898,6 +914,25 @@
       onToast(String(e), true);
     } finally {
       followProgress = null;
+    }
+  }
+
+  /** 從跟丟缺口重新跟隨：用該標註自己的種類從缺口起點重跑補軌道。 */
+  function refollowGap() {
+    const gp = gapPrompt;
+    gapPrompt = null;
+    if (!gp) return;
+    const ann = anns.find((a) => a.id === gp.annId);
+    if (!ann) return;
+    selectedAnnId = ann.id;
+    selectedKf = null;
+    seek(gp.start);
+    const kind = ann.followKind ?? lastFollowKind;
+    if (kind === "text" && ann.followPattern) {
+      // 沿用確認過的文字/萬用，不再跳確認框
+      void startFollow("text", true, { pattern: ann.followPattern, all: ann.followAll ?? false }, gp.start);
+    } else {
+      void startFollow(kind, true, undefined, gp.start);
     }
   }
 
@@ -995,8 +1030,39 @@
     spacePanned = false;
   }
 
-  // 時間軸拖曳：播放頭 scrub / 雙把手選區
+  // 時間軸拖曳：播放頭 scrub / 雙把手選區。
+  // scrub 時影片畫面同步跟手：播放先暫停（避免 playLoop 搶 current），
+  // current 立即更新（播放頭/標註同步），video seek 以 rAF 節流跟上，放開恢復播放。
   let dragMode: "scrub" | "in" | "out" | null = null;
+  let scrubWasPlaying = false;
+  let scrubRaf = 0;
+  let scrubPending: number | null = null;
+  function seekScrub(t: number) {
+    const target = clamp(t, 0, duration > 0 ? duration : Number.MAX_SAFE_INTEGER);
+    current = target;
+    scrubPending = target;
+    if (scrubRaf) return;
+    scrubRaf = requestAnimationFrame(() => {
+      scrubRaf = 0;
+      if (scrubPending !== null && videoEl) videoEl.currentTime = scrubPending;
+      scrubPending = null;
+    });
+  }
+  function beginScrub() {
+    scrubWasPlaying = !!videoEl && !videoEl.paused;
+    if (scrubWasPlaying) videoEl?.pause();
+    gapPrompt = null;
+  }
+  function endScrub() {
+    if (scrubRaf) cancelAnimationFrame(scrubRaf);
+    scrubRaf = 0;
+    scrubPending = null;
+    if (videoEl) videoEl.currentTime = current;
+    if (scrubWasPlaying) {
+      scrubWasPlaying = false;
+      videoEl?.play().then(() => playLoop()).catch(() => {});
+    }
+  }
   function timeFromEvent(e: PointerEvent, el: HTMLElement): number {
     const rect = el.getBoundingClientRect();
     const ratio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0;
@@ -1008,6 +1074,7 @@
     const handle = (e.target as HTMLElement).closest<HTMLElement>("[data-handle]")?.dataset.handle;
     dragMode = handle === "in" || handle === "out" ? handle : "scrub";
     if (dragMode !== "scrub") pushUndo();
+    else beginScrub();
     el.setPointerCapture(e.pointerId);
     onTimelineMove(e);
   }
@@ -1015,7 +1082,7 @@
     if (!dragMode) return;
     const t = timeFromEvent(e, e.currentTarget as HTMLElement);
     if (dragMode === "scrub") {
-      seek(t);
+      seekScrub(t);
       const seg = segmentAt(segments, t);
       if (seg) selectedId = seg.id;
     } else if (dragMode === "in") {
@@ -1025,7 +1092,27 @@
     }
   }
   function onTimelineUp() {
+    if (dragMode === "scrub") endScrub();
     dragMode = null;
+  }
+
+  // 標註軌空白處同樣可 scrub（按住拖移，影片/播放頭/標註同步）
+  function onAnnTrackDown(e: PointerEvent) {
+    if (e.button !== 0 || duration <= 0) return;
+    if ((e.target as HTMLElement).closest(".ann-block")) return;
+    const el = e.currentTarget as HTMLElement;
+    dragMode = "scrub";
+    beginScrub();
+    el.setPointerCapture(e.pointerId);
+    seekScrub(timeFromEvent(e, el));
+    const seg = segmentAt(segments, current);
+    if (seg) selectedId = seg.id;
+  }
+  function onAnnTrackMove(e: PointerEvent) {
+    if (dragMode !== "scrub") return;
+    seekScrub(timeFromEvent(e, e.currentTarget as HTMLElement));
+    const seg = segmentAt(segments, current);
+    if (seg) selectedId = seg.id;
   }
 
 
@@ -1033,6 +1120,8 @@
   let annDragTip = $state<{ x: number; y: number; text: string } | null>(null);
   function onAnnBlockDown(e: PointerEvent, ann: VideoAnnotation) {
     if (e.button !== 0) return; // 右鍵開選單，不拖曳
+    e.stopPropagation();
+    gapPrompt = null;
     const el = e.currentTarget as HTMLElement;
     const track = el.parentElement as HTMLElement;
     const rect = el.getBoundingClientRect();
@@ -1065,6 +1154,8 @@
       }
       const now = anns.find((a) => a.id === ann.id);
       if (now) {
+        // 拖標註色塊時影片同步到該位置（拖身看起點、拖邊看該邊）
+        seekScrub(edge === "end" ? now.end : now.start);
         annDragTip = {
           x: ev.clientX, y: ev.clientY,
           text: `${now.start.toFixed(1)}s – ${now.end.toFixed(1)}s（${(now.end - now.start).toFixed(1)}s）`,
@@ -1075,6 +1166,7 @@
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       annDragTip = null;
+      if (videoEl) videoEl.currentTime = current;
       // 沒拖動 = 點選：跳到區間起點（拖邊 clip 不跳，播放頭不被搶）
       if (Math.abs(ev.clientX - startX) < 3) seek(ann.start);
     };
@@ -1355,28 +1447,27 @@
                 <progress value={followProgress.done} max={Math.max(1, followProgress.total)}></progress>
                 <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annFollowCancel}</button>
               {:else}
-                <button class={["small", lastFollowKind === "face" && "active-toggle"]}
+                <button class={["small", selectedFollowKind === "face" && "active-toggle"]}
                   onclick={() => startFollow("face", false)}
-                  aria-pressed={lastFollowKind === "face"}
+                  aria-pressed={selectedFollowKind === "face"}
                   title={$t.trim.annFaceFollowHint} aria-label={$t.trim.annFaceFollow}>
                   <ScanFace size={15} />{$t.trim.annFaceFollow}
                 </button>
                 {#if ocrSupported}
-                  <button class={["small", lastFollowKind === "text" && "active-toggle"]}
+                  <button class={["small", selectedFollowKind === "text" && "active-toggle"]}
                     onclick={() => startFollow("text", false)}
-                    aria-pressed={lastFollowKind === "text"}
+                    aria-pressed={selectedFollowKind === "text"}
                     title={$t.trim.annTextFollowHint} aria-label={$t.trim.annTextFollow}>
                     <ScanText size={15} />{$t.trim.annTextFollow}
                   </button>
                 {/if}
-                <button class={["small", lastFollowKind === "object" && "active-toggle"]}
+                <button class={["small", selectedFollowKind === "object" && "active-toggle"]}
                   onclick={() => startFollow("object", false)}
-                  aria-pressed={lastFollowKind === "object"}
+                  aria-pressed={selectedFollowKind === "object"}
                   title={$t.trim.annObjectFollowHint} aria-label={$t.trim.annObjectFollow}>
                   <BoxSelect size={15} />{$t.trim.annObjectFollow}
                 </button>
                 {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
-                  <button class="small" onclick={() => startFollow(lastFollowKind, true)}>{$t.trim.annFollowRefollow}</button>
                   <span class="lost-hint small" role="status">{$t.trim.annLostHint}</span>
                 {/if}
               {/if}
@@ -1619,7 +1710,12 @@
 
       <!-- 標註軌：色塊拖移時間/拖邊改長度、關鍵幀點（預覽模式隱藏） -->
       {#if anns.length > 0 && trimMode === "edit"}
-        <div class="ann-track" style="height:{annLaneCount * 24 + 4}px">
+        <div class="ann-track" style="height:{annLaneCount * 24 + 4}px"
+          onpointerdown={onAnnTrackDown}
+          onpointermove={onAnnTrackMove}
+          onpointerup={onTimelineUp}
+          onpointercancel={onTimelineUp}
+          role="slider" aria-label={$t.trim.duration} aria-valuemin="0" aria-valuemax={duration} aria-valuenow={current} tabindex="-1">
           {#each anns as ann (ann.id)}
             {@const lane = annLanes.get(ann.id) ?? 0}
             <div
@@ -1645,7 +1741,9 @@
                   onpointerdown={(e) => {
                     e.stopPropagation();
                     selectedAnnId = ann.id;
+                    selectedKf = null;
                     seek(lost.start);
+                    gapPrompt = { annId: ann.id, start: lost.start, end: lost.end, x: e.clientX, y: e.clientY };
                   }}
                 ></span>
               {/each}
@@ -1673,6 +1771,12 @@
       </div>
       </div>
 
+      {#if gapPrompt}
+        <div class="gap-prompt" style="left:{gapPrompt.x}px;top:{gapPrompt.y - 44}px" role="dialog" aria-label={$t.trim.annFollowRefollowGap}>
+          <button class="small primary" onclick={refollowGap}>{$t.trim.annFollowRefollowGap}</button>
+          <button class="small" onclick={() => (gapPrompt = null)} aria-label={$t.trim.annPropsClose}><X size={13} /></button>
+        </div>
+      {/if}
       {#if annDragTip}
         <div class="ann-drag-tip" style="left:{annDragTip.x + 12}px;top:{annDragTip.y - 28}px">{annDragTip.text}</div>
       {/if}
@@ -2097,6 +2201,12 @@
     position: fixed; z-index: 50; pointer-events: none;
     background: rgba(0,0,0,0.85); color: #fff; font-size: 12px;
     padding: 3px 8px; border-radius: 4px; font-variant-numeric: tabular-nums;
+  }
+  .gap-prompt {
+    position: fixed; z-index: 60; transform: translateX(-50%);
+    display: flex; gap: 4px; align-items: center;
+    background: var(--surface, #222); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
   }
   .lost-hint { color: #dc2626; font-weight: 600; }
   .follow-progress { font-variant-numeric: tabular-nums; font-weight: 600; }
