@@ -383,8 +383,8 @@ fn pool_slot(slot: usize) -> Arc<Mutex<Option<OneOcr>>> {
 /// 只解析一次，之後各 slot 的模型載入可平行，v0.14.4 剖面：每份
 /// pipeline 載入約 1 秒，舊版在 INIT 鎖內載入讓多 slot 串行等待）。
 fn engine_dir(app: Option<&AppHandle>) -> Result<PathBuf, String> {
-    let _init = ONEOCR_INIT.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
-    let mut cached = ONEOCR_DIR.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+    let _init = ONEOCR_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cached = ONEOCR_DIR.lock().unwrap_or_else(|e| e.into_inner());
     if cached.is_none() {
         *cached = Some(ensure_cached(app)?);
     }
@@ -397,7 +397,7 @@ fn ensure_slot_loaded(
 ) -> Result<Arc<Mutex<Option<OneOcr>>>, String> {
     let slot_arc = pool_slot(slot);
     {
-        let mut guard = slot_arc.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+        let mut guard = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let dir = engine_dir(app)?;
             // 模型載入在 slot 鎖內、INIT 鎖外：不同 slot 可平行載入，
@@ -425,8 +425,25 @@ fn recognize_oneocr(
     slot: usize,
 ) -> Result<Vec<OcrLine>, String> {
     let slot_arc = ensure_slot_loaded(app, slot)?;
-    let mut guard = slot_arc.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
-    guard.as_mut().unwrap().recognize(img)
+    let mut guard = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = guard
+        .as_mut()
+        .ok_or_else(|| "OCR 引擎未載入".to_string())?;
+    // FFI panic 不毒化 slot：捕捉後丟棄該 pipeline，下次辨識重新載入。
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.recognize(img))) {
+        Ok(r) => r,
+        Err(payload) => {
+            *guard = None;
+            let msg = if let Some(m) = payload.downcast_ref::<&str>() {
+                m.to_string()
+            } else if let Some(m) = payload.downcast_ref::<String>() {
+                m.clone()
+            } else {
+                "未知內部錯誤".to_string()
+            };
+            Err(format!("OneOCR 辨識異常：{msg}"))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

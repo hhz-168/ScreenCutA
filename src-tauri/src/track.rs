@@ -1383,24 +1383,40 @@ fn search_region(
     let y0 = (predicted_center.1 - init.height / 2.0 - pad_y).max(0.0);
     let x1 = (predicted_center.0 + init.width / 2.0 + pad_x).min(fw as f64);
     let y1 = (predicted_center.1 + init.height / 2.0 + pad_y).min(fh as f64);
-    let x = x0 as u32;
-    let y = y0 as u32;
-    let w = ((x1.ceil() as u32).saturating_sub(x)).clamp(1, fw - x.min(fw - 1));
-    let h = ((y1.ceil() as u32).saturating_sub(y)).clamp(1, fh - y.min(fh - 1));
+    // 預測位置可遠在影格外（目標移出畫面）：x/y 必須夾回影格內，
+    // 否則裁切 slice 越界 panic，平行 OCR join 只剩「執行緒異常」。
+    let x = (x0 as u32).min(fw.saturating_sub(1));
+    let y = (y0 as u32).min(fh.saturating_sub(1));
+    let w = ((x1.ceil() as u32).saturating_sub(x)).clamp(1, fw - x);
+    let h = ((y1.ceil() as u32).saturating_sub(y)).clamp(1, fh - y);
     (x, y, w, h)
 }
 
 /// 從 rgb24 影格裁切搜尋區轉 RGBA（只轉裁切區，不轉整幀）。
 fn crop_rgb_rgba(rgb: &[u8], fw: u32, region: (u32, u32, u32, u32)) -> image::RgbaImage {
-    let (x, y, w, h) = region;
+    // 防禦：region 可超出影格（預測移出畫面/初始框在界外）、影格資料
+    // 可截短。全部夾回實際資料範圍，缺像素填黑，絕不 slice panic。
+    let fw = fw.max(1);
+    let fh = ((rgb.len() / 3) as u32 / fw).max(1);
+    let x = region.0.min(fw - 1);
+    let y = region.1.min(fh - 1);
+    let w = region.2.clamp(1, fw - x);
+    let h = region.3.clamp(1, fh - y);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for row in 0..h {
         let start = (((y + row) * fw + x) * 3) as usize;
-        for px in rgb[start..start + (w * 3) as usize].chunks_exact(3) {
-            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        let end = start + (w * 3) as usize;
+        match rgb.get(start..end) {
+            Some(slice) => {
+                for px in slice.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            None => rgba.extend(std::iter::repeat_n([0u8, 0, 0, 255], w as usize).flatten()),
         }
     }
-    image::RgbaImage::from_raw(w, h, rgba).expect("crop rgba size")
+    image::RgbaImage::from_raw(w, h, rgba)
+        .unwrap_or_else(|| image::RgbaImage::new(1, 1))
 }
 
 /// OCR 行 → 候選（每一行 + 連續 2~4 行組合聯集，OCR 拆行/多行目標文字）。
@@ -1474,6 +1490,16 @@ fn associate_text(
     ))
 }
 
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(m) = payload.downcast_ref::<&str>() {
+        m.to_string()
+    } else if let Some(m) = payload.downcast_ref::<String>() {
+        m.clone()
+    } else {
+        "未知內部錯誤".to_string()
+    }
+}
+
 /// 平行 OCR 一批影格（每執行緒一個 OCR pool slot）。
 /// jobs: (batch 內索引, 搜尋區)；回傳每幀影格座標的 OCR 行（None=未辨識）。
 /// 相同幀去重在呼叫端先處理，這裡只跑 jobs 內的幀。
@@ -1504,9 +1530,24 @@ fn ocr_frames_parallel(
                             if CANCEL.load(Ordering::SeqCst) {
                                 return Err("已取消跟隨".to_string());
                             }
-                            let img = crop_rgb_rgba(&frames[idx], fw, region);
-                            let (_, mut lines) =
-                                crate::ocr::recognize_image_slot(app, &img, slot)?;
+                            // 單幀 panic（引擎 FFI/裁切）轉明示錯誤，不讓
+                            // join 只剩「OCR 執行緒異常」且毒化後續跟隨。
+                            let job = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    let img = crop_rgb_rgba(&frames[idx], fw, region);
+                                    crate::ocr::recognize_image_slot(app, &img, slot)
+                                }),
+                            );
+                            let (_, mut lines) = match job {
+                                Ok(r) => r?,
+                                Err(payload) => {
+                                    return Err(format!(
+                                        "OCR 辨識異常（第 {} 幀）：{}",
+                                        idx + 1,
+                                        panic_message(&payload)
+                                    ));
+                                }
+                            };
                             for l in &mut lines {
                                 l.x += region.0 as f64;
                                 l.y += region.1 as f64;
@@ -1521,7 +1562,7 @@ fn ocr_frames_parallel(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("OCR 執行緒異常".to_string())))
+                .map(|h| h.join().unwrap_or_else(|p| Err(format!("OCR 執行緒異常：{}", panic_message(&p)))))
                 .collect()
         });
     let mut all = Vec::with_capacity(jobs.len());
@@ -1818,8 +1859,8 @@ pub fn track_text(
         let pad_y = init.height * 0.2;
         let cx = (init.x - pad_x).max(0.0) as u32;
         let cy = (init.y - pad_y).max(0.0) as u32;
-        let cw = ((init.width + pad_x * 2.0) as u32).min(fw - cx).max(1);
-        let ch = ((init.height + pad_y * 2.0) as u32).min(fh - cy).max(1);
+        let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
+        let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
         let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
         let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
         let ocr_text = lines
@@ -2223,6 +2264,14 @@ mod tests {
         assert_eq!(text_batch_size(3840 * 2160 * 3, 4), 5);
         assert_eq!(text_batch_size(556 * 864 * 3, 4), 8);
         assert_eq!(text_batch_size(2560 * 1440 * 3, 4), 8);
+        // 預測移出影格外：搜尋區與裁切不得 panic（OCR 執行緒異常根因）
+        let init = FaceBox { x: 100.0, y: 100.0, width: 200.0, height: 50.0 };
+        let (x, y, w, h) = search_region((99999.0, 99999.0), init, (500.0, 500.0), 8, 556, 864);
+        assert!(x + w <= 556 && y + h <= 864, "搜尋區超界: {x},{y},{w},{h}");
+        let img = crop_rgb_rgba(&rgb, 4, (999, 999, 50, 50));
+        assert_eq!(img.dimensions(), (1, 1));
+        let img = crop_rgb_rgba(&rgb[..5], 4, (0, 0, 4, 2));
+        assert!(img.width() >= 1 && img.height() >= 1);
     }
 
     #[test]

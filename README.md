@@ -87,3 +87,5 @@ Version is kept in sync across `package.json`, `src-tauri/Cargo.toml` and `src-t
 ## License
 
 MIT — see [LICENSE](LICENSE). Bundled third-party components (Svelte, Lucide, Tauri, xcap) and the ffmpeg situation are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+- v0.15.2: fix text-follow "OCR thread error" (out-of-frame crop panic and engine lock poisoning guards).

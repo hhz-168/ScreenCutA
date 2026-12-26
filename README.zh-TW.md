@@ -86,3 +86,5 @@ cd src-tauri; cargo test
 ## 授權
 
 MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Svelte、Lucide、Tauri、xcap）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+- v0.15.2：修復文字跟隨「OCR 執行緒異常」（搜尋區/裁切超界 panic 與引擎鎖毒化防護）。
