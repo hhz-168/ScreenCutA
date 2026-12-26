@@ -12,7 +12,7 @@
     fmtTime, clamp, makeSegment, keptDuration, segmentAt, nextKeptTime,
     splitSegmentAt, deleteSegment, setSelectionIn, setSelectionOut,
     estimateExportBytes, estimateGifBytes, fmtBytes,
-    GIF_PRESETS, type Segment, type ExportPreset,
+    GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, type Segment, type ExportPreset,
   } from "$lib/util";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -424,6 +424,12 @@
     } else if (key === " " || key.toLowerCase() === "k") {
       e.preventDefault();
       togglePlay();
+    } else if (key.toLowerCase() === "j" && e.shiftKey) {
+      rate = stepPlaybackRate(rate, -1);
+      if (videoEl) videoEl.playbackRate = rate;
+    } else if (key.toLowerCase() === "l" && e.shiftKey) {
+      rate = stepPlaybackRate(rate, 1);
+      if (videoEl) videoEl.playbackRate = rate;
     } else if (key.toLowerCase() === "j") {
       seek(current - 5);
     } else if (key.toLowerCase() === "l") {
@@ -993,7 +999,7 @@
             }}
             aria-label={$t.trim.rate}
           >
-            {#each [0.5, 0.75, 1, 1.25, 1.5, 2] as r (r)}
+            {#each PLAYBACK_RATES as r (r)}
               <option value={r}>{r}x</option>
             {/each}
           </select>

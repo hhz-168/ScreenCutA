@@ -209,7 +209,7 @@ export const en: Messages = {
     loadingTimeline: "Building timeline thumbnails and waveform…",
     splitFailed: "Playhead is not inside a kept segment; move it into a segment to split",
     deleteFailed: "At least one segment must remain",
-    shortcutsHint: "Space/K play-pause · J/L back/forward 5s · ←/→ frame step (Shift 1s) · I/O set in/out · S split · Delete remove segment · Ctrl+Z undo",
+    shortcutsHint: "Space/K play-pause · J/L back/forward 5s · Shift+J/L speed · ←/→ frame step (Shift 1s) · I/O set in/out · S split · Delete remove segment · Ctrl+Z undo",
 
     annTools: "Annotations",
     annSelect: "Select",

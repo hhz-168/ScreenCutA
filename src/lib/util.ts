@@ -370,3 +370,14 @@ export function fmtBytes(bytes: number): string {
   }
   return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
+
+/** 剪輯播放倍速檔位（下限 0.1 倍慢速看細節/打關鍵幀）。 */
+export const PLAYBACK_RATES = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+
+/** 倍速步進一檔（dir +1 快 / -1 慢），到端點停住不循環。 */
+export function stepPlaybackRate(rate: number, dir: 1 | -1): number {
+  const i = PLAYBACK_RATES.findIndex((r) => Math.abs(r - rate) < 1e-9);
+  const cur = i >= 0 ? i : PLAYBACK_RATES.indexOf(1);
+  const next = Math.min(PLAYBACK_RATES.length - 1, Math.max(0, cur + dir));
+  return PLAYBACK_RATES[next];
+}

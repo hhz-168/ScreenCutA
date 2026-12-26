@@ -314,9 +314,9 @@
     }
   }
 
-  const visible = $derived(
-    annotations.filter((a) => annVisibleAt(a, current) || a.id === selectedId),
-  );
+  // 標註只在區間內顯示（播放/暫停/選取皆然，無殘影）；
+  // 找標註靠點標註軌色塊跳播放頭到區間內。
+  const visible = $derived(annotations.filter((a) => annVisibleAt(a, current)));
   const editingAnn = $derived(annotations.find((a) => a.id === editingId) ?? null);
 </script>
 
@@ -337,7 +337,7 @@
     {#each visible as ann (ann.id)}
       {@const g = geomOf(ann)}
       {@const b = boundsOf(ann)}
-      {@const alpha = annVisibleAt(ann, current) ? annAlphaAt(ann, current) : 0.35}
+      {@const alpha = annAlphaAt(ann, current)}
       <g opacity={ann.opacity * alpha} data-ann={ann.id}>
         {#if ann.kind === "rect"}
           <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
-  annAlphaAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
+  annAlphaAt, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
   buildVideoAnnSvg,
 } from "../src/lib/video-annotations.ts";
 
@@ -153,4 +153,13 @@ test("移動聚光燈：超大畫布 bounds、overlay 只平移不縮放", () =>
   assert.equal(groups[0].points.at(-1).x, -380);
   assert.ok(groups[0].points.every((p) => p.width === 2760 && p.height === 1540));
   assert.equal(groups[0].first.x, 100);
+});
+
+test("標註只在區間內顯示（起點含、終點不含，區間外無殘影）", () => {
+  const a = makeVideoAnn("rect", 2, 20); // 2..5
+  assert.equal(annVisibleAt(a, 1.99), false);
+  assert.equal(annVisibleAt(a, 2), true);
+  assert.equal(annVisibleAt(a, 4.99), true);
+  assert.equal(annVisibleAt(a, 5), false);
+  assert.equal(annVisibleAt(a, 8), false);
 });

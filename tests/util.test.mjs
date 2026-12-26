@@ -28,6 +28,8 @@ import {
   estimateExportBytes,
   estimateGifBytes,
   fmtBytes,
+  PLAYBACK_RATES,
+  stepPlaybackRate,
 } from "../src/lib/util.ts";
 
 test("fmtTime: 不出現 0:60", () => {
@@ -200,4 +202,13 @@ test("estimate: 匯出大小估計與 fmtBytes", () => {
   assert.equal(fmtBytes(512), "512 B");
   assert.equal(fmtBytes(1536), "1.5 KB");
   assert.equal(fmtBytes(10 * 1024 * 1024), "10.0 MB");
+});
+
+test("播放倍速檔位含 0.1 下限，步進到端點停住", () => {
+  assert.deepEqual([...PLAYBACK_RATES], [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]);
+  assert.equal(stepPlaybackRate(1, -1), 0.75);
+  assert.equal(stepPlaybackRate(0.25, -1), 0.1);
+  assert.equal(stepPlaybackRate(0.1, -1), 0.1);
+  assert.equal(stepPlaybackRate(1.5, 1), 2);
+  assert.equal(stepPlaybackRate(2, 1), 2);
 });
