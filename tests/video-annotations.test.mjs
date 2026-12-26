@@ -133,6 +133,24 @@ test("錄軌：取樣平滑抽稀成關鍵幀、跟隨軌跡", () => {
   assert.ok(Math.abs(mid.x - 450) < 15, `mid.x=${mid.x}`);
 });
 
+test("跟隨起步不提前：靜止後移動，框不比目標早動", () => {
+  // 6fps 取樣：t<2 靜止 x=100，之後 150px/s 等速（v0.14.2 修提前移動）
+  const samples = [];
+  for (let i = 0; i <= 30; i++) {
+    const t = i / 6;
+    samples.push({ t, x: t < 2 ? 100 : 100 + 150 * (t - 2), y: 100, width: 120, height: 90 });
+  }
+  const kfs = trackToKeyframes(samples, { minInterval: 0.1, minMove: 1 });
+  // 起步前所有關鍵幀都在靜止位置（置中平均會在 t=1.667 就開始動）
+  for (const k of kfs.filter((k) => k.t < 2)) assert.equal(k.x, 100, `t=${k.t} x=${k.x}`);
+  // 靜止錨點保留：移動前最後靜止樣本在關鍵幀中，插值不提前蠕動
+  assert.ok(kfs.some((k) => k.t === 2 && k.x === 100));
+  // 等速段零相位：關鍵幀位置貼真值
+  for (const k of kfs.filter((k) => k.t >= 2.5 && k.t <= 4.5)) {
+    assert.ok(Math.abs(k.x - (100 + 150 * (k.t - 2))) < 1, `t=${k.t} x=${k.x}`);
+  }
+});
+
 test("錄軌套用取代區間內關鍵幀、清除回固定", () => {
   let a = { ...makeVideoAnn("mosaic", 0, 20, { x: 0, y: 0, width: 100, height: 100 }), end: 10 };
   a = upsertKeyframe(a, 9, { x: 900, y: 0, width: 100, height: 100 });

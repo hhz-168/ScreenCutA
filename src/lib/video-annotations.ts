@@ -528,7 +528,8 @@ export interface TrackSample { t: number; x: number; y: number; width: number; h
 
 /**
  * 錄軌取樣轉關鍵幀：依時間排序、去重（同時間保留最後）、
- * 移動平均平滑（window 奇數，端點保留），再以最小間隔/位移抽稀
+ * 中位數平滑（window 奇數，端點保留；不用置中平均，避免運動開始
+ * 被往前攤開、框比目標早動），再以最小間隔/位移抽稀
  * （預設每 0.1 秒或位移 >2px 才留一幀），避免關鍵幀爆炸。
  * 軌道本質就是密集關鍵幀，之後可切回關鍵幀編輯微調。
  */
@@ -550,29 +551,54 @@ export function trackToKeyframes(
       dedup[dedup.length - 1] = s;
     } else dedup.push(s);
   }
-  // 移動平均平滑（x/y；寬高不平滑，保留使用者調整）
+  // 中位數平滑（x/y；寬高不平滑，保留使用者調整）。
+  // 等速運動零相位、起步/階梯不提前，單點抖動尖峰被去除。
   const half = Math.floor(win / 2);
+  const median = (v: number[]) => {
+    const a = [...v].sort((p, q) => p - q);
+    const m = Math.floor(a.length / 2);
+    return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+  };
   const smoothed = dedup.map((s, i) => {
     if (win <= 1 || i === 0 || i === dedup.length - 1) return s;
-    let x = 0; let y = 0; let n = 0;
+    const xs: number[] = []; const ys: number[] = [];
     for (let j = Math.max(0, i - half); j <= Math.min(dedup.length - 1, i + half); j++) {
-      x += dedup[j].x; y += dedup[j].y; n++;
+      xs.push(dedup[j].x); ys.push(dedup[j].y);
     }
-    return { ...s, x: x / n, y: y / n };
+    return { ...s, x: median(xs), y: median(ys) };
   });
-  // 抽稀：首尾必留，中間間隔與位移都達門檻才留
+  // 抽稀：首尾必留，中間間隔與位移都達門檻才留。
+  // 靜止錨點：長時間靜止後開始移動時，保留移動前最後一個靜止樣本，
+  // 否則插值會從很早的關鍵幀一路蠕動到移動點，框比目標早動。
   const out: AnnKeyframe[] = [];
+  const pushWithAnchor = (i: number) => {
+    const s = smoothed[i];
+    const prev = out[out.length - 1];
+    if (prev && i > 0) {
+      const p = smoothed[i - 1];
+      const anchorStationary = Math.hypot(p.x - prev.x, p.y - prev.y) <= minMove;
+      const startsMoving = Math.hypot(s.x - p.x, s.y - p.y) > minMove;
+      if (p.t > prev.t + minInterval && anchorStationary && startsMoving) {
+        out.push({ ...p });
+      }
+    }
+    out.push({ ...s });
+  };
   for (let i = 0; i < smoothed.length; i++) {
     const s = smoothed[i];
-    if (i === 0 || i === smoothed.length - 1) {
+    if (i === 0) {
       out.push({ ...s });
+      continue;
+    }
+    if (i === smoothed.length - 1) {
+      pushWithAnchor(i);
       continue;
     }
     const prev = out[out.length - 1];
     const moved = Math.hypot(s.x - prev.x, s.y - prev.y);
     const resized = Math.abs(s.width - prev.width) > 1 || Math.abs(s.height - prev.height) > 1;
     if ((s.t - prev.t >= minInterval && moved >= minMove) || resized) {
-      out.push({ ...s });
+      pushWithAnchor(i);
     }
   }
   return out.slice(0, MAX_KEYFRAMES);

@@ -489,30 +489,41 @@ fn associate(
     out
 }
 
-/// 移動平均平滑（x/y/width/height，window 5；跟丟保持段不平滑進去）。
+/// 中位數平滑（x/y/width/height，window 5；跟丟保持段不平滑進去）。
+/// 不用置中移動平均：平均會把運動開始往前攤開（目標還沒動框就先動，
+/// window 5 在 6fps 提前 2 個樣本≈333ms）。中位數對等速運動零相位、
+/// 階梯/起步不提前，同時去除單點抖動尖峰。
 fn smooth(samples: &mut [(FaceBox, bool)]) {
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    }
     let src: Vec<FaceBox> = samples.iter().map(|s| s.0).collect();
     let n = src.len();
     for i in 0..n {
         if !samples[i].1 {
             continue;
         }
-        let (mut x, mut y, mut w, mut h, mut cnt) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut xs, mut ys, mut ws, mut hs) = (vec![], vec![], vec![], vec![]);
         for j in i.saturating_sub(2)..=(i + 2).min(n - 1) {
             if samples[j].1 {
-                x += src[j].x;
-                y += src[j].y;
-                w += src[j].width;
-                h += src[j].height;
-                cnt += 1.0;
+                xs.push(src[j].x);
+                ys.push(src[j].y);
+                ws.push(src[j].width);
+                hs.push(src[j].height);
             }
         }
-        if cnt > 0.0 {
+        if !xs.is_empty() {
             samples[i].0 = FaceBox {
-                x: x / cnt,
-                y: y / cnt,
-                width: w / cnt,
-                height: h / cnt,
+                x: median(xs),
+                y: median(ys),
+                width: median(ws),
+                height: median(hs),
             };
         }
     }
@@ -549,7 +560,7 @@ pub fn track_face(
         "-ss", &format!("{start:.3}"),
         "-to", &format!("{end:.3}"),
         "-i", &input.to_string_lossy(),
-        "-vf", &format!("fps={SAMPLE_FPS},scale={fw}:{fh}"),
+        "-vf", &format!("fps={SAMPLE_FPS}:round=up,scale={fw}:{fh}"),
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "-",
@@ -739,6 +750,8 @@ fn build_result(
 }
 
 /// ffmpeg pipe 串流抽幀（rgb24），逐幀 callback；回傳 (fw, fh, 幀數, sx, sy)。
+/// fps filter 用 round=up：預設 near 會取到未來幀（實測內容提前約半個
+/// 取樣間隔），樣本時間賦值 start+i/fps 就會讓框比目標早動。
 #[allow(clippy::too_many_arguments)]
 fn stream_frames(
     ffmpeg: &PathBuf,
@@ -774,7 +787,7 @@ fn stream_frames(
         "-ss", &format!("{start:.3}"),
         "-to", &format!("{end:.3}"),
         "-i", &input.to_string_lossy(),
-        "-vf", &if fw == video_w && fh == video_h { format!("fps={fps}") } else { format!("fps={fps},scale={fw}:{fh}") },
+        "-vf", &if fw == video_w && fh == video_h { format!("fps={fps}:round=up") } else { format!("fps={fps}:round=up,scale={fw}:{fh}") },
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "-",
@@ -1322,6 +1335,24 @@ mod tests {
         assert!(!out[2].1);
         assert_eq!(out[2].0.x, 110.0, "跟丟保持最後位置");
         assert_eq!(out[3].0.x, 130.0);
+    }
+
+    #[test]
+    fn smooth_does_not_move_before_target() {
+        // 6fps：前 12 樣本靜止 x=100，之後每樣本 +25（150px/s）。
+        // 置中平均會在起步前 2 樣本就開始動（v0.14.2 修），中位數不會。
+        let mut samples: Vec<(FaceBox, bool)> = (0..24)
+            .map(|i| {
+                let x = if i < 12 { 100.0 } else { 100.0 + 25.0 * (i - 11) as f64 };
+                (bx(x, 100.0), true)
+            })
+            .collect();
+        smooth(&mut samples);
+        for (i, s) in samples.iter().enumerate().take(12) {
+            assert_eq!(s.0.x, 100.0, "樣本 {i} 起步前不應移動");
+        }
+        // 等速段零相位
+        assert_eq!(samples[16].0.x, 225.0);
     }
 
     #[test]
