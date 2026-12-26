@@ -2440,7 +2440,7 @@ async fn track_text(
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
         let app_progress = app.clone();
         track::track_text(
-            &app, &ffmpeg_path, &input, start, end, initial, info.width, info.height,
+            Some(&app), &ffmpeg_path, &input, start, end, initial, info.width, info.height,
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -3664,7 +3664,8 @@ pub fn run() {
         .expect("error while running ScreenCutA");
 }
 
-/// CLI 跟隨測試（debug only）：`--track-test <影片> <x> <y> <w> <h> [face|object]`，輸出 JSON。
+/// CLI 跟隨測試（debug only）：`--track-test <影片> <x> <y> <w> <h> [face|object|text]`，輸出 JSON。
+/// text 模式需 SCREENCUTA_OCR_CACHE_DIR 指向已複製 OneOCR 三檔的目錄。
 #[cfg(debug_assertions)]
 pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -> i32 {
     let run = || -> Result<serde_json::Value, String> {
@@ -3674,7 +3675,12 @@ pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
         let initial = track::FaceBox { x, y, width: w, height: h };
         let progress = |done: usize, total: usize| eprintln!("progress {done}/{total}");
-        let result = if mode == "object" {
+        let result = if mode == "text" {
+            track::track_text(
+                None, &ffmpeg_path, &input, 0.0, info.duration_secs,
+                initial, info.width, info.height, &progress,
+            )?
+        } else if mode == "object" {
             track::track_object(
                 &ffmpeg_path, &input, 0.0, info.duration_secs,
                 initial, info.width, info.height, &progress,

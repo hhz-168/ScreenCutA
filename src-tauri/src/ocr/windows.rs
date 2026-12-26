@@ -8,7 +8,7 @@
 
 use std::ffi::{c_char, CString};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager};
 
@@ -22,8 +22,20 @@ const MODEL_KEY: &[u8] = b"kj)TGtrK>f]b[Piow.gU+nC@s\"\"\"\"\"\"4";
 // Snipping Tool 偵測與 cache 複製
 // ---------------------------------------------------------------------------
 
-fn cache_engine_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_cache_dir().ok().map(|d| d.join("oneocr"))
+fn cache_engine_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
+    if let Some(app) = app {
+        return app.path().app_cache_dir().ok().map(|d| d.join("oneocr"));
+    }
+    // debug CLI（--track-test text）無 AppHandle：cache 目錄由 env 指定，
+    // release 不讀 env，避免任意目錄 DLL 載入。
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("SCREENCUTA_OCR_CACHE_DIR").map(PathBuf::from)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 fn files_present(dir: &Path) -> bool {
@@ -53,7 +65,7 @@ fn find_snipping_tool_dir() -> Option<PathBuf> {
 }
 
 /// 確保三檔已複製到 app cache（大小不同才重複製，暫存檔+rename 原子換入）。
-fn ensure_cached(app: &AppHandle) -> Result<PathBuf, String> {
+fn ensure_cached(app: Option<&AppHandle>) -> Result<PathBuf, String> {
     let cache = cache_engine_dir(app).ok_or("無法取得 app cache 目錄")?;
     if files_present(&cache) {
         // 已有 cache：Snipping Tool 更新後大小改變才重複製（查不到來源就用 cache）。
@@ -85,7 +97,7 @@ fn ensure_cached(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// 不觸發複製的能力偵測：cache 已有或 Snipping Tool 有三檔即視為 OneOCR 可用。
 fn oneocr_available(app: &AppHandle) -> bool {
-    if let Some(cache) = cache_engine_dir(app) {
+    if let Some(cache) = cache_engine_dir(Some(app)) {
         if files_present(&cache) {
             return true;
         }
@@ -349,14 +361,43 @@ impl OneOcr {
     }
 }
 
-/// 全域快取 pipeline（lazy init，Mutex 串行化 FFI 呼叫）。
-static ONEOCR: Mutex<Option<OneOcr>> = Mutex::new(None);
+/// OneOCR pipeline pool：每個 slot 一份獨立 pipeline（模型各載一份），
+/// 文字跟隨多執行緒平行辨識不同幀時各用一個 slot，不搶同一把鎖。
+/// 一般 OCR 用 slot 0。slot 上限 8，控制模型記憶體。
+static ONEOCR_POOL: Mutex<Vec<Arc<Mutex<Option<OneOcr>>>>> = Mutex::new(Vec::new());
+/// pipeline 初始化串行化（ensure_cached 複製/查 Snipping Tool 不可並行跑）。
+static ONEOCR_INIT: Mutex<()> = Mutex::new(());
+/// 已解析的引擎目錄（ensure_cached 每次查 Get-AppxPackage 很慢，只解析一次）。
+static ONEOCR_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn recognize_oneocr(app: &AppHandle, img: &image::RgbaImage) -> Result<Vec<OcrLine>, String> {
-    let mut guard = ONEOCR.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+fn pool_slot(slot: usize) -> Arc<Mutex<Option<OneOcr>>> {
+    let slot = slot.min(7);
+    let mut pool = ONEOCR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    while pool.len() <= slot {
+        pool.push(Arc::new(Mutex::new(None)));
+    }
+    pool[slot].clone()
+}
+
+fn recognize_oneocr(
+    app: Option<&AppHandle>,
+    img: &image::RgbaImage,
+    slot: usize,
+) -> Result<Vec<OcrLine>, String> {
+    let slot_arc = pool_slot(slot);
+    let mut guard = slot_arc.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
     if guard.is_none() {
-        let dir = ensure_cached(app)?;
-        *guard = Some(OneOcr::load(&dir)?);
+        let _init = ONEOCR_INIT.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+        if guard.is_none() {
+            let dir = {
+                let mut cached = ONEOCR_DIR.lock().map_err(|_| "OCR 引擎鎖定失敗")?;
+                if cached.is_none() {
+                    *cached = Some(ensure_cached(app)?);
+                }
+                cached.clone().unwrap()
+            };
+            *guard = Some(OneOcr::load(&dir)?);
+        }
     }
     guard.as_mut().unwrap().recognize(img)
 }
@@ -477,10 +518,11 @@ pub fn capability(app: &AppHandle) -> OcrCapability {
 
 /// OneOCR 為主；載入/辨識失敗時退 Media.Ocr，錯誤訊息合併說明。
 pub fn recognize(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     img: &image::RgbaImage,
+    slot: usize,
 ) -> Result<(&'static str, Vec<OcrLine>), String> {
-    match recognize_oneocr(app, img) {
+    match recognize_oneocr(app, img, slot) {
         Ok(lines) => Ok(("oneocr", lines)),
         Err(one_err) => {
             eprintln!("[ocr] OneOCR failed, falling back to Media.Ocr: {one_err}");

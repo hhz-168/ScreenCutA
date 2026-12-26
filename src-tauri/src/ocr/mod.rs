@@ -174,7 +174,7 @@ pub async fn ocr_recognize(app: AppHandle, base64_data: String) -> Result<OcrRes
         let img = decode_for_ocr(&base64_data)?;
         #[cfg(windows)]
         {
-            let (engine, lines) = windows::recognize(&app, &img)?;
+            let (engine, lines) = windows::recognize(Some(&app), &img, 0)?;
             Ok(OcrResult {
                 engine: engine.to_string(),
                 text: join_lines(&lines),
@@ -263,21 +263,31 @@ mod tests {
 /// 內部辨識介面（文字跟隨逐幀 OCR 用）：回傳 (引擎名, 行)。
 /// Linux 無內建 OCR 直接錯誤（前端隱藏入口，不會呼叫到）。
 pub(crate) fn recognize_image(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     img: &image::RgbaImage,
+) -> Result<(&'static str, Vec<OcrLine>), String> {
+    recognize_image_slot(app, img, 0)
+}
+
+/// 指定 OCR pool slot 辨識（文字跟隨平行逐幀用，每執行緒一個 slot；
+/// mac Vision 無狀態忽略 slot）。
+pub(crate) fn recognize_image_slot(
+    app: Option<&AppHandle>,
+    img: &image::RgbaImage,
+    slot: usize,
 ) -> Result<(&'static str, Vec<OcrLine>), String> {
     #[cfg(windows)]
     {
-        windows::recognize(app, img)
+        windows::recognize(app, img, slot)
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = app;
+        let _ = (app, slot);
         Ok(("vision", macos_vision::recognize(img)?))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (app, img);
+        let _ = (app, img, slot);
         Err("此平台尚不支援 OCR".to_string())
     }
 }
