@@ -77,6 +77,14 @@
   let trackGeom: { x: number; y: number; width: number; height: number } | null = null;
   let trackRaf = 0;
   const selectedAnn = $derived(anns.find((a) => a.id === selectedAnnId) ?? null);
+  // 複製前一幀需有「前一幀」可複製；清除軌道需先有軌道，否則 disabled 不給按了沒反應
+  const canCopyPrevKf = $derived(
+    !!selectedAnn && selectedAnn.keyframes.length > 1 &&
+      selectedAnn.keyframes.some((k) => k.t < current - 0.02),
+  );
+  const canClearTrack = $derived(!!selectedAnn && selectedAnn.keyframes.length > 1);
+  // 出現/消失輸入即時生效，編輯中的文字不被格式化覆寫
+  let intervalEdit = $state<{ id: string; field: "start" | "end"; text: string } | null>(null);
   const annTools: { id: AnnTool; icon: typeof MousePointer2; labelKey: "annSelect" | "annRect" | "annArrow" | "annText" | "annStep" | "annPen" | "annSpotlight" | "annSubtitle" | "annMosaic" | "annBlur" }[] = [
     { id: "select", icon: MousePointer2, labelKey: "annSelect" },
     { id: "rect", icon: Square, labelKey: "annRect" },
@@ -312,6 +320,9 @@
     trimMode = mode;
     if (mode === "preview") {
       annTool = "select";
+      // 預覽＝匯出效果：倍速回 1x、從播放頭播（跳刪除段）
+      rate = 1;
+      if (videoEl) videoEl.playbackRate = 1;
       if (videoEl?.paused) togglePlay();
     } else {
       videoEl?.pause();
@@ -357,14 +368,35 @@
     selectedKf = null;
   }
 
-  /** 調整標註出現/消失時間；起點關鍵幀跟著移。 */
-  function setAnnInterval(ann: VideoAnnotation, start: number, end: number) {
+  /** 調整標註出現/消失時間；起點關鍵幀跟著移。notify 時夾值有 toast 回饋。 */
+  function setAnnInterval(ann: VideoAnnotation, start: number, end: number, notify = false) {
     const s = clamp(start, 0, Math.max(0, duration - 0.1));
     const e = clamp(end, s + 0.1, Math.max(s + 0.1, duration));
+    if (notify && (Math.abs(s - start) > 0.05 || Math.abs(e - end) > 0.05)) {
+      onToast(fmt($t.trim.annIntervalClamped, {
+        start: s.toFixed(1), end: e.toFixed(1),
+      }), true);
+    }
     const keyframes = ann.keyframes.map((k) =>
       Math.abs(k.t - ann.start) < 0.02 ? { ...k, t: s } : { ...k, t: clamp(k.t, s, e) },
     );
     updateAnn({ ...ann, start: s, end: e, keyframes });
+  }
+
+  /** 出現/消失秒數輸入：打字即時生效，離開欄位時夾值提示。 */
+  function onIntervalInput(ann: VideoAnnotation, field: "start" | "end", text: string) {
+    intervalEdit = { id: ann.id, field, text };
+    const v = Number(text);
+    if (!Number.isFinite(v) || text.trim() === "") return;
+    if (field === "start") setAnnInterval(ann, v, ann.end);
+    else setAnnInterval(ann, ann.start, v);
+  }
+  function onIntervalBlur(ann: VideoAnnotation, field: "start" | "end", text: string) {
+    intervalEdit = null;
+    const v = Number(text);
+    if (!Number.isFinite(v) || text.trim() === "") return;
+    if (field === "start") setAnnInterval(ann, v, ann.end, true);
+    else setAnnInterval(ann, ann.start, v, true);
   }
 
   // ---- 手動拖移錄軌 ----
@@ -402,6 +434,10 @@
       const next = applyTrack(ann, trackSamples);
       anns = anns.map((a) => (a.id === ann.id ? next : a));
       onToast(fmt($t.trim.annTrackSaved, { count: next.keyframes.length }));
+    } else {
+      // 沒拖到東西：明講沒錄到，並撤掉開始時壓的 undo 快照
+      undoStack.pop();
+      onToast($t.trim.annTrackEmpty, true);
     }
     trackSamples = [];
     trackGeom = null;
@@ -778,7 +814,7 @@
       <div class="banner warn" role="status">{$t.trim.previewUnsupported}</div>
     {/if}
     {#if !previewUnsupportedExt}
-      <div class="video-wrap">
+      <div class={["video-wrap", recordingTrack && "track-recording"]}>
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <video
         bind:this={videoEl}
@@ -823,6 +859,7 @@
             selectedId={selectedAnnId}
             recording={recordingTrack}
             previewMode={trimMode === "preview"}
+            videoEl={videoEl}
             onChange={onAnnsChange}
             onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
             onTrackDrag={(geom) => { trackGeom = geom; }}
@@ -833,21 +870,10 @@
       {/if}
       </div>
 
-      <!-- 標註工具列 -->
+      <!-- 標註工具列（預覽模式整列隱藏，編輯/預覽切換在播放鈕旁） -->
+      {#if trimMode === "edit"}
       <div class="card ann-bar">
         <div class="row wrap">
-          <div class="preset-group" role="group" aria-label="{$t.trim.modeEdit}/{$t.trim.modePreview}">
-            <button
-              class={["small", trimMode === "edit" && "active-toggle"]}
-              onclick={() => setTrimMode("edit")}
-              aria-pressed={trimMode === "edit"}
-            ><Pencil size={14} />{$t.trim.modeEdit}</button>
-            <button
-              class={["small", trimMode === "preview" && "active-toggle"]}
-              onclick={() => setTrimMode("preview")}
-              aria-pressed={trimMode === "preview"}
-            ><Eye size={14} />{$t.trim.modePreview}</button>
-          </div>
           {#if trimMode === "edit"}
             <span class="muted small">{$t.trim.annTools}</span>
             {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
@@ -876,20 +902,24 @@
         <div class="ann-props">
         {#if selectedAnn}
           <div class="row wrap">
-            <span class="muted small">
+            <span class="muted small" title={$t.trim.annKeyframesHint}>
               {fmt($t.trim.annKeyframes, { count: selectedAnn.keyframes.length })}
             </span>
             <label class="inline small muted">{$t.trim.annStart}
               <input type="number" min="0" step="0.1" style="width:72px"
-                value={selectedAnn.start.toFixed(1)}
-                onchange={(e) => setAnnInterval(selectedAnn!, Number(e.currentTarget.value), selectedAnn!.end)}
+                value={intervalEdit?.id === selectedAnn.id && intervalEdit.field === "start" ? intervalEdit.text : selectedAnn.start.toFixed(1)}
+                oninput={(e) => onIntervalInput(selectedAnn!, "start", e.currentTarget.value)}
+                onblur={(e) => onIntervalBlur(selectedAnn!, "start", e.currentTarget.value)}
                 aria-label={$t.trim.annStart} />
+              {$t.trim.annSeconds}
             </label>
             <label class="inline small muted">{$t.trim.annEnd}
               <input type="number" min="0" step="0.1" style="width:72px"
-                value={selectedAnn.end.toFixed(1)}
-                onchange={(e) => setAnnInterval(selectedAnn!, selectedAnn!.start, Number(e.currentTarget.value))}
+                value={intervalEdit?.id === selectedAnn.id && intervalEdit.field === "end" ? intervalEdit.text : selectedAnn.end.toFixed(1)}
+                oninput={(e) => onIntervalInput(selectedAnn!, "end", e.currentTarget.value)}
+                onblur={(e) => onIntervalBlur(selectedAnn!, "end", e.currentTarget.value)}
                 aria-label={$t.trim.annEnd} />
+              {$t.trim.annSeconds}
             </label>
             {#if selectedAnn.kind === "text" || selectedAnn.kind === "subtitle"}
               <input type="text" style="min-width:180px" value={selectedAnn.text}
@@ -901,30 +931,40 @@
                 onchange={(e) => updateAnn({ ...selectedAnn!, value: Math.round(Number(e.currentTarget.value) || 1) }, true)}
                 aria-label={$t.trim.annStep} />
             {/if}
-            <label class="inline small muted">
+            <label class="inline small muted" title={$t.trim.annFadeHint}>
               <input type="checkbox" checked={selectedAnn.fade}
                 onchange={(e) => updateAnn({ ...selectedAnn!, fade: e.currentTarget.checked })} />
               {$t.trim.annFade}
             </label>
-            <button class="small" onclick={() => { pushUndo(); updateAnn(copyPrevKeyframe(selectedAnn!, current)); }}
+            <button class="small" disabled={!canCopyPrevKf} title={$t.trim.annCopyPrevKfHint}
+              onclick={() => {
+                pushUndo();
+                updateAnn(copyPrevKeyframe(selectedAnn!, current));
+                onToast(fmt($t.trim.annCopyPrevKfDone, { time: current.toFixed(1) }));
+              }}
               aria-label={$t.trim.annCopyPrevKf}><Copy size={14} />{$t.trim.annCopyPrevKf}</button>
             {#if recordingTrack}
-              <button class="primary small" onclick={stopTrackRecording} aria-label={$t.trim.annStopTrack}>
-                <Circle size={14} />{$t.trim.annStopTrack}
+              <button class="small recording-btn" onclick={stopTrackRecording} aria-label={$t.trim.annStopTrack}>
+                <Circle size={14} />{$t.trim.annRecordingBtn}
               </button>
             {:else}
               <button class="small" onclick={startTrackRecording} aria-label={$t.trim.annRecordTrack}>
                 <Circle size={14} />{$t.trim.annRecordTrack}
               </button>
             {/if}
-            <button class="small" onclick={() => { pushUndo(); updateAnn(clearKeyframes(selectedAnn!, current)); }}
+            <button class="small" disabled={!canClearTrack} title={$t.trim.annClearTrackHint}
+              onclick={() => {
+                pushUndo();
+                updateAnn(clearKeyframes(selectedAnn!, current));
+                onToast($t.trim.annTrackCleared);
+              }}
               aria-label={$t.trim.annClearTrack}>{$t.trim.annClearTrack}</button>
             <button class="small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
               <Trash2 size={14} />{$t.trim.annDelete}
             </button>
           </div>
           {#if recordingTrack}
-            <div class="muted small" role="status">{$t.trim.annRecording}</div>
+            <div class="recording-hint small" role="status">{$t.trim.annRecording}</div>
           {/if}
         {:else}
           <div class="row wrap ann-props-empty">
@@ -935,6 +975,7 @@
         <div class="muted small">{$t.trim.annHint}</div>
         {/if}
       </div>
+      {/if}
     {/if}
 
     <div class="card controls">
@@ -1024,6 +1065,23 @@
         <button onclick={togglePlay} disabled={previewUnsupportedExt} aria-label={playing ? $t.trim.pause : $t.trim.play}>
           {#if playing}<Pause size={16} />{$t.trim.pause}{:else}<Play size={16} />{$t.trim.play}{/if}
         </button>
+        <!-- 編輯/預覽切換：放播放鈕旁、樣式明顯；預覽效果＝匯出 MP4 -->
+        <div class="mode-seg" role="group" aria-label="{$t.trim.modeEdit}/{$t.trim.modePreview}">
+          <button
+            class={trimMode === "edit" ? "mode-on" : ""}
+            onclick={() => setTrimMode("edit")}
+            aria-pressed={trimMode === "edit"}
+          ><Pencil size={15} />{$t.trim.modeEdit}</button>
+          <button
+            class={trimMode === "preview" ? "mode-on" : ""}
+            onclick={() => setTrimMode("preview")}
+            aria-pressed={trimMode === "preview"}
+            title={$t.trim.previewEqualsExport}
+          ><Eye size={15} />{$t.trim.modePreview}</button>
+        </div>
+        {#if trimMode === "preview"}
+          <span class="muted small">{$t.trim.previewEqualsExport}</span>
+        {/if}
         <span class="time muted">{fmtTime(current)} / {fmtTime(duration)}</span>
         <span class="muted small">
           {$t.trim.keptDuration} {fmtTime(kept)} · {fmt($t.trim.segmentCount, { count: segments.length })}
@@ -1267,4 +1325,28 @@
     border: 1px solid rgba(0,0,0,0.5);
   }
   .kf-dot.selected { background: var(--accent); border: 2px solid #fff; }
+  /* 編輯/預覽 segmented：大顆、選中實心 accent 白字，未選描邊，一眼分清 */
+  .mode-seg {
+    display: flex; gap: 0; border: 2px solid var(--accent);
+    border-radius: var(--radius); overflow: hidden;
+  }
+  .mode-seg button {
+    border: none; border-radius: 0; padding: 7px 16px;
+    font-size: 14px; font-weight: 600; background: var(--surface, transparent);
+  }
+  .mode-seg button + button { border-left: 2px solid var(--accent); }
+  .mode-seg button.mode-on {
+    background: var(--accent); color: #fff; font-weight: 800;
+    box-shadow: none;
+  }
+  /* 錄軌中：按鈕變紅閃爍、影片紅框、提示紅字 */
+  .recording-btn {
+    background: #dc2626; color: #fff; border-color: #dc2626; font-weight: 700;
+    animation: rec-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes rec-pulse { 50% { filter: brightness(1.35); } }
+  .video-wrap.track-recording {
+    outline: 3px solid #dc2626; outline-offset: 2px; border-radius: var(--radius);
+  }
+  .recording-hint { color: #dc2626; font-weight: 700; }
 </style>

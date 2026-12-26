@@ -24,6 +24,7 @@
     selectedId,
     recording = false,
     previewMode = false,
+    videoEl = undefined,
     onChange,
     onSelect,
     onTrackDrag,
@@ -43,6 +44,8 @@
     recording?: boolean;
     /** 預覽模式：照匯出淡入淡出、無選取框/把手、不攔截指標 */
     previewMode?: boolean;
+    /** 影片元素：馬賽克即時 pixelize 取樣來源（預覽＝匯出效果） */
+    videoEl?: HTMLVideoElement;
     onChange: (anns: VideoAnnotation[], checkpoint: boolean) => void;
     onSelect: (id: string | null) => void;
     /** 錄軌拖移中：即時幾何（父層依播放時間取樣）；null = 放開 */
@@ -54,6 +57,32 @@
   } = $props();
 
   let svgEl = $state<SVGSVGElement | undefined>(undefined);
+  let wrapW = $state(0);
+  // 馬賽克 canvas 即時取樣：rAF 把影片該區域縮小繪入，CSS pixelated 放大
+  // （匯出 pixelize block=16 來源像素，預覽同參數；只繪製不讀像素，無 CORS 問題）
+  $effect(() => {
+    void videoEl;
+    if (!annotations.some((a) => a.kind === "mosaic")) return;
+    let raf = 0;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      if (!videoEl || videoEl.readyState < 2) return;
+      for (const canvas of document.querySelectorAll<HTMLCanvasElement>("canvas[data-mosaic]")) {
+        const ann = annotations.find((a) => a.id === canvas.dataset.mosaic);
+        if (!ann) continue;
+        const b = boundsOf(ann);
+        if (b.width < 2 || b.height < 2) continue;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
+        ctx.imageSmoothingEnabled = true;
+        try {
+          ctx.drawImage(videoEl, b.x, b.y, b.width, b.height, 0, 0, canvas.width, canvas.height);
+        } catch { /* 影片未就緒 */ }
+      }
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  });
   let editingId = $state<string | null>(null);
   let editText = $state("");
   let composing = false;
@@ -339,7 +368,26 @@
   const editingAnn = $derived(annotations.find((a) => a.id === editingId) ?? null);
 </script>
 
-<div class="ann-layer-wrap">
+<div class="ann-layer-wrap" bind:clientWidth={wrapW}>
+  <!-- 馬賽克/模糊真效果層（在 SVG 下、影片上；預覽＝匯出） -->
+  {#each visible.filter((a) => a.kind === "mosaic" || a.kind === "blur") as ann (ann.id)}
+    {@const b = boundsOf(ann)}
+    {@const alpha = annDisplayAlpha(ann, current, previewMode)}
+    {#if ann.kind === "blur"}
+      <div
+        class="mask-fx"
+        style="left:{(b.x / videoW) * 100}%;top:{(b.y / videoH) * 100}%;width:{(b.width / videoW) * 100}%;height:{(b.height / videoH) * 100}%;opacity:{ann.opacity * alpha};backdrop-filter:blur({Math.max(2, 20 * (wrapW / Math.max(1, videoW)))}px);-webkit-backdrop-filter:blur({Math.max(2, 20 * (wrapW / Math.max(1, videoW)))}px)"
+      ></div>
+    {:else}
+      <canvas
+        class="mask-fx mosaic-fx"
+        data-mosaic={ann.id}
+        width={Math.max(1, Math.round(b.width / 16))}
+        height={Math.max(1, Math.round(b.height / 16))}
+        style="left:{(b.x / videoW) * 100}%;top:{(b.y / videoH) * 100}%;width:{(b.width / videoW) * 100}%;height:{(b.height / videoH) * 100}%;opacity:{ann.opacity * alpha}"
+      ></canvas>
+    {/if}
+  {/each}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <svg
     bind:this={svgEl}
@@ -412,14 +460,18 @@
               font-size={ann.fontSize} font-weight="700" fill="#ffffff">{line}</text>
           {/each}
         {:else if ann.kind === "mosaic" || ann.kind === "blur"}
-          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="rgba(107,114,128,0.85)" />
-          <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
-            stroke={ann.color} stroke-width={Math.max(2, ann.strokeWidth / 2)}
-            stroke-dasharray="10 6" />
-          <text x={b.x + b.width / 2} y={b.y + b.height / 2} text-anchor="middle"
-            dominant-baseline="central"
-            font-size={Math.max(14, Math.min(32, b.height / 3))}
-            font-weight="700" fill="#ffffff">{ann.kind === "mosaic" ? "MOSAIC" : "BLUR"}</text>
+          <!-- 真效果在 HTML 層（canvas pixelize / backdrop blur）；SVG 只留編輯輔助 -->
+          {#if !previewMode}
+            <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
+              stroke={ann.color} stroke-width={Math.max(2, ann.strokeWidth / 2)}
+              stroke-dasharray="10 6" />
+            <text x={b.x + b.width / 2} y={b.y + b.height / 2} text-anchor="middle"
+              dominant-baseline="central"
+              font-size={Math.max(14, Math.min(32, b.height / 3))}
+              font-weight="700" fill="#ffffff"
+              stroke="rgba(0,0,0,0.55)" stroke-width="3" paint-order="stroke"
+            >{ann.kind === "mosaic" ? "MOSAIC" : "BLUR"}</text>
+          {/if}
         {/if}
         <!-- hit area -->
         <rect x={b.x} y={b.y} width={Math.max(b.width, 8)} height={Math.max(b.height, 8)}
@@ -473,6 +525,8 @@
 
 <style>
   .ann-layer-wrap { position: absolute; inset: 0; }
+  .mask-fx { position: absolute; pointer-events: none; }
+  .mosaic-fx { image-rendering: pixelated; }
   .ann-layer {
     position: absolute; inset: 0; width: 100%; height: 100%;
     touch-action: none;
