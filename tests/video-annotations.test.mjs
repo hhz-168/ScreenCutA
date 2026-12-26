@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
   annAlphaAt, annDisplayAlpha, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
-  buildVideoAnnSvg, keyframeAdded, clipAnnInterval, subtractRanges,
+  buildVideoAnnSvg, keyframeAdded, clipAnnInterval, subtractRanges, duplicateVideoAnn,
 } from "../src/lib/video-annotations.ts";
 
 const seg = (start, end) => ({ id: `s${start}`, start, end, overlays: [] });
@@ -212,4 +212,19 @@ test("subtractRanges：手動修正區間從跟丟紅段扣除", () => {
     [{ start: 2, end: 4 }, { start: 6, end: 8 }]);
   assert.deepEqual(subtractRanges([{ start: 2, end: 8 }], 1, 9), []);
   assert.deepEqual(subtractRanges([{ start: 2, end: 8 }], 9, 10), [{ start: 2, end: 8 }]);
+});
+
+test("duplicateVideoAnn：新 id、位置微偏移、區間與關鍵幀保留", () => {
+  let a = { ...makeVideoAnn("mosaic", 1, 20, { x: 100, y: 50, width: 80, height: 80 }), end: 9 };
+  a = upsertKeyframe(a, 5, { x: 300, y: 150, width: 80, height: 80 });
+  const d = duplicateVideoAnn(a);
+  assert.notEqual(d.id, a.id);
+  assert.equal(d.start, 1);
+  assert.equal(d.end, 9);
+  assert.equal(d.x, 124);
+  assert.equal(d.keyframes.length, 2);
+  assert.equal(geometryAt(d, 5).x, 324);
+  // 原標註不受影響
+  assert.equal(a.x, 100);
+  assert.equal(geometryAt(a, 5).x, 300);
 });

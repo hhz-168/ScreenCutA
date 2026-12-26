@@ -31,6 +31,7 @@
     onCorrectDrag,
     onEmptyDoubleClick,
     onToolDone,
+    onContextMenu,
   }: {
     annotations: VideoAnnotation[];
     current: number;
@@ -57,6 +58,8 @@
     onEmptyDoubleClick?: () => void;
     /** 新增標註完成（父層切回選取工具；shift=true 連續畫不切） */
     onToolDone?: (shift: boolean) => void;
+    /** 右鍵：命中標註 id（空白處 null），父層開 app 選單 */
+    onContextMenu?: (e: MouseEvent, annId: string | null) => void;
   } = $props();
 
   let svgEl = $state<SVGSVGElement | undefined>(undefined);
@@ -172,6 +175,7 @@
   }
 
   function onPointerDown(e: PointerEvent) {
+    if (e.button !== 0) return; // 右鍵交給 contextmenu 選單，不拖曳/繪製
     if (!svgEl || videoW <= 0 || editingId || previewMode) return;
     // 擋預設 focus 行為：否則剛建立並 focus 的文字 textarea 會被 blur，
     // 空字 commit 把新文字/字幕物件立刻刪掉（同截圖編輯器 v0.6.1 修復）
@@ -429,6 +433,12 @@
     onpointerup={onPointerUp}
     onpointercancel={onPointerUp}
     ondblclick={onDblClick}
+    oncontextmenu={(e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const hitId = (e.target as Element).closest<HTMLElement>("[data-ann]")?.dataset.ann;
+      onContextMenu?.(e, hitId ?? null);
+    }}
   >
     {#each visible as ann (ann.id)}
       {@const g = geomOf(ann)}

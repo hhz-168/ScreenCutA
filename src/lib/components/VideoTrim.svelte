@@ -6,7 +6,7 @@
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
     copyPrevKeyframe, deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
-    clipAnnInterval, subtractRanges,
+    clipAnnInterval, subtractRanges, duplicateVideoAnn,
     MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample,
   } from "$lib/video-annotations";
   import {
@@ -50,6 +50,8 @@
   let segments = $state<Segment[]>([]);
   let selectedId = $state<string | null>(null);
   let preset = $state<ExportPreset>("original");
+  // 匯出 MP4/GIF 分 tab，版面不亂
+  let exportTab = $state<"mp4" | "gif">("mp4");
   let gifPresetId = $state("gif-large");
   let gifWidth = $state(640);
   let gifFps = $state(12);
@@ -228,6 +230,15 @@
 
   onMount(() => {
     window.addEventListener("keydown", onKey);
+    // 右鍵選單：點選單外/Esc 關閉
+    const onWinPointerDown = (e: PointerEvent) => {
+      if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
+    };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && ctxMenu) ctxMenu = null;
+    };
+    window.addEventListener("pointerdown", onWinPointerDown, true);
+    window.addEventListener("keydown", onWinKeyDown);
     const unlistenProgress = listen<{ done: number; total: number }>(
       "face-track-progress",
       (e) => { if (followProgress) followProgress = e.payload; },
@@ -260,6 +271,8 @@
     }
     return () => {
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onWinPointerDown, true);
+      window.removeEventListener("keydown", onWinKeyDown);
       void unlistenProgress.then((u) => u());
     };
   });
@@ -391,6 +404,141 @@
     anns = anns.filter((a) => a.id !== selectedAnnId);
     selectedAnnId = null;
     selectedKf = null;
+  }
+
+  function deleteAnnById(id: string) {
+    pushUndo();
+    anns = anns.filter((a) => a.id !== id);
+    if (selectedAnnId === id) selectedAnnId = null;
+    if (selectedKf?.annId === id) selectedKf = null;
+  }
+
+  function duplicateAnn(ann: VideoAnnotation) {
+    if (anns.length >= MAX_VIDEO_ANNS) {
+      onToast(`標註上限 ${MAX_VIDEO_ANNS} 個`, true);
+      return;
+    }
+    pushUndo();
+    const copy = duplicateVideoAnn(ann);
+    anns = [...anns, copy];
+    selectedAnnId = copy.id;
+    selectedKf = null;
+  }
+
+  // ---- 右鍵 app 選單（標註/影片空白/標註軌；瀏覽器選單由全域擋下） ----
+  type CtxItem =
+    | "sep"
+    | {
+        label: string;
+        action?: () => void;
+        disabled?: boolean;
+        danger?: boolean;
+        shortcut?: string;
+        checked?: boolean;
+        children?: CtxItem[];
+      };
+  let ctxMenu = $state<{ x: number; y: number; items: CtxItem[] } | null>(null);
+
+  function openCtx(e: MouseEvent, items: CtxItem[]) {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuW = 232;
+    const menuH = items.length * 36 + 16;
+    ctxMenu = {
+      x: clamp(e.clientX, 4, Math.max(4, window.innerWidth - menuW - 4)),
+      y: clamp(e.clientY, 4, Math.max(4, window.innerHeight - menuH - 4)),
+      items,
+    };
+  }
+
+  function annCtxItems(ann: VideoAnnotation): CtxItem[] {
+    const followable = ["mosaic", "blur", "spotlight", "rect"].includes(ann.kind);
+    const items: CtxItem[] = [];
+    if (followable && trimMode === "edit") {
+      items.push({
+        label: $t.trim.annAutoFollow,
+        disabled: !!followProgress,
+        action: () => { selectedAnnId = ann.id; void startAutoFollow(false); },
+      });
+    }
+    items.push(
+      { label: $t.trim.ctxDuplicate, action: () => duplicateAnn(ann) },
+      { label: $t.trim.ctxJumpToStart, action: () => seek(ann.start) },
+      "sep",
+      {
+        label: $t.trim.annFade,
+        checked: ann.fade,
+        action: () => updateAnn({ ...ann, fade: !ann.fade }),
+      },
+      {
+        label: $t.trim.annClearTrack,
+        disabled: ann.keyframes.length <= 1,
+        action: () => {
+          pushUndo();
+          updateAnn(clearKeyframes(ann, current));
+          onToast($t.trim.annTrackCleared);
+        },
+      },
+      "sep",
+      {
+        label: $t.trim.annDelete,
+        danger: true,
+        shortcut: "Delete",
+        action: () => deleteAnnById(ann.id),
+      },
+    );
+    return items;
+  }
+
+  function onAnnContextMenu(e: MouseEvent, annId: string | null) {
+    if (annId) {
+      const ann = anns.find((a) => a.id === annId);
+      if (ann) {
+        selectedAnnId = ann.id;
+        selectedKf = null;
+        openCtx(e, annCtxItems(ann));
+        return;
+      }
+    }
+    onVideoContextMenu(e);
+  }
+
+  function onVideoContextMenu(e: MouseEvent) {
+    openCtx(e, [
+      {
+        label: playing ? $t.trim.pause : $t.trim.play,
+        shortcut: "Space",
+        action: togglePlay,
+      },
+      {
+        label: $t.trim.rate,
+        children: PLAYBACK_RATES.map((r) => ({
+          label: `${r}x`,
+          checked: rate === r,
+          action: () => {
+            rate = r;
+            if (videoEl) videoEl.playbackRate = r;
+          },
+        })),
+      },
+      { label: $t.trim.loop, checked: loop, action: () => (loop = !loop) },
+      "sep",
+      {
+        label: trimMode === "edit" ? $t.trim.ctxSwitchToPreview : $t.trim.ctxSwitchToEdit,
+        action: () => setTrimMode(trimMode === "edit" ? "preview" : "edit"),
+      },
+      {
+        label: `${$t.trim.grabFrame} (${fmtTime(current)})`,
+        disabled: busy,
+        action: () => void grabFrame(),
+      },
+    ]);
+  }
+
+  function onAnnBlockContextMenu(e: MouseEvent, ann: VideoAnnotation) {
+    selectedAnnId = ann.id;
+    selectedKf = null;
+    openCtx(e, annCtxItems(ann));
   }
 
   /** 調整標註出現/消失時間；起點關鍵幀跟著移。notify 時夾值有 toast 回饋。 */
@@ -604,7 +752,7 @@
     return clamp(ratio, 0, 1) * duration;
   }
   function onTimelineDown(e: PointerEvent) {
-    if (duration <= 0) return;
+    if (e.button !== 0 || duration <= 0) return;
     const el = e.currentTarget as HTMLElement;
     const handle = (e.target as HTMLElement).closest<HTMLElement>("[data-handle]")?.dataset.handle;
     dragMode = handle === "in" || handle === "out" ? handle : "scrub";
@@ -633,6 +781,7 @@
   // 標註軌色塊：拖身移區間、拖邊 clip 長度、點選（未拖）跳播放頭
   let annDragTip = $state<{ x: number; y: number; text: string } | null>(null);
   function onAnnBlockDown(e: PointerEvent, ann: VideoAnnotation) {
+    if (e.button !== 0) return; // 右鍵開選單，不拖曳
     const el = e.currentTarget as HTMLElement;
     const track = el.parentElement as HTMLElement;
     const rect = el.getBoundingClientRect();
@@ -906,6 +1055,7 @@
         preload="metadata"
         aria-label={$t.trim.openVideo}
         onclick={togglePlay}
+        oncontextmenu={onVideoContextMenu}
         onloadedmetadata={onLoadedMetadata}
         onplay={() => {
           playing = true;
@@ -927,7 +1077,8 @@
         <div
           class="ann-overlay"
           style="left:{contentRect.left}px;top:{contentRect.top}px;width:{contentRect.width}px;height:{contentRect.height}px"
-          onpointerdown={(e) => { previewDown = trimMode === "preview" ? { x: e.clientX, y: e.clientY } : null; }}
+          oncontextmenu={onVideoContextMenu}
+          onpointerdown={(e) => { previewDown = e.button === 0 && trimMode === "preview" ? { x: e.clientX, y: e.clientY } : null; }}
           onpointerup={(e) => {
             if (trimMode !== "preview" || !previewDown) return;
             const moved = Math.hypot(e.clientX - previewDown.x, e.clientY - previewDown.y);
@@ -966,6 +1117,7 @@
             }}
             onEmptyDoubleClick={togglePlay}
             onToolDone={(shift) => { if (!shift) annTool = "select"; }}
+            onContextMenu={onAnnContextMenu}
           />
         </div>
       {/if}
@@ -1099,9 +1251,7 @@
             <div class="recording-hint small" role="status">{$t.trim.annRecording}</div>
           {/if}
         {:else}
-          <div class="row wrap ann-props-empty">
-            <span class="muted small">{$t.trim.annNoSelection}</span>
-          </div>
+          <div class="row wrap ann-props-empty"></div>
         {/if}
         </div>
         <div class="muted small">{$t.trim.annHint}</div>
@@ -1169,6 +1319,7 @@
               tabindex="0"
               aria-label="{ann.kind} {fmtTime(ann.start)}-{fmtTime(ann.end)}"
               onpointerdown={(e) => onAnnBlockDown(e, ann)}
+              oncontextmenu={(e) => onAnnBlockContextMenu(e, ann)}
             >
               <span class="ann-edge left" data-edge="start" title={$t.trim.annClipHint}></span>
               <span class="ann-edge right" data-edge="end" title={$t.trim.annClipHint}></span>
@@ -1265,55 +1416,145 @@
       </div>
       <div class="muted small">{$t.trim.shortcutsHint}</div>
 
-      <!-- 匯出 -->
-      <div class="row wrap export-row">
-        <div class="preset-group" role="group" aria-label={$t.trim.exportMp4}>
-          <button class={preset === "original" ? "active-toggle" : ""} onclick={() => (preset = "original")}>{$t.trim.presetOriginal}</button>
-          <button class={preset === "720p" ? "active-toggle" : ""} onclick={() => (preset = "720p")}>{$t.trim.preset720}</button>
-          <button class={preset === "480p" ? "active-toggle" : ""} onclick={() => (preset = "480p")}>{$t.trim.preset480}</button>
+      <!-- 匯出：MP4 / GIF 分 tab，各自預設與大小估計，版面不亂 -->
+      <div class="export-tabs">
+        <div class="row wrap">
+          <div class="mode-seg" role="tablist" aria-label="{$t.trim.exportTabMp4}/{$t.trim.exportTabGif}">
+            <button
+              role="tab"
+              aria-selected={exportTab === "mp4"}
+              class={exportTab === "mp4" ? "mode-on" : ""}
+              onclick={() => (exportTab = "mp4")}
+            >{$t.trim.exportTabMp4}</button>
+            <button
+              role="tab"
+              aria-selected={exportTab === "gif"}
+              class={exportTab === "gif" ? "mode-on" : ""}
+              onclick={() => (exportTab = "gif")}
+            >{$t.trim.exportTabGif}</button>
+          </div>
+          <span class="spacer"></span>
+          <button disabled={busy} onclick={grabFrame} aria-label={$t.trim.grabFrame}>
+            <ImageDown size={16} />{$t.trim.grabFrame} ({fmtTime(current)})
+          </button>
         </div>
-        <button
-          class="primary"
-          disabled={busy || segments.length === 0}
-          onclick={() => exportWithAnns("mp4")}
-          aria-label={$t.trim.exportMp4}
-        >
-          <Scissors size={16} />{$t.trim.exportMp4}
-        </button>
-        <span class="muted small">
-          {fmt($t.trim.estimatedSize, { size: fmtBytes(mp4Estimate) })}
-          · {anns.length > 0 ? $t.trim.annBurnHint : segments.length <= 1 && preset === "original" ? $t.trim.fastCopyHint : $t.trim.reencodeHint}
-        </span>
-      </div>
-      <div class="row wrap">
-        <div class="preset-group" role="group" aria-label={$t.trim.gif}>
-          {#each GIF_PRESETS as p (p.id)}
-            <button class={gifPresetId === p.id ? "active-toggle" : ""} onclick={() => applyGifPreset(p.id)}>
-              {p.width}px/{p.fps}fps
+        {#if exportTab === "mp4"}
+          <div class="row wrap export-row" role="tabpanel">
+            <div class="preset-group" role="group" aria-label={$t.trim.exportMp4}>
+              <button class={preset === "original" ? "active-toggle" : ""} onclick={() => (preset = "original")}>{$t.trim.presetOriginal}</button>
+              <button class={preset === "720p" ? "active-toggle" : ""} onclick={() => (preset = "720p")}>{$t.trim.preset720}</button>
+              <button class={preset === "480p" ? "active-toggle" : ""} onclick={() => (preset = "480p")}>{$t.trim.preset480}</button>
+            </div>
+            <button
+              class="primary"
+              disabled={busy || segments.length === 0}
+              onclick={() => exportWithAnns("mp4")}
+              aria-label={$t.trim.exportMp4}
+            >
+              <Scissors size={16} />{$t.trim.exportMp4}
             </button>
-          {/each}
-        </div>
-        <label class="inline">
-          {$t.trim.gifWidth}
-          <input type="number" min="160" max="1920" step="20" bind:value={gifWidth} style="width:80px" aria-label={$t.trim.gifWidth} />
-        </label>
-        <label class="inline">
-          {$t.trim.gifFps}
-          <input type="number" min="1" max="30" step="1" bind:value={gifFps} style="width:64px" aria-label={$t.trim.gifFps} />
-        </label>
-        <button
-          disabled={busy || segments.length === 0}
-          onclick={() => exportWithAnns("gif")}
-          aria-label={$t.trim.gif}
-        >
-          {$t.trim.gif}
-        </button>
-        <span class="muted small">{fmt($t.trim.estimatedSize, { size: fmtBytes(gifEstimate) })}</span>
-        <span class="spacer"></span>
-        <button disabled={busy} onclick={grabFrame} aria-label={$t.trim.grabFrame}>
-          <ImageDown size={16} />{$t.trim.grabFrame} ({fmtTime(current)})
-        </button>
+            <span class="muted small">
+              {fmt($t.trim.estimatedSize, { size: fmtBytes(mp4Estimate) })}
+              · {anns.length > 0 ? $t.trim.annBurnHint : segments.length <= 1 && preset === "original" ? $t.trim.fastCopyHint : $t.trim.reencodeHint}
+            </span>
+          </div>
+        {:else}
+          <div class="row wrap export-row" role="tabpanel">
+            <div class="preset-group" role="group" aria-label={$t.trim.gif}>
+              {#each GIF_PRESETS as p (p.id)}
+                <button class={gifPresetId === p.id ? "active-toggle" : ""} onclick={() => applyGifPreset(p.id)}>
+                  {p.width}px/{p.fps}fps
+                </button>
+              {/each}
+            </div>
+            <label class="inline">
+              {$t.trim.gifWidth}
+              <input type="number" min="160" max="1920" step="20" bind:value={gifWidth} style="width:80px" aria-label={$t.trim.gifWidth} />
+            </label>
+            <label class="inline">
+              {$t.trim.gifFps}
+              <input type="number" min="1" max="30" step="1" bind:value={gifFps} style="width:64px" aria-label={$t.trim.gifFps} />
+            </label>
+            <button
+              class="primary"
+              disabled={busy || segments.length === 0}
+              onclick={() => exportWithAnns("gif")}
+              aria-label={$t.trim.gif}
+            >
+              {$t.trim.gif}
+            </button>
+            <span class="muted small">{fmt($t.trim.estimatedSize, { size: fmtBytes(gifEstimate) })}</span>
+          </div>
+        {/if}
       </div>
+    </div>
+  {/if}
+
+  {#if ctxMenu}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="ctx-menu"
+      role="menu"
+      tabindex="-1"
+      style="left:{ctxMenu.x}px;top:{ctxMenu.y}px"
+      onpointerdown={(e) => e.stopPropagation()}
+      oncontextmenu={(e) => e.preventDefault()}
+      onkeydown={(e) => {
+        // 鍵盤基本可達：上下移動焦點、Esc 關閉（Enter 由 button 原生觸發）
+        const items = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>(
+          ":scope > .ctx-item:not(:disabled), :scope > .ctx-sub > .ctx-item:not(:disabled)")];
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          items[(idx + 1) % items.length]?.focus();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          items[(idx - 1 + items.length) % items.length]?.focus();
+        } else if (e.key === "Escape") {
+          ctxMenu = null;
+        }
+      }}
+      {@attach (node) => {
+        node.querySelector<HTMLButtonElement>(".ctx-item:not(:disabled)")?.focus();
+      }}
+    >
+      {#each ctxMenu.items as item, i (i)}
+        {#if item === "sep"}
+          <div class="ctx-sep"></div>
+        {:else if item.children}
+          <div class="ctx-sub">
+            <button class="ctx-item" role="menuitem" aria-haspopup="menu">
+              <span>{item.label}</span><span class="ctx-arrow">›</span>
+            </button>
+            <div class="ctx-submenu" role="menu">
+              {#each item.children as child, j (j)}
+                {#if child !== "sep"}
+                  <button
+                    class={["ctx-item", child.danger && "danger"]}
+                    role="menuitem"
+                    disabled={child.disabled}
+                    onclick={() => { ctxMenu = null; child.action?.(); }}
+                  >
+                    <span class="ctx-check">{child.checked ? "✓" : ""}</span>
+                    <span>{child.label}</span>
+                  </button>
+                {/if}
+              {/each}
+            </div>
+          </div>
+        {:else}
+          <button
+            class={["ctx-item", item.danger && "danger"]}
+            role="menuitem"
+            disabled={item.disabled}
+            onclick={() => { ctxMenu = null; item.action?.(); }}
+          >
+            <span class="ctx-check">{item.checked ? "✓" : ""}</span>
+            <span>{item.label}</span>
+            {#if item.shortcut}<kbd>{item.shortcut}</kbd>{/if}
+          </button>
+        {/if}
+      {/each}
     </div>
   {/if}
 </div>
@@ -1531,4 +1772,32 @@
     outline: 3px solid #dc2626; outline-offset: 2px; border-radius: var(--radius);
   }
   .recording-hint { color: #dc2626; font-weight: 700; }
+  .export-tabs { display: flex; flex-direction: column; gap: 10px; }
+  /* 右鍵 app 選單：同編輯器 ctx-menu 視覺，fixed 定位跟游標 */
+  .ctx-menu {
+    position: fixed; z-index: 80; width: 224px; padding: 5px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 10px 32px rgba(0,0,0,0.22);
+    display: flex; flex-direction: column; gap: 1px;
+  }
+  .ctx-item {
+    border: none; background: transparent; justify-content: flex-start;
+    padding: 7px 10px; border-radius: 7px; font-size: 13.5px; text-align: left;
+    width: 100%;
+  }
+  .ctx-item:hover:not(:disabled), .ctx-item:focus-visible { background: var(--accent-soft); }
+  .ctx-item.danger { color: var(--danger); }
+  .ctx-item kbd { color: var(--muted); font-size: 11px; font-family: inherit; margin-left: auto; }
+  .ctx-check { width: 16px; flex: none; color: var(--accent); font-weight: 800; }
+  .ctx-arrow { margin-left: auto; color: var(--muted); }
+  .ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+  .ctx-sub { position: relative; }
+  .ctx-submenu {
+    display: none; position: absolute; left: calc(100% + 2px); top: -5px;
+    width: 140px; padding: 5px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 10px 32px rgba(0,0,0,0.22);
+    flex-direction: column; gap: 1px;
+  }
+  .ctx-sub:hover .ctx-submenu, .ctx-sub:focus-within .ctx-submenu { display: flex; }
 </style>

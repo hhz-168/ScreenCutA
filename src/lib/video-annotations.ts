@@ -84,6 +84,20 @@ export function makeVideoAnn(
   return ann;
 }
 
+/** 複製標註：新 id、位置微偏移讓使用者看得出是新的一份，區間/關鍵幀/樣式全保留。 */
+export function duplicateVideoAnn(ann: VideoAnnotation, offset = 24): VideoAnnotation {
+  return {
+    ...ann,
+    id: newId(),
+    x: ann.x + offset,
+    y: ann.y + offset,
+    x2: ann.x2 + offset,
+    y2: ann.y2 + offset,
+    points: ann.points.map((p) => ({ x: p.x + offset, y: p.y + offset })),
+    keyframes: ann.keyframes.map((k) => ({ ...k, x: k.x + offset, y: k.y + offset })),
+  };
+}
+
 export function annVisibleAt(ann: VideoAnnotation, t: number): boolean {
   return t >= ann.start && t < ann.end;
 }
