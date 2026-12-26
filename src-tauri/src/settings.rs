@@ -66,6 +66,9 @@ pub struct Settings {
     pub export_background: String,
     #[serde(default = "default_export_format")]
     pub export_format: String,
+    /// 上次使用的跟隨種類 face|text|object（浮窗按鈕選取態跟著它）。
+    #[serde(default = "default_last_follow_kind")]
+    pub last_follow_kind: String,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -129,6 +132,19 @@ fn default_export_format() -> String {
     "png".into()
 }
 
+fn default_last_follow_kind() -> String {
+    "face".into()
+}
+
+/// 跟隨種類正規化：face|text|object，未知值回 face。
+pub fn normalize_last_follow_kind(s: &str) -> &'static str {
+    match s {
+        "text" => "text",
+        "object" => "object",
+        _ => "face",
+    }
+}
+
 /// 匯出選項正規化：邊距只接受 0/8/16/32、背景 transparent|white、格式 png|jpg。
 pub fn normalize_export_padding(v: u32) -> u32 {
     if [0, 8, 16, 32].contains(&v) { v } else { 0 }
@@ -190,6 +206,7 @@ impl Default for Settings {
             export_padding: 0,
             export_background: default_export_background(),
             export_format: default_export_format(),
+            last_follow_kind: default_last_follow_kind(),
         }
     }
 }
@@ -294,6 +311,7 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.export_padding = normalize_export_padding(settings.export_padding);
     settings.export_background = normalize_export_background(&settings.export_background).into();
     settings.export_format = normalize_export_format(&settings.export_format).into();
+    settings.last_follow_kind = normalize_last_follow_kind(&settings.last_follow_kind).into();
     if !settings.magnifier_zoom.is_finite() {
         settings.magnifier_zoom = default_magnifier_zoom();
     }

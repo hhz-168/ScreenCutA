@@ -98,8 +98,34 @@ export function duplicateVideoAnn(ann: VideoAnnotation, offset = 24): VideoAnnot
   };
 }
 
-export function annVisibleAt(ann: VideoAnnotation, t: number): boolean {
-  return t >= ann.start && t < ann.end;
+/** 跟丟區間（跟隨不到的段；該段標註消失，軌道留缺口讓使用者自己補）。 */
+export interface LostRange { start: number; end: number }
+
+export function isLostAt(
+  ranges: readonly LostRange[] | undefined,
+  t: number,
+): boolean {
+  return !!ranges?.some((r) => t >= r.start && t < r.end);
+}
+
+/** 區間內且不在跟丟段才顯示（編輯/預覽/匯出一致，跟丟段直接消失）。 */
+export function annVisibleAt(
+  ann: VideoAnnotation,
+  t: number,
+  lost?: readonly LostRange[],
+): boolean {
+  return t >= ann.start && t < ann.end && !isLostAt(lost, t);
+}
+
+/** [start,end] 扣掉跟丟段後的子區間（匯出切段用）。 */
+export function visibleSubRanges(
+  start: number,
+  end: number,
+  lost?: readonly LostRange[],
+): LostRange[] {
+  let ranges: LostRange[] = [{ start, end }];
+  for (const r of lost ?? []) ranges = subtractRanges(ranges, r.start, r.end);
+  return ranges.filter((r) => r.end - r.start >= 0.01);
 }
 
 /** 預覽淡入淡出 alpha（0..1）；fade 關閉恆 1。 */
@@ -346,6 +372,9 @@ export interface BurnPiece {
   ann: VideoAnnotation;
   outStart: number;
   outEnd: number;
+  /** 只在標註真正的出現/消失端淡入/淡出；跟丟/刪段切口不淡（與預覽一致） */
+  fadeIn: boolean;
+  fadeOut: boolean;
   /** 關鍵幀軌跡（輸出時間 + 來源解析度座標），供 ffmpeg 表達式 */
   points: BurnPoint[];
 }
@@ -365,6 +394,7 @@ export interface RemapResult {
 export function remapAnnotations(
   anns: readonly VideoAnnotation[],
   segments: readonly Segment[],
+  lostRanges?: Record<string, readonly LostRange[]>,
 ): RemapResult {
   const pieces: BurnPiece[] = [];
   const dropped: VideoAnnotation[] = [];
@@ -378,15 +408,24 @@ export function remapAnnotations(
   }
   for (const ann of anns) {
     let kept = 0;
+    // 跟丟段不燒錄：先扣掉跟丟子區間，再與保留段取交集
+    const visible = visibleSubRanges(ann.start, ann.end, lostRanges?.[ann.id]);
     segments.forEach((seg, i) => {
-      const s = Math.max(ann.start, seg.start);
-      const e = Math.min(ann.end, seg.end);
-      if (e - s < 0.01) return;
-      kept += e - s;
-      const toOut = (t: number) => offsets[i] + (t - seg.start);
-      const times = [s, ...sortedKfs(ann).map((k) => k.t).filter((t) => t > s && t < e), e];
-      const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t) }));
-      pieces.push({ ann, outStart: toOut(s), outEnd: toOut(e), points });
+      for (const vis of visible) {
+        const s = Math.max(vis.start, seg.start);
+        const e = Math.min(vis.end, seg.end);
+        if (e - s < 0.01) continue;
+        kept += e - s;
+        const toOut = (t: number) => offsets[i] + (t - seg.start);
+        const times = [s, ...sortedKfs(ann).map((k) => k.t).filter((t) => t > s && t < e), e];
+        const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t) }));
+        pieces.push({
+          ann, outStart: toOut(s), outEnd: toOut(e),
+          fadeIn: ann.fade && Math.abs(s - ann.start) < 0.01,
+          fadeOut: ann.fade && Math.abs(e - ann.end) < 0.01,
+          points,
+        });
+      }
     });
     if (kept < 0.01) dropped.push(ann);
     else if (kept < ann.end - ann.start - 0.01) clipped.push(ann);
@@ -412,7 +451,8 @@ export interface StaticBurnGroup {
   anns: VideoAnnotation[];
   outStart: number;
   outEnd: number;
-  fade: boolean;
+  fadeIn: boolean;
+  fadeOut: boolean;
   /** 有移動時的位置軌跡（單一標註）；無移動為 null（全畫面 PNG） */
   points: BurnPoint[] | null;
   /** 有移動時的 PNG 邊界（來源座標，含描邊 padding） */
@@ -448,7 +488,7 @@ export function groupStaticPieces(
           anns: [ann],
           outStart: piece.outStart,
           outEnd: piece.outEnd,
-          fade: ann.fade,
+          fadeIn: piece.fadeIn, fadeOut: piece.fadeOut,
           points: piece.points.map((p) => ({
             t: p.t,
             x: p.x - videoW,
@@ -470,7 +510,7 @@ export function groupStaticPieces(
         anns: [ann],
         outStart: piece.outStart,
         outEnd: piece.outEnd,
-        fade: ann.fade,
+        fadeIn: piece.fadeIn, fadeOut: piece.fadeOut,
         points: piece.points.map((p) => ({
           t: p.t,
           x: Math.min(p.x, p.x + p.width) - pad,
@@ -489,13 +529,13 @@ export function groupStaticPieces(
       });
       continue;
     }
-    const key = `${piece.outStart.toFixed(3)}|${piece.outEnd.toFixed(3)}|${ann.fade}`;
+    const key = `${piece.outStart.toFixed(3)}|${piece.outEnd.toFixed(3)}|${piece.fadeIn}|${piece.fadeOut}`;
     const existing = byKey.get(key);
     if (existing) existing.anns.push(ann);
     else {
       const group: StaticBurnGroup = {
         anns: [ann], outStart: piece.outStart, outEnd: piece.outEnd,
-        fade: ann.fade, points: null, bounds: null, pad: 0, first: null,
+        fadeIn: piece.fadeIn, fadeOut: piece.fadeOut, points: null, bounds: null, pad: 0, first: null,
       };
       byKey.set(key, group);
       groups.push(group);

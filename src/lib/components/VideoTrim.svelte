@@ -334,7 +334,10 @@
       (e) => { if (followProgress) followProgress = e.payload; },
     );
     api.getSettings()
-      .then((st) => { annRailCollapsed = st.annRailCollapsed ?? false; })
+      .then((st) => {
+        annRailCollapsed = st.annRailCollapsed ?? false;
+        if (st.lastFollowKind) lastFollowKind = st.lastFollowKind;
+      })
       .catch(() => {});
     // 載入剪輯專案 sidecar（歷史剪刀圖示點擊即還原；無專案開新剪輯）
     if (videoPath) {
@@ -817,6 +820,10 @@
     const initial = geometryAt(ann, from);
     videoEl?.pause();
     lastFollowKind = kind;
+    // 選取態跟著實際使用的跟隨種類，跨標註/重開浮窗/重啟都記住
+    api.getSettings()
+      .then((st) => api.saveSettings({ ...st, lastFollowKind: kind }))
+      .catch(() => {});
     // 文字跟隨先 OCR 一張讓使用者確認/修改（取消不動作）
     if (kind === "text" && !textOpts) {
       textProbing = true;
@@ -1166,7 +1173,7 @@
   /** 組燒錄 payload：刪段重映射、靜態標註預渲染 PNG、遮罩軌跡。null=使用者取消。 */
   async function buildBurnPayload(): Promise<BurnPayloadArg | null> {
     if (anns.length === 0 || !info) return { images: [], masks: [] };
-    const { pieces, dropped } = remapAnnotations(anns, segments);
+    const { pieces, dropped } = remapAnnotations(anns, segments, lostRanges);
     if (dropped.length > 0) {
       const msg = fmt($t.trim.annDroppedConfirm, { count: dropped.length });
       let proceed = true;
@@ -1179,7 +1186,8 @@
         const svg = buildVideoAnnSvg(group.anns, group.anns[0].start, info.width, info.height);
         images.push({
           pngBase64: await svgToPngBase64(svg, info.width, info.height),
-          start: group.outStart, end: group.outEnd, fade: group.fade, points: [],
+          start: group.outStart, end: group.outEnd,
+          fadeIn: group.fadeIn, fadeOut: group.fadeOut, points: [],
         });
       } else {
         // 移動標註：PNG 以第一軌跡點幾何繪製，overlay 位置隨軌跡
@@ -1203,7 +1211,8 @@
           [shifted], shifted.start, group.bounds.width, group.bounds.height);
         images.push({
           pngBase64: await svgToPngBase64(svg, group.bounds.width, group.bounds.height),
-          start: group.outStart, end: group.outEnd, fade: group.fade,
+          start: group.outStart, end: group.outEnd,
+          fadeIn: group.fadeIn, fadeOut: group.fadeOut,
           points: group.points,
         });
       }
@@ -1212,7 +1221,8 @@
       .filter((piece) => piece.ann.kind === "mosaic" || piece.ann.kind === "blur")
       .map((piece) => ({
         kind: piece.ann.kind as "mosaic" | "blur",
-        start: piece.outStart, end: piece.outEnd, fade: piece.ann.fade,
+        start: piece.outStart, end: piece.outEnd,
+        fadeIn: piece.fadeIn, fadeOut: piece.fadeOut,
         points: piece.points,
       }));
     return { images, masks };
@@ -1345,17 +1355,23 @@
                 <progress value={followProgress.done} max={Math.max(1, followProgress.total)}></progress>
                 <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annFollowCancel}</button>
               {:else}
-                <button class="primary small" onclick={() => startFollow("face", false)}
+                <button class={["small", lastFollowKind === "face" && "active-toggle"]}
+                  onclick={() => startFollow("face", false)}
+                  aria-pressed={lastFollowKind === "face"}
                   title={$t.trim.annFaceFollowHint} aria-label={$t.trim.annFaceFollow}>
                   <ScanFace size={15} />{$t.trim.annFaceFollow}
                 </button>
                 {#if ocrSupported}
-                  <button class="small" onclick={() => startFollow("text", false)}
+                  <button class={["small", lastFollowKind === "text" && "active-toggle"]}
+                    onclick={() => startFollow("text", false)}
+                    aria-pressed={lastFollowKind === "text"}
                     title={$t.trim.annTextFollowHint} aria-label={$t.trim.annTextFollow}>
                     <ScanText size={15} />{$t.trim.annTextFollow}
                   </button>
                 {/if}
-                <button class="small" onclick={() => startFollow("object", false)}
+                <button class={["small", lastFollowKind === "object" && "active-toggle"]}
+                  onclick={() => startFollow("object", false)}
+                  aria-pressed={lastFollowKind === "object"}
                   title={$t.trim.annObjectFollowHint} aria-label={$t.trim.annObjectFollow}>
                   <BoxSelect size={15} />{$t.trim.annObjectFollow}
                 </button>
@@ -1489,6 +1505,7 @@
         >
           <AnnotationLayer
             annotations={anns}
+            {lostRanges}
             {current}
             {duration}
             videoW={info.width}
@@ -2097,9 +2114,11 @@
   .text-confirm-input { width: 100%; font-size: 16px; padding: 8px 10px; box-sizing: border-box; }
   .text-confirm-all { display: flex; align-items: center; gap: 8px; cursor: pointer; }
   .text-confirm-actions { justify-content: flex-end; gap: 8px; }
+  /* 跟丟缺口：深底紅斜紋＋紅框，一眼看出這段標註消失、要自己補 */
   .lost-seg {
     position: absolute; top: 0; bottom: 0; min-width: 3px;
-    background: repeating-linear-gradient(45deg, rgba(220,38,38,0.95) 0 5px, rgba(127,29,29,0.95) 5px 10px);
+    background: repeating-linear-gradient(45deg, rgba(220,38,38,0.95) 0 4px, rgba(0,0,0,0.72) 4px 8px);
+    box-shadow: inset 0 0 0 1.5px #dc2626;
     cursor: pointer; z-index: 1;
   }
   .kf-dot {

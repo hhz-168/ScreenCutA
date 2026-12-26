@@ -68,6 +68,8 @@ export interface Settings {
   sidebarCollapsed: boolean;
   /** 剪輯頁左側標註工具列折疊狀態。 */
   annRailCollapsed: boolean;
+  /** 上次使用的跟隨種類（人臉/文字/物件）：浮窗按鈕選取態跟著它。 */
+  lastFollowKind: "face" | "text" | "object";
   /** 匯出圖檔上次選擇：邊距/背景/格式（按匯出時對話框選，記住上次）。 */
   exportPadding: number;
   exportBackground: "transparent" | "white";
@@ -134,11 +136,13 @@ export interface BurnPointArg {
   t: number; x: number; y: number; width: number; height: number;
 }
 export interface BurnImageArg {
-  pngBase64: string; start: number; end: number; fade: boolean;
+  pngBase64: string; start: number; end: number;
+  fadeIn: boolean; fadeOut: boolean;
   points: BurnPointArg[];
 }
 export interface BurnMaskArg {
-  kind: "mosaic" | "blur"; start: number; end: number; fade: boolean;
+  kind: "mosaic" | "blur"; start: number; end: number;
+  fadeIn: boolean; fadeOut: boolean;
   points: BurnPointArg[];
 }
 export interface BurnPayloadArg {

@@ -4,7 +4,7 @@
   // 手動拖移錄軌（recording 時拖著標註跟目標移動，父層取樣成軌道）。
   import {
     makeVideoAnn, geometryAt, upsertKeyframe, annVisibleAt, annDisplayAlpha,
-    type VideoAnnotation, type VideoAnnKind,
+    type VideoAnnotation, type VideoAnnKind, type LostRange,
   } from "$lib/video-annotations";
   import { arrowHeadPoints, type Bounds } from "$lib/editor-model";
   import { t } from "$lib/i18n";
@@ -13,6 +13,7 @@
 
   let {
     annotations,
+    lostRanges = {},
     current,
     duration,
     videoW,
@@ -35,6 +36,8 @@
     onContextMenu,
   }: {
     annotations: VideoAnnotation[];
+    /** 跟丟段（annId → 區間）：該段標註消失，編輯/預覽一致 */
+    lostRanges?: Record<string, LostRange[]>;
     current: number;
     duration: number;
     videoW: number;
@@ -400,9 +403,11 @@
     }
   }
 
-  // 標註只在區間內顯示（播放/暫停/選取皆然，無殘影）；
-  // 找標註靠點標註軌色塊跳播放頭到區間內。
-  const visible = $derived(annotations.filter((a) => annVisibleAt(a, current)));
+  // 標註只在區間內且非跟丟段顯示（播放/暫停/選取皆然，無殘影）；
+  // 跟丟段直接消失，軌道留缺口，使用者自己再加標註補。
+  const visible = $derived(
+    annotations.filter((a) => annVisibleAt(a, current, lostRanges[a.id])),
+  );
   const editingAnn = $derived(annotations.find((a) => a.id === editingId) ?? null);
 </script>
 

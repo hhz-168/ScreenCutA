@@ -762,7 +762,11 @@ pub struct BurnImage {
     pub png_base64: String,
     pub start: f64,
     pub end: f64,
-    pub fade: bool,
+    /// 只在標註真正的出現/消失端淡入/淡出（跟丟/刪段切口不淡）
+    #[serde(default = "default_true")]
+    pub fade_in: bool,
+    #[serde(default = "default_true")]
+    pub fade_out: bool,
     #[serde(default)]
     pub points: Vec<BurnPoint>,
 }
@@ -774,7 +778,10 @@ pub struct MaskRegion {
     pub kind: String,
     pub start: f64,
     pub end: f64,
-    pub fade: bool,
+    #[serde(default = "default_true")]
+    pub fade_in: bool,
+    #[serde(default = "default_true")]
+    pub fade_out: bool,
     pub points: Vec<BurnPoint>,
 }
 
@@ -891,21 +898,30 @@ fn lerp_expr(points: &[(f64, f64)]) -> String {
     expr
 }
 
-fn fade_filters(start: f64, end: f64, fade: bool) -> String {
-    if !fade {
+fn default_true() -> bool {
+    true
+}
+
+fn fade_filters(start: f64, end: f64, fade_in: bool, fade_out: bool) -> String {
+    if !fade_in && !fade_out {
         return String::new();
     }
     let d = 0.3_f64.min((end - start) / 2.0);
     if d <= 0.01 {
         return String::new();
     }
-    format!(
-        ",fade=t=in:st={}:d={}:alpha=1,fade=t=out:st={}:d={}:alpha=1",
-        secs(start),
-        secs(d),
-        secs((end - d).max(start)),
-        secs(d)
-    )
+    let mut out = String::new();
+    if fade_in {
+        out += &format!(",fade=t=in:st={}:d={}:alpha=1", secs(start), secs(d));
+    }
+    if fade_out {
+        out += &format!(
+            ",fade=t=out:st={}:d={}:alpha=1",
+            secs((end - d).max(start)),
+            secs(d)
+        );
+    }
+    out
 }
 
 /// 標註燒錄 filter_complex：保留段拼接為底，依序疊靜態 PNG、
@@ -929,7 +945,7 @@ pub fn burn_filter(
     let mut cur = 0usize;
     for (i, img) in payload.images.iter().enumerate() {
         let input = i + 1;
-        let fade = fade_filters(img.start, img.end, img.fade);
+        let fade = fade_filters(img.start, img.end, img.fade_in, img.fade_out);
         if img.points.is_empty() {
             // 全畫面 PNG：scale2ref 對齊底圖尺寸（720p/480p 自動等比）
             parts.push(format!("[{input}:v]format=rgba{fade}[ov{i}]"));
@@ -999,7 +1015,7 @@ pub fn burn_filter(
             let sigma = (20.0 * sx).clamp(5.0, 60.0);
             format!("gblur=sigma={}", fnum(sigma))
         };
-        let fade = fade_filters(mask.start, mask.end, mask.fade);
+        let fade = fade_filters(mask.start, mask.end, mask.fade_in, mask.fade_out);
         // crop w/h 表達式在 init 求值（t 未知會壞），改固定最大值裁切，
         // x/y 表達式逐幀跟隨，尺寸變化再 scale 表達式拉伸
         let crop_w = clamp_pts.iter().map(|p| p.width).fold(2.0_f64, f64::max).ceil();
@@ -1464,10 +1480,10 @@ mod tests {
         let segs = [Segment { start: 0.0, end: 6.0 }];
         let payload = BurnPayload {
             images: vec![BurnImage {
-                png_base64: String::new(), start: 1.0, end: 4.0, fade: true, points: vec![],
+                png_base64: String::new(), start: 1.0, end: 4.0, fade_in: true, fade_out: true, points: vec![],
             }],
             masks: vec![MaskRegion {
-                kind: "mosaic".into(), start: 0.0, end: 6.0, fade: false,
+                kind: "mosaic".into(), start: 0.0, end: 6.0, fade_in: false, fade_out: false,
                 points: vec![
                     BurnPoint { t: 0.0, x: 0.0, y: 100.0, width: 200.0, height: 200.0 },
                     BurnPoint { t: 3.0, x: 900.0, y: 100.0, width: 200.0, height: 200.0 },
@@ -1499,7 +1515,7 @@ mod tests {
         let bad = BurnPayload {
             images: vec![],
             masks: vec![MaskRegion {
-                kind: "mosaic".into(), start: 5.0, end: 4.0, fade: false,
+                kind: "mosaic".into(), start: 5.0, end: 4.0, fade_in: false, fade_out: false,
                 points: vec![BurnPoint { t: 0.0, x: 0.0, y: 0.0, width: 10.0, height: 10.0 }],
             }],
         };
@@ -1507,7 +1523,7 @@ mod tests {
         let bad_kind = BurnPayload {
             images: vec![],
             masks: vec![MaskRegion {
-                kind: "sparkle".into(), start: 0.0, end: 1.0, fade: false,
+                kind: "sparkle".into(), start: 0.0, end: 1.0, fade_in: false, fade_out: false,
                 points: vec![BurnPoint { t: 0.0, x: 0.0, y: 0.0, width: 10.0, height: 10.0 }],
             }],
         };
@@ -1526,10 +1542,10 @@ mod tests {
         let payload = BurnPayload {
             images: vec![
                 BurnImage {
-                    png_base64: String::new(), start: 0.5, end: 3.5, fade: true, points: vec![],
+                    png_base64: String::new(), start: 0.5, end: 3.5, fade_in: true, fade_out: true, points: vec![],
                 },
                 BurnImage {
-                    png_base64: String::new(), start: 1.0, end: 4.0, fade: false,
+                    png_base64: String::new(), start: 1.0, end: 4.0, fade_in: false, fade_out: false,
                     points: vec![
                         BurnPoint { t: 1.0, x: 50.0, y: 400.0, width: 220.0, height: 80.0 },
                         BurnPoint { t: 4.0, x: 650.0, y: 400.0, width: 220.0, height: 80.0 },
@@ -1537,7 +1553,7 @@ mod tests {
                 },
             ],
             masks: vec![MaskRegion {
-                kind: "mosaic".into(), start: 0.0, end: 6.0, fade: false,
+                kind: "mosaic".into(), start: 0.0, end: 6.0, fade_in: false, fade_out: false,
                 points: vec![
                     BurnPoint { t: 0.0, x: 80.0, y: 80.0, width: 160.0, height: 160.0 },
                     BurnPoint { t: 3.0, x: 680.0, y: 80.0, width: 160.0, height: 160.0 },

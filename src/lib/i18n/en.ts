@@ -275,7 +275,7 @@ export const en: Messages = {
     annClipHint: "Drag to clip annotation start/end",
     annFaceFollowNone: "No face detected: make sure the box frames a face visible in the interval",
     annFollowRefollow: "Re-follow from here",
-    annLostHint: "Red segments are lost (held at last position); click to jump, fix position, then re-follow",
+    annLostHint: "Hatched red segments are lost (annotation hidden there); click to jump, re-follow, or add another annotation to cover it",
     annPropsTitle: "Annotation",
     annPropsClose: "Close properties",
     annStart: "In",
