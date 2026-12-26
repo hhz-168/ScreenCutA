@@ -2420,7 +2420,33 @@ async fn track_object(
     .map_err(|e| e.to_string())?
 }
 
-/// 文字跟隨：框內 OCR 取得文字後逐幀 OCR 定位（Linux 無 OCR，前端隱藏入口）。
+/// 文字跟隨首幀 probe：框內 OCR 文字供使用者確認/修改（* ? 萬用）。
+#[tauri::command]
+async fn ocr_text_probe(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    at: f64,
+    initial: track::FaceBox,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ocr::capability(&app).supported {
+            return Err("此平台不支援文字跟隨（無內建 OCR）".to_string());
+        }
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
+        let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        track::probe_text(
+            Some(&app), &ffmpeg_path, &input, at, initial, info.width, info.height,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 文字跟隨：確認樣式（可含 * ?）後 3fps 逐幀 OCR 定位＋位移補償；
+/// all_matches 時全畫面符合文字各一條軌道（Linux 無 OCR，前端隱藏入口）。
 #[tauri::command]
 async fn track_text(
     app: AppHandle,
@@ -2429,6 +2455,8 @@ async fn track_text(
     start: f64,
     end: f64,
     initial: track::FaceBox,
+    pattern: Option<String>,
+    all_matches: bool,
 ) -> Result<track::FaceTrackResult, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -2441,6 +2469,7 @@ async fn track_text(
         let app_progress = app.clone();
         track::track_text(
             Some(&app), &ffmpeg_path, &input, start, end, initial, info.width, info.height,
+            pattern, all_matches,
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -3658,6 +3687,7 @@ pub fn run() {
             track_face,
             track_object,
             track_text,
+            ocr_text_probe,
             cancel_face_track,
         ])
         .run(tauri::generate_context!())
@@ -3675,10 +3705,12 @@ pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
         let initial = track::FaceBox { x, y, width: w, height: h };
         let progress = |done: usize, total: usize| eprintln!("progress {done}/{total}");
-        let result = if mode == "text" {
+        let result = if mode == "text" || mode == "textall" {
             track::track_text(
                 None, &ffmpeg_path, &input, 0.0, info.duration_secs,
-                initial, info.width, info.height, &progress,
+                initial, info.width, info.height,
+                if mode == "textall" { Some("目標*".to_string()) } else { None },
+                mode == "textall", &progress,
             )?
         } else if mode == "object" {
             track::track_object(

@@ -88,6 +88,13 @@
   let followProgress = $state<{ done: number; total: number } | null>(null);
   let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
   let lastFollowKind = $state<"face" | "text" | "object">("face");
+  // 文字跟隨確認框：先 OCR 一張，確認/修改文字（* ? 萬用）與全畫面開關後才跟隨
+  let textConfirm = $state<{
+    annId: string; from: number; fromCurrent: boolean;
+    initial: { x: number; y: number; width: number; height: number };
+    pattern: string; all: boolean;
+  } | null>(null);
+  let textProbing = $state(false);
   // 文字跟隨需平台 OCR；Linux 無內建 OCR，入口完全不出現
   let ocrSupported = $state(false);
   // 剪輯專案自動存檔（sidecar，比照圖片編輯；無 load/儲存 button）
@@ -798,20 +805,37 @@
 
 
   /** 跟隨：框住目標後分析區間，結果產生關鍵幀軌道。fromCurrent=從播放頭重新跟隨。 */
-  async function startFollow(kind: "face" | "text" | "object", fromCurrent = false) {
+  async function startFollow(
+    kind: "face" | "text" | "object",
+    fromCurrent = false,
+    textOpts?: { pattern: string; all: boolean },
+  ) {
     const ann = selectedAnn;
-    if (!ann || !videoPath || followProgress) return;
+    if (!ann || !videoPath || followProgress || textProbing) return;
     const { geometryAt } = await import("$lib/video-annotations");
     const from = fromCurrent ? Math.max(ann.start, Math.min(current, ann.end - 0.1)) : ann.start;
     const initial = geometryAt(ann, from);
     videoEl?.pause();
     lastFollowKind = kind;
+    // 文字跟隨先 OCR 一張讓使用者確認/修改（取消不動作）
+    if (kind === "text" && !textOpts) {
+      textProbing = true;
+      try {
+        const text = await api.ocrTextProbe(videoPath, from, initial);
+        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: text, all: false };
+      } catch (e) {
+        onToast(String(e), true);
+      } finally {
+        textProbing = false;
+      }
+      return;
+    }
     followProgress = { done: 0, total: 1 };
     try {
       const result = kind === "face"
         ? await api.trackFace(videoPath, from, ann.end, initial)
         : kind === "text"
-          ? await api.trackText(videoPath, from, ann.end, initial)
+          ? await api.trackText(videoPath, from, ann.end, initial, textOpts?.pattern, textOpts?.all ?? false)
           : await api.trackObject(videoPath, from, ann.end, initial);
       if (result.coverage <= 0 || result.samples.length === 0) {
         onToast(kind === "object" ? $t.trim.annObjectFollowNone : $t.trim.annFaceFollowNone, true);
@@ -829,6 +853,24 @@
           width: sm.width + dw, height: sm.height + dh,
         };
       });
+      if (kind === "text" && textOpts?.all && result.tracks && result.tracks.length > 0) {
+        // 全畫面：第一條套原標註，其餘各複製一份標註套軌道
+        const clones = result.tracks.slice(1).map((tr) => {
+          const clone = duplicateVideoAnn(ann, 0);
+          return { ann: applyTrack(clone, tr.samples), lost: tr.lost };
+        });
+        const next = applyTrack(ann, result.tracks[0].samples);
+        anns = [...anns.map((a) => (a.id === ann.id ? next : a)), ...clones.map((c) => c.ann)];
+        const lr = { ...lostRanges, [ann.id]: result.tracks[0].lost };
+        for (const c of clones) lr[c.ann.id] = c.lost;
+        lostRanges = lr;
+        onToast(fmt($t.trim.annTextFollowAllDone, {
+          text: result.targetText ?? textOpts.pattern,
+          count: result.tracks.length,
+        }));
+        seek(ann.start);
+        return;
+      }
       const next = applyTrack(ann, samples);
       anns = anns.map((a) => (a.id === ann.id ? next : a));
       lostRanges = { ...lostRanges, [ann.id]: result.lost };
@@ -1363,6 +1405,39 @@
         </div>
         {/if}
       {/if}
+      {#if textConfirm}
+        <div class="text-confirm-backdrop" role="presentation"
+          onclick={(e) => { if (e.target === e.currentTarget) textConfirm = null; }}>
+          <div class="text-confirm" role="dialog" aria-modal="true" aria-label={$t.trim.annTextConfirmTitle}>
+            <h3>{$t.trim.annTextConfirmTitle}</h3>
+            <input
+              class="text-confirm-input"
+              bind:value={textConfirm.pattern}
+              aria-label={$t.trim.annTextConfirmTitle}
+              onkeydown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === "Enter") {
+                  const tc = textConfirm; textConfirm = null;
+                  if (tc && tc.pattern.trim()) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim(), all: tc.all });
+                } else if (e.key === "Escape") textConfirm = null;
+              }}
+            />
+            <p class="muted small">{$t.trim.annTextConfirmHint}</p>
+            <label class="text-confirm-all" title={$t.trim.annTextConfirmAllHint}>
+              <input type="checkbox" bind:checked={textConfirm.all} />
+              {$t.trim.annTextConfirmAll}
+            </label>
+            <div class="row text-confirm-actions">
+              <button onclick={() => (textConfirm = null)}>{$t.trim.annTextConfirmCancel}</button>
+              <button class="primary" disabled={!textConfirm.pattern.trim()}
+                onclick={() => {
+                  const tc = textConfirm; textConfirm = null;
+                  if (tc) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim(), all: tc.all });
+                }}>{$t.trim.annTextConfirmStart}</button>
+            </div>
+          </div>
+        </div>
+      {/if}
       <div class="video-wrap" bind:this={videoWrapEl}
         onwheel={onVideoWheel}
         onpointerdowncapture={onVideoPointerDownCapture}
@@ -1424,6 +1499,7 @@
             fontSize={annFont}
             selectedId={selectedAnnId}
             previewMode={trimMode === "preview"}
+            {viewZoom}
             videoEl={videoEl}
             onChange={onAnnsChange}
             onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
@@ -2007,6 +2083,20 @@
   }
   .lost-hint { color: #dc2626; font-weight: 600; }
   .follow-progress { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .text-confirm-backdrop {
+    position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
+    background: rgba(0, 0, 0, 0.45);
+  }
+  .text-confirm {
+    width: min(420px, calc(100vw - 32px)); padding: 16px; border-radius: 12px;
+    background: var(--surface, #1f2430); color: var(--text, #eee);
+    border: 1px solid var(--border, #444); box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .text-confirm h3 { margin: 0; font-size: 15px; }
+  .text-confirm-input { width: 100%; font-size: 16px; padding: 8px 10px; box-sizing: border-box; }
+  .text-confirm-all { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .text-confirm-actions { justify-content: flex-end; gap: 8px; }
   .lost-seg {
     position: absolute; top: 0; bottom: 0; min-width: 3px;
     background: repeating-linear-gradient(45deg, rgba(220,38,38,0.95) 0 5px, rgba(127,29,29,0.95) 5px 10px);

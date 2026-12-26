@@ -75,6 +75,21 @@ pub struct FaceTrackResult {
     /// 文字跟隨辨識到的目標文字（人臉/物件跟隨為 null）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_text: Option<String>,
+    /// 全畫面文字跟隨：每個符合文字一條軌道（單一跟隨為空，
+    /// 主結果即第一條/唯一軌道）
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tracks: Vec<TextTrackResult>,
+}
+
+/// 全畫面文字跟隨的單一目標軌道。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextTrackResult {
+    pub samples: Vec<TrackSample>,
+    pub lost: Vec<LostRange>,
+    pub coverage: f64,
+    pub total_frames: usize,
+    pub detected_frames: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -689,6 +704,7 @@ pub fn track_face(
         total_frames,
         detected_frames,
         target_text: None,
+        tracks: Vec::new(),
     })
 }
 
@@ -700,6 +716,65 @@ pub fn track_face(
 
 /// 結果組裝：tracked 為分析影格座標，sx/sy 換回來源座標。
 fn build_result(
+    tracked: Vec<(FaceBox, bool)>,
+    start: f64,
+    end: f64,
+    fps: f64,
+    sx: f64,
+    sy: f64,
+    target_text: Option<String>,
+) -> FaceTrackResult {
+    build_result_upsampled(tracked, start, end, fps, sx, sy, target_text, 1)
+}
+
+/// 位移補償升採樣：3fps OCR 樣本之間以單調三次 Hermite 補中點
+/// （速度由相鄰樣本估計並夾在單調範圍），等速精確、加速/減速比線性
+/// 插值貼近真實運動；段端點相同（靜止）時中點不動，起步不提前
+/// （v0.14.2 不回歸）；跟丟段維持線性（停最後位置語意不變）。
+fn compensated_midpoint(
+    prev: Option<FaceBox>,
+    a: FaceBox,
+    b: FaceBox,
+    next: Option<FaceBox>,
+    dt: f64,
+) -> FaceBox {
+    fn mid(p_prev: Option<f64>, pa: f64, pb: f64, p_next: Option<f64>, dt: f64) -> f64 {
+        let slope = (pb - pa) / dt;
+        if slope == 0.0 {
+            return pa;
+        }
+        // 端點速度：中央差分，夾在 [0, 2*slope] 同號範圍保單調不 overshoot
+        let vel = |p0: Option<f64>, p1: f64, p2: f64| -> f64 {
+            let v = match p0 {
+                Some(q) => (p2 - q) / (2.0 * dt),
+                None => slope,
+            };
+            let (lo, hi) = if slope > 0.0 { (0.0, 2.0 * slope) } else { (2.0 * slope, 0.0) };
+            let _ = p1;
+            v.clamp(lo, hi)
+        };
+        let m0 = vel(p_prev, pa, pb);
+        let m1 = match p_next {
+            Some(q) => {
+                let v = (q - pa) / (2.0 * dt);
+                let (lo, hi) = if slope > 0.0 { (0.0, 2.0 * slope) } else { (2.0 * slope, 0.0) };
+                v.clamp(lo, hi)
+            }
+            None => slope,
+        };
+        let v = (pa + pb) / 2.0 + (m0 - m1) * dt / 8.0;
+        v.clamp(pa.min(pb), pa.max(pb))
+    }
+    FaceBox {
+        x: mid(prev.map(|q| q.x), a.x, b.x, next.map(|q| q.x), dt),
+        y: mid(prev.map(|q| q.y), a.y, b.y, next.map(|q| q.y), dt),
+        width: mid(prev.map(|q| q.width), a.width, b.width, next.map(|q| q.width), dt),
+        height: mid(prev.map(|q| q.height), a.height, b.height, next.map(|q| q.height), dt),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_result_upsampled(
     mut tracked: Vec<(FaceBox, bool)>,
     start: f64,
     end: f64,
@@ -707,6 +782,7 @@ fn build_result(
     sx: f64,
     sy: f64,
     target_text: Option<String>,
+    upsample: usize,
 ) -> FaceTrackResult {
     let total_frames = tracked.len();
     let detected_frames = tracked.iter().filter(|(_, hit)| *hit).count();
@@ -723,6 +799,34 @@ fn build_result(
             width: b.width / sx,
             height: b.height / sy,
         });
+        // 位移補償中點（僅文字跟隨 upsample=2：3fps OCR → 6fps 軌道）
+        if upsample >= 2 && i + 1 < tracked.len() {
+            let (nb, nhit) = tracked[i + 1];
+            let dt = 1.0 / fps;
+            let m = if *hit && nhit {
+                compensated_midpoint(
+                    if i > 0 { Some(tracked[i - 1].0) } else { None },
+                    *b,
+                    nb,
+                    tracked.get(i + 2).map(|q| q.0),
+                    dt,
+                )
+            } else {
+                FaceBox {
+                    x: (b.x + nb.x) / 2.0,
+                    y: (b.y + nb.y) / 2.0,
+                    width: (b.width + nb.width) / 2.0,
+                    height: (b.height + nb.height) / 2.0,
+                }
+            };
+            samples.push(TrackSample {
+                t: t + dt / 2.0,
+                x: m.x / sx,
+                y: m.y / sy,
+                width: m.width / sx,
+                height: m.height / sy,
+            });
+        }
         if !hit && lost_start.is_none() {
             lost_start = Some(t);
         }
@@ -746,6 +850,7 @@ fn build_result(
         total_frames,
         detected_frames,
         target_text,
+        tracks: Vec::new(),
     }
 }
 
@@ -1114,6 +1219,57 @@ fn normalize_text(s: &str) -> String {
         .collect()
 }
 
+/// 比對樣式正規化：保留萬用字元 *（任意多字）與 ?（任意一字），
+/// 其餘同 normalize_text（去空白/標點、小寫）。
+fn normalize_pattern(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '*' || *c == '?')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 萬用比對：* 任意長度（含空）、? 恰一字，其餘逐字相同。
+fn wildcard_match(pattern: &[char], text: &[char]) -> bool {
+    // DP：dp[j] = pattern 前段是否匹配 text[..j]
+    let mut dp = vec![false; text.len() + 1];
+    dp[0] = true;
+    for &pc in pattern {
+        let mut next = vec![false; text.len() + 1];
+        if pc == '*' {
+            let mut acc = false;
+            for j in 0..=text.len() {
+                acc = acc || dp[j];
+                next[j] = acc;
+            }
+        } else {
+            for j in 1..=text.len() {
+                next[j] = dp[j - 1] && (pc == '?' || pc == text[j - 1]);
+            }
+        }
+        dp = next;
+    }
+    dp[text.len()]
+}
+
+/// 候選文字對比對樣式的相似度：含萬用字元時完全匹配給 1.0，
+/// 未匹配退回與樣式字面部分的相似度（容忍 OCR 誤字）；
+/// 無萬用字元即一般文字相似度。
+fn pattern_similarity(candidate_norm: &str, pattern_norm: &str) -> f64 {
+    if pattern_norm.contains('*') || pattern_norm.contains('?') {
+        let p: Vec<char> = pattern_norm.chars().collect();
+        let c: Vec<char> = candidate_norm.chars().collect();
+        if wildcard_match(&p, &c) {
+            return 1.0;
+        }
+        let literal: String = pattern_norm.chars().filter(|c| *c != '*' && *c != '?').collect();
+        if literal.is_empty() {
+            return 0.0;
+        }
+        return text_similarity(candidate_norm, &literal) * 0.9;
+    }
+    text_similarity(candidate_norm, pattern_norm)
+}
+
 /// Levenshtein 相似度 0..1（1=相同）。
 fn text_similarity(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
@@ -1154,7 +1310,7 @@ fn pick_text_candidate<'a>(
     candidates
         .iter()
         .map(|(text, b)| {
-            let sim = text_similarity(&normalize_text(text), target_norm);
+            let sim = pattern_similarity(&normalize_text(text), target_norm);
             let (cx, cy) = b.center();
             let dist = ((cx - predicted.0).powi(2) + (cy - predicted.1).powi(2)).sqrt();
             let score = sim - (dist / diag.max(1.0)).min(2.0) * 0.01;
@@ -1165,7 +1321,9 @@ fn pick_text_candidate<'a>(
         .map(|(b, sim, _)| (b, sim))
 }
 
-const TEXT_FPS: f64 = 5.0;
+/// 文字跟隨取樣率（v0.15.0 由 5fps 降至 3fps，幀間位移以
+/// 單調三次補償升採樣至 6fps 軌道，OCR 次數少 40%）。
+const TEXT_FPS: f64 = 3.0;
 const TEXT_SIM_THRESHOLD: f64 = 0.55;
 /// 搜尋區裁切 OCR 的接受門檻：相似度夠高就用裁切結果，低於此（或找到的
 /// 框貼著裁切邊緣、可能被截斷）整幀 OCR 再找一次保準確度。剖面實測
@@ -1373,10 +1531,241 @@ fn ocr_frames_parallel(
     Ok(all)
 }
 
+
+/// 全畫面文字跟隨：首幀整幀 OCR 找所有符合樣式的文字（去重疊、上限 20），
+/// 之後逐幀整幀 OCR 一次、多目標共用辨識結果各自關聯。
+#[allow(clippy::too_many_arguments)]
+fn track_text_all(
+    app: Option<&tauri::AppHandle>,
+    stdout: &mut std::process::ChildStdout,
+    first: Vec<u8>,
+    init: FaceBox,
+    base: FaceBox,
+    target_norm: &str,
+    text: String,
+    start: f64,
+    end: f64,
+    fw: u32,
+    fh: u32,
+    sx: f64,
+    sy: f64,
+    frame_bytes: usize,
+    batch_size: usize,
+    threads: usize,
+    total: usize,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    struct Target {
+        init: FaceBox,
+        base: FaceBox,
+        last: FaceBox,
+        velocity: (f64, f64),
+        tracked: Vec<(FaceBox, bool)>,
+    }
+    let full = crop_rgb_rgba(&first, fw, (0, 0, fw, fh));
+    let (_, lines) = crate::ocr::recognize_image(app, &full)?;
+    let mut cands: Vec<(f64, FaceBox)> = candidates_from_lines(&lines)
+        .into_iter()
+        .map(|(t, b)| (pattern_similarity(&normalize_text(&t), target_norm), b))
+        .filter(|(sim, _)| *sim >= TEXT_SIM_THRESHOLD)
+        .collect();
+    // 高相似優先，同分取離使用者框近者；去重疊（IoU>0.3 視為同一處）
+    let (icx, icy) = init.center();
+    cands.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                let da = (a.1.center().0 - icx).hypot(a.1.center().1 - icy);
+                let db = (b.1.center().0 - icx).hypot(b.1.center().1 - icy);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    // 重疊判定用包含比（交集/較小面積）：多行組合聯集框包住單行時
+    // IoU 很低但包含比高，須視為同一處，否則同一文字產生重複軌道。
+    let overlap_ratio = |a: &FaceBox, b: &FaceBox| -> f64 {
+        let x0 = a.x.max(b.x);
+        let y0 = a.y.max(b.y);
+        let x1 = (a.x + a.width).min(b.x + b.width);
+        let y1 = (a.y + a.height).min(b.y + b.height);
+        if x1 <= x0 || y1 <= y0 { return 0.0; }
+        let inter = (x1 - x0) * (y1 - y0);
+        inter / (a.width * a.height).min(b.width * b.height).max(1.0)
+    };
+    // 同相似度優先小框（單行優於多行聯集）
+    cands.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                (a.1.width * a.1.height)
+                    .partial_cmp(&(b.1.width * b.1.height))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let mut chosen: Vec<FaceBox> = Vec::new();
+    for (_, b) in cands {
+        if chosen.iter().all(|c| overlap_ratio(c, &b) <= 0.5) {
+            chosen.push(b);
+            if chosen.len() >= 20 { break; }
+        }
+    }
+    if chosen.is_empty() {
+        return Err("全畫面找不到符合的文字，請確認比對文字".into());
+    }
+    // 離使用者框最近者排第一（主標註沿用其軌道）
+    chosen.sort_by(|a, b| {
+        let da = (a.center().0 - icx).hypot(a.center().1 - icy);
+        let db = (b.center().0 - icx).hypot(b.center().1 - icy);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut targets: Vec<Target> = chosen
+        .into_iter()
+        .map(|line| {
+            let ratio_w = if base.width > 0.0 { (line.width / base.width).clamp(0.5, 2.0) } else { 1.0 };
+            let ratio_h = if base.height > 0.0 { (line.height / base.height).clamp(0.5, 2.0) } else { 1.0 };
+            let box0 = FaceBox {
+                x: line.x + (init.x - base.x) * ratio_w,
+                y: line.y + (init.y - base.y) * ratio_h,
+                width: init.width * ratio_w,
+                height: init.height * ratio_h,
+            };
+            Target { init: box0, base: line, last: box0, velocity: (0.0, 0.0), tracked: vec![(box0, true)] }
+        })
+        .collect();
+    let ocr_done = AtomicUsize::new(1);
+    on_progress(1.min(total), total);
+    let mut prev_hash = frame_hash(&first);
+    let mut prev_lines: Option<Vec<crate::ocr::OcrLine>> = None;
+    loop {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消跟隨".into());
+        }
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        while frames.len() < batch_size {
+            let mut buf = vec![0u8; frame_bytes];
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => frames.push(buf),
+                Err(_) => break,
+            }
+        }
+        if frames.is_empty() { break; }
+        let batch_len = frames.len();
+        let mut lines_per_frame: Vec<Option<Vec<crate::ocr::OcrLine>>> = vec![None; batch_len];
+        let mut jobs: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
+        let mut dedupe_from: Vec<Option<usize>> = vec![None; batch_len];
+        for i in 0..batch_len {
+            let h = frame_hash(&frames[i]);
+            if h == prev_hash && (i > 0 || prev_lines.is_some()) {
+                dedupe_from[i] = if i > 0 { Some(i - 1) } else { None };
+                if i == 0 { lines_per_frame[i] = prev_lines.clone(); }
+                let d = ocr_done.fetch_add(1, Ordering::SeqCst) + 1;
+                on_progress(d.min(total), total);
+            } else {
+                jobs.push((i, (0, 0, fw, fh)));
+            }
+            prev_hash = h;
+        }
+        for (idx, lines) in ocr_frames_parallel(app, &frames, &jobs, fw, threads, &ocr_done, total, on_progress)? {
+            lines_per_frame[idx] = Some(lines);
+        }
+        for i in 0..batch_len {
+            if let Some(src) = dedupe_from[i] {
+                lines_per_frame[i] = lines_per_frame[src].clone();
+            }
+        }
+        for i in 0..batch_len {
+            for tg in targets.iter_mut() {
+                let (lx, ly) = tg.last.center();
+                let pred = (lx + tg.velocity.0, ly + tg.velocity.1);
+                let found = lines_per_frame[i]
+                    .as_ref()
+                    .and_then(|lines| associate_text(lines, target_norm, pred, tg.init, tg.base));
+                match found {
+                    Some((next, _)) => {
+                        let (nx, ny) = next.center();
+                        tg.velocity = (nx - lx, ny - ly);
+                        tg.last = next;
+                        tg.tracked.push((next, true));
+                    }
+                    None => {
+                        tg.velocity = (0.0, 0.0);
+                        tg.tracked.push((tg.last, false));
+                    }
+                }
+            }
+        }
+        prev_lines = lines_per_frame.into_iter().last().flatten();
+        if batch_len < batch_size { break; }
+    }
+    let mut tracks: Vec<TextTrackResult> = Vec::new();
+    let mut primary: Option<FaceTrackResult> = None;
+    for tg in targets {
+        let r = build_result_upsampled(tg.tracked, start, end, TEXT_FPS, sx, sy, Some(text.clone()), 2);
+        tracks.push(TextTrackResult {
+            samples: r.samples.clone(),
+            lost: r.lost.clone(),
+            coverage: r.coverage,
+            total_frames: r.total_frames,
+            detected_frames: r.detected_frames,
+        });
+        if primary.is_none() { primary = Some(r); }
+    }
+    let mut result = primary.ok_or("全畫面找不到符合的文字")?;
+    result.tracks = tracks;
+    Ok(result)
+}
+
+/// 文字跟隨首幀 probe：框內擴 20% OCR，回傳辨識文字供使用者確認/修改
+/// （可加 * ? 萬用字元）後再正式跟隨。
+#[allow(clippy::too_many_arguments)]
+pub fn probe_text(
+    app: Option<&tauri::AppHandle>,
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    at: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+) -> Result<String, String> {
+    crate::ocr::prewarm(app, 1);
+    let (mut child, mut stdout, fw, fh, _total, sx, sy) = spawn_frame_stream(
+        ffmpeg, input, at, at + 1.0, 1.0, video_w, video_w, video_h,
+    )?;
+    let frame_bytes = (fw * fh * 3) as usize;
+    let mut first = vec![0u8; frame_bytes];
+    let read = stdout.read_exact(&mut first);
+    let _ = child.kill();
+    let _ = child.wait();
+    read.map_err(|_| "抽不到影格，無法 OCR".to_string())?;
+    let init = FaceBox {
+        x: initial.x * sx,
+        y: initial.y * sy,
+        width: initial.width * sx,
+        height: initial.height * sy,
+    };
+    let pad_x = init.width * 0.2;
+    let pad_y = init.height * 0.2;
+    let cx = (init.x - pad_x).max(0.0) as u32;
+    let cy = (init.y - pad_y).max(0.0) as u32;
+    let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
+    let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
+    let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
+    let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
+    let text = lines
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalize_text(&text).is_empty() {
+        return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+    }
+    Ok(text)
+}
+
 /// 文字跟隨：首幀框內 OCR 取得目標文字，逐幀 OCR 找同文字位置。
 /// 加速（v0.14.3）：批次平行 OCR（每執行緒獨立 pipeline）+ 預測位置
 /// 周圍搜尋區原尺寸裁切（不掃整幀）；裁切找不到/相似度低時整幀 OCR
-/// fallback 保準確度；相鄰相同幀跳過 OCR。5fps 原尺寸、相似權重
+/// fallback 保準確度；相鄰相同幀跳過 OCR。3fps 原尺寸＋位移補償升採樣、相似權重
 /// 最高、時間對齊（round=up）不變。
 /// v0.14.4 剖面：瓶頸是 OneOCR 本體固定成本（搜尋區 70 萬像素約
 /// 190ms/幀、16 萬像素約 123ms/幀，2 執行緒平行；4 執行緒因引擎
@@ -1394,6 +1783,8 @@ pub fn track_text(
     initial: FaceBox,
     video_w: u32,
     video_h: u32,
+    pattern: Option<String>,
+    all_matches: bool,
     on_progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<FaceTrackResult, String> {
     CANCEL.store(false, Ordering::SeqCst);
@@ -1431,13 +1822,21 @@ pub fn track_text(
         let ch = ((init.height + pad_y * 2.0) as u32).min(fh - cy).max(1);
         let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
         let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
-        let text = lines
+        let ocr_text = lines
             .iter()
             .map(|l| l.text.trim())
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        if normalize_text(&text).is_empty() {
+        // 使用者確認/修改過的比對樣式（可含 * ?）優先；未提供用首幀 OCR 文字
+        let text = pattern
+            .as_deref()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !normalize_pattern(p).is_empty())
+            .unwrap_or(ocr_text);
+        if normalize_pattern(&text).is_empty()
+            || normalize_pattern(&text).chars().all(|c| c == '*')
+        {
             return Err("框內辨識不到文字，請確認框住的是文字區域".into());
         }
         let mut union: Option<FaceBox> = None;
@@ -1459,7 +1858,14 @@ pub fn track_text(
             });
         }
         let base = union.unwrap_or(init);
-        let target_norm = normalize_text(&text);
+        let target_norm = normalize_pattern(&text);
+        if all_matches {
+            return track_text_all(
+                app, stdout, first, init, base, &target_norm, text,
+                start, end, fw, fh, sx, sy, frame_bytes, batch_size,
+                threads, total, on_progress,
+            );
+        }
         let mut tracked: Vec<(FaceBox, bool)> = vec![(init, true)];
         let mut last = init;
         let mut velocity = (0.0f64, 0.0f64);
@@ -1600,7 +2006,7 @@ pub fn track_text(
                 break;
             }
         }
-        Ok(build_result(tracked, start, end, TEXT_FPS, sx, sy, Some(text)))
+        Ok(build_result_upsampled(tracked, start, end, TEXT_FPS, sx, sy, Some(text), 2))
     };
     let result = run(&mut stdout);
     let _ = child.kill();
@@ -1817,5 +2223,53 @@ mod tests {
         assert_eq!(text_batch_size(3840 * 2160 * 3, 4), 5);
         assert_eq!(text_batch_size(556 * 864 * 3, 4), 8);
         assert_eq!(text_batch_size(2560 * 1440 * 3, 4), 8);
+    }
+
+    #[test]
+    fn wildcard_pattern_matching() {
+        let m = |pat: &str, txt: &str| {
+            wildcard_match(
+                &normalize_pattern(pat).chars().collect::<Vec<_>>(),
+                &normalize_text(txt).chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("目標*", "目標文字123"));
+        assert!(m("*文字", "目標文字"));
+        assert!(m("目?文字", "目標文字"));
+        assert!(m("*", "任何文字"));
+        assert!(m("Hello*", "hello world"));
+        assert!(!m("目?文字", "目文字"));
+        assert!(!m("目標*", "目錄文字"));
+        assert!(!m("????", "目標文字123"));
+        // 相似度：萬用完全匹配 1.0，未匹配退回字面相似
+        assert_eq!(pattern_similarity("目標文字123", &normalize_pattern("目標*")), 1.0);
+        assert!(pattern_similarity("目標文子", &normalize_pattern("目標文字")) > 0.7);
+        // 候選挑選支援萬用樣式
+        let cands = vec![
+            ("其他內容".to_string(), bx(100.0, 100.0)),
+            ("字幕第3集".to_string(), bx(800.0, 400.0)),
+        ];
+        let (b, sim) =
+            pick_text_candidate(&cands, &normalize_pattern("字幕第?集"), (125.0, 125.0), 100.0)
+                .unwrap();
+        assert_eq!(b.x, 800.0);
+        assert_eq!(sim, 1.0);
+    }
+
+    #[test]
+    fn compensated_midpoint_no_early_and_accel() {
+        let b = |x: f64| FaceBox { x, y: 0.0, width: 50.0, height: 50.0 };
+        // 靜止段中點不動（起步不提前）
+        let m = compensated_midpoint(Some(b(100.0)), b(100.0), b(100.0), Some(b(150.0)), 1.0 / 3.0);
+        assert_eq!(m.x, 100.0);
+        // 等速：中點恰線性
+        let m = compensated_midpoint(Some(b(50.0)), b(100.0), b(150.0), Some(b(200.0)), 1.0 / 3.0);
+        assert!((m.x - 125.0).abs() < 1e-9);
+        // 加速（位移 10 -> 30 -> 50）：中點應小於線性中點（前半段較慢）
+        let m = compensated_midpoint(Some(b(90.0)), b(100.0), b(130.0), Some(b(180.0)), 1.0 / 3.0);
+        assert!(m.x < 115.0 && m.x >= 100.0, "accel mid={}", m.x);
+        // 減速：中點大於線性中點且不 overshoot
+        let m = compensated_midpoint(Some(b(50.0)), b(100.0), b(130.0), Some(b(140.0)), 1.0 / 3.0);
+        assert!(m.x > 115.0 && m.x <= 130.0, "decel mid={}", m.x);
     }
 }

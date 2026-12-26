@@ -290,9 +290,13 @@ export const api = {
   /** 物件跟隨：模板比對 NCC 追蹤初始框內物件 */
   trackObject: (path: string, start: number, end: number, initial: FaceBoxArg) =>
     invoke<FaceTrackResult>("track_object", { path, start, end, initial }),
-  /** 文字跟隨：框內 OCR 取得文字後逐幀 OCR 定位（Linux 無 OCR，入口隱藏） */
-  trackText: (path: string, start: number, end: number, initial: FaceBoxArg) =>
-    invoke<FaceTrackResult>("track_text", { path, start, end, initial }),
+  /** 文字跟隨首幀 probe：框內 OCR 文字供確認/修改（* ? 萬用） */
+  ocrTextProbe: (path: string, at: number, initial: FaceBoxArg) =>
+    invoke<string>("ocr_text_probe", { path, at, initial }),
+  /** 文字跟隨：確認樣式後 3fps 逐幀 OCR 定位＋位移補償（Linux 無 OCR，入口隱藏） */
+  trackText: (path: string, start: number, end: number, initial: FaceBoxArg,
+    pattern?: string, allMatches = false) =>
+    invoke<FaceTrackResult>("track_text", { path, start, end, initial, pattern: pattern ?? null, allMatches }),
   cancelFaceTrack: () => invoke<void>("cancel_face_track"),
 };
 
@@ -305,4 +309,12 @@ export interface FaceTrackResult {
   detectedFrames: number;
   /** 文字跟隨辨識到的目標文字 */
   targetText?: string;
+  /** 全畫面文字跟隨：每處符合文字一條軌道 */
+  tracks?: {
+    samples: { t: number; x: number; y: number; width: number; height: number }[];
+    lost: { start: number; end: number }[];
+    coverage: number;
+    totalFrames: number;
+    detectedFrames: number;
+  }[];
 }

@@ -24,6 +24,7 @@
     selectedId,
     recording = false,
     previewMode = false,
+    viewZoom = 1,
     videoEl = undefined,
     onChange,
     onSelect,
@@ -46,6 +47,8 @@
     recording?: boolean;
     /** 預覽模式：照匯出淡入淡出、無選取框/把手、不攔截指標 */
     previewMode?: boolean;
+    /** 影片區縮放倍率：把手維持恆定螢幕大小 */
+    viewZoom?: number;
     /** 影片元素：馬賽克即時 pixelize 取樣來源（預覽＝匯出效果） */
     videoEl?: HTMLVideoElement;
     onChange: (anns: VideoAnnotation[], checkpoint: boolean) => void;
@@ -95,7 +98,11 @@
   // 錄軌/拖曳即時預覽幾何覆寫
   let liveGeom = $state<{ id: string; geom: Bounds } | null>(null);
 
-  const handleR = $derived(Math.max(videoW, videoH) / 90 || 10);
+  // 把手恆定螢幕大小：半徑約 7px、命中半徑約 14px，不隨影片縮放/解析度變大變小。
+  // wrapW = SVG 未 transform 的顯示寬；實際螢幕縮放再乘 viewZoom。
+  const displayScale = $derived(wrapW > 0 && videoW > 0 ? (wrapW / videoW) * viewZoom : 1);
+  const handleR = $derived(7 / Math.max(displayScale, 0.01));
+  const handleHitR = $derived(14 / Math.max(displayScale, 0.01));
 
   function toVideo(e: PointerEvent): { x: number; y: number } {
     const rect = svgEl!.getBoundingClientRect();
@@ -422,6 +429,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <svg
     bind:this={svgEl}
+    bind:clientWidth={wrapW}
     class="ann-layer"
     class:drawing={tool !== "select" || recording}
     class:preview={previewMode}
@@ -524,9 +532,11 @@
             ["s", b.x + b.width / 2, b.y + b.height], ["sw", b.x, b.y + b.height],
             ["w", b.x, b.y + b.height / 2],
           ] as [corner, hx, hy] (corner)}
+            <circle cx={hx} cy={hy} r={handleHitR} fill="transparent" stroke="none"
+              data-handle={corner} class="handle-hit handle-{corner}" />
             <circle cx={hx} cy={hy} r={handleR} fill="#ffffff" stroke="#333"
               stroke-width={Math.max(1, handleR / 6)} data-handle={corner}
-              class="handle handle-{corner}" />
+              class="handle handle-{corner}" pointer-events="none" />
           {/each}
         </g>
       {/if}
@@ -571,6 +581,7 @@
   .ann-layer.drawing { cursor: crosshair; }
   .ann-layer.preview { pointer-events: none; }
   .ann-layer.selecting [data-ann] { cursor: move; }
+  .ann-layer .handle-hit { pointer-events: all; }
   .ann-layer .handle-nw, .ann-layer .handle-se { cursor: nwse-resize; }
   .ann-layer .handle-ne, .ann-layer .handle-sw { cursor: nesw-resize; }
   .ann-layer .handle-n, .ann-layer .handle-s { cursor: ns-resize; }
