@@ -29,7 +29,7 @@
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
     Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye, ScanFace, ChevronDown, ChevronRight,
-    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut,
+    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X,
   } from "@lucide/svelte";
 
   let {
@@ -1190,10 +1190,10 @@
       <div class="banner warn" role="status">{$t.trim.previewUnsupported}</div>
     {/if}
     {#if !previewUnsupportedExt}
-      <div class="stage-row">
+      <div class={["stage-row", trimMode === "edit" && annRailCollapsed && "rail-collapsed"]}>
       {#if trimMode === "edit"}
-        <!-- 左側標註工具列：可折疊成圖示窄條，預覽模式隱藏 -->
-        <div class={["ann-rail card", annRailCollapsed && "collapsed", selectedAnn && "has-props"]}>
+        <!-- 左側標註工具列（緊湊 2 欄格狀）：可折疊成圖示窄條，預覽模式隱藏；屬性浮窗貼左欄右側 -->
+        <div class={["ann-rail card", annRailCollapsed && "collapsed"]}>
           <button
             class="small rail-toggle"
             onclick={toggleAnnRail}
@@ -1201,6 +1201,7 @@
             aria-label={annRailCollapsed ? $t.trim.annRailExpand : $t.trim.annRailCollapse}
             aria-expanded={!annRailCollapsed}
           >{#if annRailCollapsed}<ChevronsRight size={16} />{:else}<ChevronsLeft size={16} />{/if}</button>
+          <div class="rail-tools">
           {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
             {@const label = $t.trim[labelKey]}
             <button
@@ -1211,6 +1212,7 @@
               title="{label} — {$t.trim.annHint}"
             ><Icon size={15} />{#if !annRailCollapsed}<span>{label}</span>{/if}</button>
           {/each}
+          </div>
           <div class="rail-style">
             <label class="inline small muted" title={$t.trim.annColor}>
               {#if !annRailCollapsed}{$t.trim.annColor}{/if}
@@ -1225,9 +1227,15 @@
               </label>
             {/if}
           </div>
-          {#if selectedAnn}
-          <div class="ann-props">
-            <div class="small muted ann-props-title">{$t.trim.annPropsTitle}</div>
+        </div>
+        {#if selectedAnn}
+        <!-- 標註屬性浮窗：緊貼左欄右側浮出（absolute，不推擠影片），取消選取/✕ 收起 -->
+        <div class="ann-props card">
+          <div class="ann-props-head">
+            <span class="small muted ann-props-title">{$t.trim.annPropsTitle}</span>
+            <button class="small props-close" onclick={() => (selectedAnnId = null)}
+              title={$t.trim.annPropsClose} aria-label={$t.trim.annPropsClose}><X size={14} /></button>
+          </div>
 
           <div class="row wrap">
             {#if canAutoFollow}
@@ -1325,9 +1333,8 @@
           {#if recordingTrack}
             <div class="recording-hint small" role="status">{$t.trim.annRecording}</div>
           {/if}
-          </div>
-          {/if}
         </div>
+        {/if}
       {/if}
       <div class={["video-wrap", recordingTrack && "track-recording"]}>
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
@@ -1760,9 +1767,19 @@
     box-shadow: inset 0 -3px 0 var(--accent);
     font-weight: 700;
   }
-  /* 選取標註的屬性面板：左側工具列下方直列，沒選取不出現、不佔高度 */
-  .ann-props { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; margin-top: 2px; }
+  /* 選取標註的屬性浮窗：緊貼左欄右側浮出（absolute overlay，不推擠影片），
+     選取出現、取消選取/✕ 收起；小視窗 max-height 內捲不溢出 */
+  .ann-props {
+    position: absolute; top: 0; z-index: 30;
+    left: calc(var(--rail-w, 168px) + 20px);
+    width: 224px; max-width: calc(100% - var(--rail-w, 168px) - 28px);
+    max-height: calc(100vh - 24px); overflow-y: auto;
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  }
+  .ann-props-head { display: flex; align-items: center; justify-content: space-between; }
   .ann-props-title { font-weight: 700; }
+  .props-close { padding: 2px 5px; }
   .ann-props .row { flex-direction: column; align-items: stretch; gap: 6px; }
   .ann-props .row button { justify-content: flex-start; }
   .ann-props input[type="number"], .ann-props input[type="text"] { width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
@@ -1865,27 +1882,34 @@
     border-top: 8px solid #ff3b30;
   }
 
-  .stage-row { display: flex; gap: 12px; align-items: stretch; }
+  .stage-row { display: flex; gap: 12px; align-items: stretch; position: relative; --rail-w: 168px; }
+  .stage-row.rail-collapsed { --rail-w: 54px; }
   .video-wrap { position: relative; flex: 1; min-width: 0; }
-  /* 左側標註工具列：直列，折疊成圖示窄條 */
+  /* 左側標註工具列（緊湊）：工具 2 欄格狀圖示+小標籤，折疊成圖示窄條 */
   .ann-rail {
-    width: 176px; flex: none; display: flex; flex-direction: column; gap: 6px;
-    padding: 10px 8px; align-self: flex-start;
+    width: 168px; flex: none; display: flex; flex-direction: column; gap: 6px;
+    padding: 8px; align-self: flex-start;
     position: sticky; top: 0; max-height: calc(100vh - 24px); overflow-y: auto;
   }
   .ann-rail.collapsed { width: 54px; }
-  /* 折疊時選到標註：暫時展開寬度放屬性面板（折疊設定保留，取消選取回窄條） */
-  .ann-rail.collapsed.has-props { width: 176px; }
   .ann-rail .rail-toggle { align-self: flex-end; padding: 4px 6px; }
   .ann-rail.collapsed .rail-toggle { align-self: center; }
-  .rail-tool { justify-content: flex-start; width: 100%; }
-  .ann-rail.collapsed .rail-tool { justify-content: center; padding: 7px 0; }
-  .rail-style {
-    display: flex; flex-direction: column; gap: 8px;
-    border-top: 1px solid var(--border); padding-top: 10px; margin-top: 2px;
+  .rail-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .ann-rail.collapsed .rail-tools { grid-template-columns: 1fr; }
+  .rail-tool {
+    justify-content: flex-start; width: 100%; min-width: 0;
+    padding: 6px 7px; font-size: 12px; gap: 5px; white-space: nowrap;
   }
-  .rail-slider { display: flex; flex-direction: column; gap: 2px; }
-  .rail-slider input { width: 100%; }
+  .rail-tool span { overflow: hidden; text-overflow: ellipsis; }
+  .ann-rail.collapsed .rail-tool { justify-content: center; padding: 7px 0; }
+  /* 顏色/線寬/字級緊湊同行：標籤與控制同列 */
+  .rail-style {
+    display: flex; flex-direction: column; gap: 6px;
+    border-top: 1px solid var(--border); padding-top: 8px; margin-top: 2px;
+  }
+  .rail-style .inline { justify-content: space-between; }
+  .rail-slider { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .rail-slider input { flex: 1; min-width: 0; }
   /* 時間軸縮放捲動區 */
   .tl-scroll { overflow-x: auto; overflow-y: hidden; }
   .tl-inner { min-width: 100%; display: flex; flex-direction: column; gap: 6px; }

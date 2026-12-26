@@ -68,6 +68,10 @@ export interface Settings {
   sidebarCollapsed: boolean;
   /** 剪輯頁左側標註工具列折疊狀態。 */
   annRailCollapsed: boolean;
+  /** 匯出圖檔上次選擇：邊距/背景/格式（按匯出時對話框選，記住上次）。 */
+  exportPadding: number;
+  exportBackground: "transparent" | "white";
+  exportFormat: "png" | "jpg";
 }
 
 export interface FfmpegDownloadProgress {

@@ -58,6 +58,14 @@ pub struct Settings {
     /// 剪輯頁左側標註工具列折疊狀態（折疊=圖示窄條）。
     #[serde(default)]
     pub ann_rail_collapsed: bool,
+    /// 匯出圖檔上次選擇（邊距 px 0/8/16/32、背景 transparent|white、格式 png|jpg），
+    /// 按「匯出圖檔」時在對話框選，記住上次。舊設定缺欄位補預設。
+    #[serde(default)]
+    pub export_padding: u32,
+    #[serde(default = "default_export_background")]
+    pub export_background: String,
+    #[serde(default = "default_export_format")]
+    pub export_format: String,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -113,6 +121,25 @@ pub fn normalize_after_record(s: &str) -> &'static str {
     }
 }
 
+fn default_export_background() -> String {
+    "transparent".into()
+}
+
+fn default_export_format() -> String {
+    "png".into()
+}
+
+/// 匯出選項正規化：邊距只接受 0/8/16/32、背景 transparent|white、格式 png|jpg。
+pub fn normalize_export_padding(v: u32) -> u32 {
+    if [0, 8, 16, 32].contains(&v) { v } else { 0 }
+}
+pub fn normalize_export_background(s: &str) -> &'static str {
+    if s == "white" { "white" } else { "transparent" }
+}
+pub fn normalize_export_format(s: &str) -> &'static str {
+    if s == "jpg" { "jpg" } else { "png" }
+}
+
 fn default_record_audio() -> String {
     "system".into()
 }
@@ -160,6 +187,9 @@ impl Default for Settings {
             sidebar_width: SIDEBAR_DEFAULT_W,
             sidebar_collapsed: false,
             ann_rail_collapsed: false,
+            export_padding: 0,
+            export_background: default_export_background(),
+            export_format: default_export_format(),
         }
     }
 }
@@ -261,6 +291,9 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.after_record = normalize_after_record(&settings.after_record).into();
     settings.tab_strip_width = clamp_tab_strip_width(settings.tab_strip_width);
     settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
+    settings.export_padding = normalize_export_padding(settings.export_padding);
+    settings.export_background = normalize_export_background(&settings.export_background).into();
+    settings.export_format = normalize_export_format(&settings.export_format).into();
     if !settings.magnifier_zoom.is_finite() {
         settings.magnifier_zoom = default_magnifier_zoom();
     }
@@ -410,6 +443,36 @@ mod tests {
         let big = serde_json::json!({ "blob": "x".repeat(MAX_TOOL_DEFAULTS_BYTES) });
         assert!(validate_tool_defaults(&big).is_err());
     }
+    #[test]
+    fn export_prefs_roundtrip_and_normalize() {
+        let dir = temp_dir("export-prefs");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        assert_eq!(settings.export_padding, 0);
+        assert_eq!(settings.export_background, "transparent");
+        assert_eq!(settings.export_format, "png");
+        settings.export_padding = 16;
+        settings.export_background = "white".into();
+        settings.export_format = "jpg".into();
+        save_to_path(&path, &settings).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.export_padding, 16);
+        assert_eq!(loaded.export_background, "white");
+        assert_eq!(loaded.export_format, "jpg");
+        // 舊設定缺欄位補預設；未知值正規化
+        std::fs::write(&path, r#"{"recordFps":24}"#).unwrap();
+        let (loaded, _) = load_from_path(&path);
+        assert_eq!(loaded.export_padding, 0);
+        assert_eq!(loaded.export_background, "transparent");
+        assert_eq!(loaded.export_format, "png");
+        assert_eq!(normalize_export_padding(7), 0);
+        assert_eq!(normalize_export_padding(32), 32);
+        assert_eq!(normalize_export_background("bogus"), "transparent");
+        assert_eq!(normalize_export_format("gif"), "png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn tab_strip_prefs_roundtrip_and_clamp() {
         let dir = temp_dir("tab-strip");

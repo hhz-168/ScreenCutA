@@ -85,9 +85,12 @@
   // 無界畫布：第一張截圖只是普通圖片物件，沒有底圖狀態。
   let viewportW = $state(0);
   let viewportH = $state(0);
-  // 匯出選項：範圍一律全部內容（Ken 要求選擇器隱藏）、邊距、背景（透明/白）
+  // 匯出選項：範圍一律全部內容；邊距/背景/格式是匯出專用參數，
+  // 不放工具列，按「匯出圖檔」跳對話框選，記住上次（settings 持久化）。
   let exportPadding = $state(0);
   let exportBackground = $state<NonNullable<ExportOptions["background"]>>("transparent");
+  let exportFormat = $state<"png" | "jpg">("png");
+  let exportDialogOpen = $state(false);
   // clipPath id 需跨 keep-alive 多個 Editor 實例唯一
   const clipUid = `sc-${Math.random().toString(36).slice(2, 9)}`;
   function clipIdFor(id: string): string {
@@ -658,6 +661,15 @@
 
   onMount(() => {
     mount();
+    void api.getSettings()
+      .then((st) => {
+        if ([0, 8, 16, 32].includes(st.exportPadding)) exportPadding = st.exportPadding;
+        if (st.exportBackground === "white" || st.exportBackground === "transparent") {
+          exportBackground = st.exportBackground;
+        }
+        if (st.exportFormat === "jpg" || st.exportFormat === "png") exportFormat = st.exportFormat;
+      })
+      .catch(() => {});
     void api.ocrCapability()
       .then((c) => { ocrSupported = c.supported; })
       .catch(() => { ocrSupported = false; });
@@ -1702,7 +1714,7 @@
         { label: $t.editor.undo, shortcut: "Ctrl+Z", disabled: !canUndo, action: close(undo) },
         { label: $t.editor.redo, shortcut: "Ctrl+Y", disabled: !canRedo, action: close(redo) },
         "sep",
-        { label: $t.editor.exportImage, disabled: busy, action: close(() => void doExportImage()) },
+        { label: $t.editor.exportImage, disabled: busy, action: close(() => openExportDialog()) },
         { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: busy, action: close(() => void copyUnified()) },
         { label: $t.editor.copyAll, disabled: busy || !annotations.length, action: close(() => void copyAll()) },
       ];
@@ -1953,17 +1965,37 @@
    * JPG 無透明：背景選透明時透明處填白（選白色本來就是白底）。
    * 取消存檔不報錯、不標記已存。
    */
+  /** 按「匯出圖檔」先跳選項對話框（邊距/背景/格式），確認後才開存檔視窗。 */
+  function openExportDialog() {
+    if (!loaded || busy) return;
+    exportDialogOpen = true;
+  }
+  async function confirmExportDialog() {
+    exportDialogOpen = false;
+    // 記住上次選擇（失敗不擋匯出）
+    void api.getSettings()
+      .then((st) => api.saveSettings({
+        ...st, exportPadding, exportBackground, exportFormat,
+      }))
+      .catch(() => {});
+    await doExportImage();
+  }
   async function doExportImage() {
     if (!loaded || busy) return;
     busy = true;
     try {
       const canvas = await exportCanvas();
       const chosen = await save({
-        defaultPath: `${baseName}-annotated.png`,
-        filters: [
-          { name: "PNG", extensions: ["png"] },
-          { name: "JPG", extensions: ["jpg", "jpeg"] },
-        ],
+        defaultPath: `${baseName}-annotated.${exportFormat}`,
+        filters: exportFormat === "jpg"
+          ? [
+              { name: "JPG", extensions: ["jpg", "jpeg"] },
+              { name: "PNG", extensions: ["png"] },
+            ]
+          : [
+              { name: "PNG", extensions: ["png"] },
+              { name: "JPG", extensions: ["jpg", "jpeg"] },
+            ],
       });
       if (!chosen) return; // 使用者取消
       const { path, format } = resolveExportImagePath(chosen);
@@ -2257,24 +2289,52 @@
     <button class={["icon", layersOpen && "active-toggle"]} onclick={() => { ocrPanelOpen = false; onLayersOpenChange?.(!layersOpen); }}
       title={$t.editor.layers} aria-label={$t.editor.layers} aria-pressed={layersOpen}><Layers size={16} /></button>
     <span class="spacer"></span>
-    <label class="export-opt">{$t.editor.exportPadding}
-      <select bind:value={exportPadding} aria-label={$t.editor.exportPadding}>
-        <option value={0}>0</option>
-        <option value={8}>8</option>
-        <option value={16}>16</option>
-        <option value={32}>32</option>
-      </select>
-    </label>
-    <label class="export-opt">{$t.editor.exportBackground}
-      <select bind:value={exportBackground} aria-label={$t.editor.exportBackground}>
-        <option value="transparent">{$t.editor.exportTransparent}</option>
-        <option value="white">{$t.editor.exportWhite}</option>
-      </select>
-    </label>
-    <button class="primary" disabled={!loaded || busy} onclick={doExportImage} aria-label={$t.editor.exportImage}>
+    <button class="primary" disabled={!loaded || busy} onclick={openExportDialog} aria-label={$t.editor.exportImage}>
       <Download size={16} />{$t.editor.exportImage}
     </button>
   </div>
+
+  {#if exportDialogOpen}
+    <!-- 匯出選項對話框：邊距/背景/格式在此選（記住上次），確認後開存檔視窗 -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="export-dialog-backdrop" onclick={() => (exportDialogOpen = false)}>
+      <div class="export-dialog card" role="dialog" aria-modal="true" tabindex="-1" aria-label={$t.editor.exportImage}
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => { if (e.key === "Escape") exportDialogOpen = false; }}>
+        <div class="export-dialog-title">{$t.editor.exportImage}</div>
+        <label class="export-opt">{$t.editor.exportFormat}
+          <span class="segmented">
+            <button class={[exportFormat === "png" && "active"]} aria-pressed={exportFormat === "png"}
+              onclick={() => (exportFormat = "png")}>PNG</button>
+            <button class={[exportFormat === "jpg" && "active"]} aria-pressed={exportFormat === "jpg"}
+              onclick={() => (exportFormat = "jpg")}>JPG</button>
+          </span>
+        </label>
+        <label class="export-opt">{$t.editor.exportPadding}
+          <select bind:value={exportPadding} aria-label={$t.editor.exportPadding}>
+            <option value={0}>0</option>
+            <option value={8}>8</option>
+            <option value={16}>16</option>
+            <option value={32}>32</option>
+          </select>
+        </label>
+        <label class="export-opt">{$t.editor.exportBackground}
+          <select bind:value={exportBackground} aria-label={$t.editor.exportBackground}>
+            <option value="transparent">{$t.editor.exportTransparent}</option>
+            <option value="white">{$t.editor.exportWhite}</option>
+          </select>
+        </label>
+        {#if exportFormat === "jpg" && exportBackground === "transparent"}
+          <div class="muted small">{$t.editor.exportJpgWhiteNote}</div>
+        {/if}
+        <div class="export-dialog-actions">
+          <button onclick={() => (exportDialogOpen = false)}>{$t.editor.exportCancel}</button>
+          <button class="primary" onclick={() => void confirmExportDialog()}>{$t.editor.exportConfirm}</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if !imagePath && !scenePath}
     <div class="empty card">
@@ -2844,6 +2904,20 @@
   }
   .export-opt { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 12px; }
   .export-opt select { padding: 5px 6px; font-size: 12.5px; }
+  /* 匯出選項對話框（邊距/背景/格式按匯出時才選） */
+  .export-dialog-backdrop {
+    position: fixed; inset: 0; z-index: 60; display: flex;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.45);
+  }
+  .export-dialog {
+    display: flex; flex-direction: column; gap: 12px;
+    min-width: 280px; padding: 16px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4);
+  }
+  .export-dialog-title { font-weight: 700; }
+  .export-dialog .export-opt { justify-content: space-between; font-size: 13px; }
+  .export-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
   .text-editor {
     position: absolute; z-index: 5; min-height: 1.4em; resize: both;
     font-weight: 700; line-height: 1.25; background: rgba(255,255,255,0.88);
