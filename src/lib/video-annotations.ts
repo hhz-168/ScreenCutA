@@ -98,6 +98,14 @@ export function annAlphaAt(ann: VideoAnnotation, t: number): number {
   return 1;
 }
 
+/**
+ * 預覽顯示 alpha：編輯模式區間內一律全不透明（新增當下立即看見，
+ * 不被淡入起點 alpha=0 吃掉）；預覽模式照匯出效果淡入淡出。
+ */
+export function annDisplayAlpha(ann: VideoAnnotation, t: number, preview: boolean): number {
+  return preview ? annAlphaAt(ann, t) : 1;
+}
+
 const sortedKfs = (ann: VideoAnnotation): AnnKeyframe[] =>
   [...ann.keyframes].sort((a, b) => a.t - b.t);
 

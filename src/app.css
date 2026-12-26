@@ -263,6 +263,7 @@ button {
   transition: background 0.12s, border-color 0.12s;
 }
 button:hover:not(:disabled) { background: var(--surface-2); }
+button:active:not(:disabled) { transform: translateY(1px); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.primary {
   background: var(--accent);

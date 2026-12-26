@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   makeVideoAnn, geometryAt, upsertKeyframe, deleteKeyframe, copyPrevKeyframe,
-  annAlphaAt, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
+  annAlphaAt, annDisplayAlpha, annVisibleAt, remapAnnotations, groupStaticPieces, hasMotion, assignLanes,
   buildVideoAnnSvg,
 } from "../src/lib/video-annotations.ts";
 
@@ -45,6 +45,14 @@ test("淡入淡出 alpha", () => {
   assert.equal(annAlphaAt(a, 2), 1);
   assert.ok(Math.abs(annAlphaAt(a, 3.85) - 0.5) < 0.01);
   assert.equal(annAlphaAt({ ...a, fade: false }, 1), 1);
+});
+
+test("編輯模式標註全不透明（新增當下看見）、預覽照淡入", () => {
+  const a = makeVideoAnn("rect", 1, 4, {});
+  assert.equal(annDisplayAlpha(a, 1, false), 1);
+  assert.equal(annDisplayAlpha(a, 3.9, false), 1);
+  assert.equal(annDisplayAlpha(a, 1, true), 0);
+  assert.equal(annDisplayAlpha(a, 2, true), 1);
 });
 
 test("刪段重映射：交集映射輸出時間、完全刪除 dropped、部分 clipped", () => {

@@ -3,10 +3,11 @@
   // 拖曳畫標註、選取移動/縮放（在播放頭時間自動打關鍵幀）、
   // 手動拖移錄軌（recording 時拖著標註跟目標移動，父層取樣成軌道）。
   import {
-    makeVideoAnn, geometryAt, upsertKeyframe, annVisibleAt, annAlphaAt,
+    makeVideoAnn, geometryAt, upsertKeyframe, annVisibleAt, annDisplayAlpha,
     type VideoAnnotation, type VideoAnnKind,
   } from "$lib/video-annotations";
   import { arrowHeadPoints, type Bounds } from "$lib/editor-model";
+  import { t } from "$lib/i18n";
 
   export type AnnTool = "select" | VideoAnnKind;
 
@@ -22,10 +23,12 @@
     fontSize,
     selectedId,
     recording = false,
+    previewMode = false,
     onChange,
     onSelect,
     onTrackDrag,
     onEmptyDoubleClick,
+    onToolDone,
   }: {
     annotations: VideoAnnotation[];
     current: number;
@@ -38,17 +41,22 @@
     fontSize: number;
     selectedId: string | null;
     recording?: boolean;
+    /** 預覽模式：照匯出淡入淡出、無選取框/把手、不攔截指標 */
+    previewMode?: boolean;
     onChange: (anns: VideoAnnotation[], checkpoint: boolean) => void;
     onSelect: (id: string | null) => void;
     /** 錄軌拖移中：即時幾何（父層依播放時間取樣）；null = 放開 */
     onTrackDrag?: (geom: Bounds | null) => void;
     /** 空白處雙擊（覆蓋影片點擊播放的替代入口） */
     onEmptyDoubleClick?: () => void;
+    /** 新增標註完成（父層切回選取工具；shift=true 連續畫不切） */
+    onToolDone?: (shift: boolean) => void;
   } = $props();
 
   let svgEl = $state<SVGSVGElement | undefined>(undefined);
   let editingId = $state<string | null>(null);
   let editText = $state("");
+  let composing = false;
   // 錄軌/拖曳即時預覽幾何覆寫
   let liveGeom = $state<{ id: string; geom: Bounds } | null>(null);
 
@@ -102,7 +110,7 @@
   }
 
   type Drag =
-    | { mode: "draw"; ann: VideoAnnotation; startX: number; startY: number }
+    | { mode: "draw"; ann: VideoAnnotation; startX: number; startY: number; shift: boolean }
     | { mode: "move"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds; checkpointed: boolean }
     | { mode: "resize"; ann: VideoAnnotation; corner: string; orig: Bounds; checkpointed: boolean }
     | { mode: "track"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds };
@@ -132,7 +140,10 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (!svgEl || videoW <= 0 || editingId) return;
+    if (!svgEl || videoW <= 0 || editingId || previewMode) return;
+    // 擋預設 focus 行為：否則剛建立並 focus 的文字 textarea 會被 blur，
+    // 空字 commit 把新文字/字幕物件立刻刪掉（同截圖編輯器 v0.6.1 修復）
+    e.preventDefault();
     const p = toVideo(e);
     const target = e.target as Element;
     const handle = target.closest<HTMLElement>("[data-handle]")?.dataset.handle;
@@ -152,22 +163,25 @@
       let ann: VideoAnnotation;
       if (tool === "text") {
         ann = makeVideoAnn("text", current, duration, {
-          ...base, x: p.x, y: p.y, width: videoW * 0.4, height: fontSize * 1.6, text: "",
+          ...base, x: p.x, y: p.y, width: videoW * 0.4, height: fontSize * 1.6,
+          text: $t.trim.annDefaultText,
         });
         onChange([...annotations, ann], true);
         onSelect(ann.id);
         startEdit(ann);
+        onToolDone?.(e.shiftKey);
         return;
       }
       if (tool === "subtitle") {
         const h = fontSize * 1.9;
         ann = makeVideoAnn("subtitle", current, duration, {
           ...base, x: videoW * 0.05, y: videoH - h - videoH * 0.04,
-          width: videoW * 0.9, height: h, text: "",
+          width: videoW * 0.9, height: h, text: $t.trim.annDefaultSubtitle,
         });
         onChange([...annotations, ann], true);
         onSelect(ann.id);
         startEdit(ann);
+        onToolDone?.(e.shiftKey);
         return;
       }
       if (tool === "step") {
@@ -178,13 +192,14 @@
         });
         onChange([...annotations, ann], true);
         onSelect(ann.id);
+        onToolDone?.(e.shiftKey);
         return;
       }
       ann = makeVideoAnn(tool, current, duration, {
         ...base, x: p.x, y: p.y, width: 0, height: 0, x2: p.x, y2: p.y,
         points: tool === "pen" ? [{ x: p.x, y: p.y }] : [],
       });
-      drag = { mode: "draw", ann, startX: p.x, startY: p.y };
+      drag = { mode: "draw", ann, startX: p.x, startY: p.y, shift: e.shiftKey };
       onChange([...annotations, ann], true);
       onSelect(ann.id);
       return;
@@ -294,6 +309,8 @@
       if (ann && ann.kind !== "pen" && Math.abs(ann.width) < 6 && Math.abs(ann.height) < 6) {
         onChange(annotations.filter((a) => a.id !== ann.id), false);
         onSelect(null);
+      } else if (ann) {
+        onToolDone?.(drag.shift);
       }
     }
     if (drag.mode === "track") {
@@ -304,6 +321,8 @@
   }
 
   function onDblClick(e: MouseEvent) {
+    if (previewMode) return;
+    e.preventDefault();
     const hitId = (e.target as Element).closest<HTMLElement>("[data-ann]")?.dataset.ann;
     const ann = annotations.find((a) => a.id === hitId);
     if (ann && (ann.kind === "text" || ann.kind === "subtitle")) {
@@ -326,6 +345,8 @@
     bind:this={svgEl}
     class="ann-layer"
     class:drawing={tool !== "select" || recording}
+    class:preview={previewMode}
+    class:selecting={tool === "select" && !previewMode}
     viewBox="0 0 {videoW} {videoH}"
     preserveAspectRatio="none"
     onpointerdown={onPointerDown}
@@ -337,7 +358,7 @@
     {#each visible as ann (ann.id)}
       {@const g = geomOf(ann)}
       {@const b = boundsOf(ann)}
-      {@const alpha = annAlphaAt(ann, current)}
+      {@const alpha = annDisplayAlpha(ann, current, previewMode)}
       <g opacity={ann.opacity * alpha} data-ann={ann.id}>
         {#if ann.kind === "rect"}
           <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
@@ -378,7 +399,7 @@
         {:else if ann.kind === "spotlight"}
           <path
             d="M0 0H{videoW}V{videoH}H0Z M{b.x} {b.y}h{b.width}v{b.height}h{-b.width}Z"
-            fill="rgba(0,0,0,0.55)" fill-rule="evenodd" pointer-events="none" />
+            fill="rgba(0,0,0,0.55)" fill-rule="evenodd" />
           <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
             stroke={ann.color} stroke-width={ann.strokeWidth} />
         {:else if ann.kind === "subtitle"}
@@ -404,13 +425,19 @@
         <rect x={b.x} y={b.y} width={Math.max(b.width, 8)} height={Math.max(b.height, 8)}
           fill="transparent" stroke="none" />
       </g>
-      {#if ann.id === selectedId}
+      {#if ann.id === selectedId && !previewMode}
         <g class="selection">
           <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"
             stroke="#ffffff" stroke-width={Math.max(1.5, handleR / 4)} stroke-dasharray="8 5" />
-          {#each [["nw", b.x, b.y], ["ne", b.x + b.width, b.y], ["sw", b.x, b.y + b.height], ["se", b.x + b.width, b.y + b.height]] as [corner, hx, hy] (corner)}
+          {#each [
+            ["nw", b.x, b.y], ["n", b.x + b.width / 2, b.y], ["ne", b.x + b.width, b.y],
+            ["e", b.x + b.width, b.y + b.height / 2], ["se", b.x + b.width, b.y + b.height],
+            ["s", b.x + b.width / 2, b.y + b.height], ["sw", b.x, b.y + b.height],
+            ["w", b.x, b.y + b.height / 2],
+          ] as [corner, hx, hy] (corner)}
             <circle cx={hx} cy={hy} r={handleR} fill="#ffffff" stroke="#333"
-              stroke-width={Math.max(1, handleR / 6)} data-handle={corner} class="handle" />
+              stroke-width={Math.max(1, handleR / 6)} data-handle={corner}
+              class="handle handle-{corner}" />
           {/each}
         </g>
       {/if}
@@ -423,13 +450,23 @@
       style="left:{(b.x / videoW) * 100}%;top:{(b.y / videoH) * 100}%;width:{Math.max(20, (b.width / videoW) * 100)}%;font-size:{Math.max(14, (editingAnn.fontSize / videoH) * 400)}px"
       bind:value={editText}
       rows="2"
+      placeholder={$t.trim.annTextPlaceholder}
       onblur={commitEdit}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={() => (composing = false)}
       onkeydown={(e) => {
-        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); commitEdit(); }
-        if (e.key === "Escape") { editingId = null; }
+        // IME 組字中的 Enter 是選字，不是送出
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !composing) {
+          e.preventDefault(); commitEdit();
+        }
+        if (e.key === "Escape" && !e.isComposing && !composing) { editingId = null; }
         e.stopPropagation();
       }}
-      {@attach (node) => { node.focus(); node.select(); }}
+      {@attach (node) => {
+        node.focus();
+        const end = node.value.length;
+        node.setSelectionRange(end, end);
+      }}
     ></textarea>
   {/if}
 </div>
@@ -441,7 +478,12 @@
     touch-action: none;
   }
   .ann-layer.drawing { cursor: crosshair; }
-  .ann-layer .handle { cursor: nwse-resize; }
+  .ann-layer.preview { pointer-events: none; }
+  .ann-layer.selecting [data-ann] { cursor: move; }
+  .ann-layer .handle-nw, .ann-layer .handle-se { cursor: nwse-resize; }
+  .ann-layer .handle-ne, .ann-layer .handle-sw { cursor: nesw-resize; }
+  .ann-layer .handle-n, .ann-layer .handle-s { cursor: ns-resize; }
+  .ann-layer .handle-e, .ann-layer .handle-w { cursor: ew-resize; }
   .ann-text-edit {
     position: absolute; z-index: 5; resize: none;
     background: rgba(0, 0, 0, 0.7); color: #fff;

@@ -19,7 +19,7 @@
   import {
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
-    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle,
+    Flashlight, Captions, Grid2x2, Droplets, Copy, Circle, Eye,
   } from "@lucide/svelte";
 
   let {
@@ -62,6 +62,8 @@
   // 標註（v0.11.0）
   let anns = $state<VideoAnnotation[]>([]);
   let annTool = $state<AnnTool>("select");
+  // 編輯/預覽模式：預覽隱藏編輯輔助、標註照匯出淡入淡出
+  let trimMode = $state<"edit" | "preview">("edit");
   let annColor = $state("#e11d48");
   let annStroke = $state(6);
   let annFont = $state(48);
@@ -295,6 +297,24 @@
       videoEl.play().catch(() => onToast($t.trim.previewUnsupported, true));
     } else {
       videoEl.pause();
+    }
+  }
+
+  /** 選標註工具：非選取工具先暫停，播放頭不漂移、新增時間準。 */
+  function pickAnnTool(toolId: AnnTool) {
+    annTool = toolId;
+    if (toolId !== "select") videoEl?.pause();
+  }
+
+  /** 編輯/預覽切換：進預覽從播放頭播（跳刪除段）；回編輯暫停方便改。 */
+  function setTrimMode(mode: "edit" | "preview") {
+    if (trimMode === mode) return;
+    trimMode = mode;
+    if (mode === "preview") {
+      annTool = "select";
+      if (videoEl?.paused) togglePlay();
+    } else {
+      videoEl?.pause();
     }
   }
 
@@ -802,10 +822,12 @@
             fontSize={annFont}
             selectedId={selectedAnnId}
             recording={recordingTrack}
+            previewMode={trimMode === "preview"}
             onChange={onAnnsChange}
             onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
             onTrackDrag={(geom) => { trackGeom = geom; }}
             onEmptyDoubleClick={togglePlay}
+            onToolDone={(shift) => { if (!shift) annTool = "select"; }}
           />
         </div>
       {/if}
@@ -814,28 +836,44 @@
       <!-- 標註工具列 -->
       <div class="card ann-bar">
         <div class="row wrap">
-          <span class="muted small">{$t.trim.annTools}</span>
-          {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
-            {@const label = $t.trim[labelKey]}
+          <div class="preset-group" role="group" aria-label="{$t.trim.modeEdit}/{$t.trim.modePreview}">
             <button
-              class={["ghost small", annTool === toolId && "active-toggle"]}
-              onclick={() => (annTool = toolId as AnnTool)}
-              aria-pressed={annTool === toolId}
-              aria-label={label}
-              title={label}
-            ><Icon size={15} />{label}</button>
-          {/each}
-          <span class="spacer"></span>
-          <label class="inline small muted">{$t.trim.annColor}
-            <input type="color" bind:value={annColor} aria-label={$t.trim.annColor} />
-          </label>
-          <label class="inline small muted">{$t.trim.annStroke}
-            <input type="range" min="2" max="24" step="1" bind:value={annStroke} style="width:80px" aria-label={$t.trim.annStroke} />
-          </label>
-          <label class="inline small muted">{$t.trim.annFont}
-            <input type="range" min="20" max="120" step="2" bind:value={annFont} style="width:80px" aria-label={$t.trim.annFont} />
-          </label>
+              class={["small", trimMode === "edit" && "active-toggle"]}
+              onclick={() => setTrimMode("edit")}
+              aria-pressed={trimMode === "edit"}
+            ><Pencil size={14} />{$t.trim.modeEdit}</button>
+            <button
+              class={["small", trimMode === "preview" && "active-toggle"]}
+              onclick={() => setTrimMode("preview")}
+              aria-pressed={trimMode === "preview"}
+            ><Eye size={14} />{$t.trim.modePreview}</button>
+          </div>
+          {#if trimMode === "edit"}
+            <span class="muted small">{$t.trim.annTools}</span>
+            {#each annTools as { id: toolId, icon: Icon, labelKey } (toolId)}
+              {@const label = $t.trim[labelKey]}
+              <button
+                class={["small tool-btn", annTool === toolId && "active-toggle"]}
+                onclick={() => pickAnnTool(toolId as AnnTool)}
+                aria-pressed={annTool === toolId}
+                aria-label={label}
+                title={label}
+              ><Icon size={15} />{label}</button>
+            {/each}
+            <span class="spacer"></span>
+            <label class="inline small muted">{$t.trim.annColor}
+              <input type="color" bind:value={annColor} aria-label={$t.trim.annColor} />
+            </label>
+            <label class="inline small muted">{$t.trim.annStroke}
+              <input type="range" min="2" max="24" step="1" bind:value={annStroke} style="width:80px" aria-label={$t.trim.annStroke} />
+            </label>
+            <label class="inline small muted">{$t.trim.annFont}
+              <input type="range" min="20" max="120" step="2" bind:value={annFont} style="width:80px" aria-label={$t.trim.annFont} />
+            </label>
+          {/if}
         </div>
+        {#if trimMode === "edit"}
+        <div class="ann-props">
         {#if selectedAnn}
           <div class="row wrap">
             <span class="muted small">
@@ -868,28 +906,34 @@
                 onchange={(e) => updateAnn({ ...selectedAnn!, fade: e.currentTarget.checked })} />
               {$t.trim.annFade}
             </label>
-            <button class="ghost small" onclick={() => { pushUndo(); updateAnn(copyPrevKeyframe(selectedAnn!, current)); }}
+            <button class="small" onclick={() => { pushUndo(); updateAnn(copyPrevKeyframe(selectedAnn!, current)); }}
               aria-label={$t.trim.annCopyPrevKf}><Copy size={14} />{$t.trim.annCopyPrevKf}</button>
             {#if recordingTrack}
               <button class="primary small" onclick={stopTrackRecording} aria-label={$t.trim.annStopTrack}>
                 <Circle size={14} />{$t.trim.annStopTrack}
               </button>
             {:else}
-              <button class="ghost small" onclick={startTrackRecording} aria-label={$t.trim.annRecordTrack}>
+              <button class="small" onclick={startTrackRecording} aria-label={$t.trim.annRecordTrack}>
                 <Circle size={14} />{$t.trim.annRecordTrack}
               </button>
             {/if}
-            <button class="ghost small" onclick={() => { pushUndo(); updateAnn(clearKeyframes(selectedAnn!, current)); }}
+            <button class="small" onclick={() => { pushUndo(); updateAnn(clearKeyframes(selectedAnn!, current)); }}
               aria-label={$t.trim.annClearTrack}>{$t.trim.annClearTrack}</button>
-            <button class="ghost small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
+            <button class="small" onclick={deleteSelectedAnn} aria-label={$t.trim.annDelete}>
               <Trash2 size={14} />{$t.trim.annDelete}
             </button>
           </div>
           {#if recordingTrack}
             <div class="muted small" role="status">{$t.trim.annRecording}</div>
           {/if}
+        {:else}
+          <div class="row wrap ann-props-empty">
+            <span class="muted small">{$t.trim.annNoSelection}</span>
+          </div>
         {/if}
+        </div>
         <div class="muted small">{$t.trim.annHint}</div>
+        {/if}
       </div>
     {/if}
 
@@ -940,8 +984,8 @@
         <div class="playhead" style="left:{pct(current)}%"></div>
       </div>
 
-      <!-- 標註軌：色塊拖移時間/拖邊改長度、關鍵幀點 -->
-      {#if anns.length > 0}
+      <!-- 標註軌：色塊拖移時間/拖邊改長度、關鍵幀點（預覽模式隱藏） -->
+      {#if anns.length > 0 && trimMode === "edit"}
         <div class="ann-track" style="height:{annLaneCount * 24 + 4}px">
           {#each anns as ann (ann.id)}
             {@const lane = annLanes.get(ann.id) ?? 0}
@@ -984,11 +1028,11 @@
         <span class="muted small">
           {$t.trim.keptDuration} {fmtTime(kept)} · {fmt($t.trim.segmentCount, { count: segments.length })}
         </span>
-        <button class="ghost small" onclick={doSplit} aria-label={$t.trim.split}><Scissors size={14} />{$t.trim.split}</button>
-        <button class="ghost small" onclick={doDelete} disabled={segments.length <= 1} aria-label={$t.trim.deleteSegment}>
+        <button class="small" onclick={doSplit} aria-label={$t.trim.split}><Scissors size={14} />{$t.trim.split}</button>
+        <button class="small" onclick={doDelete} disabled={segments.length <= 1} aria-label={$t.trim.deleteSegment}>
           <Trash2 size={14} />{$t.trim.deleteSegment}
         </button>
-        <button class="ghost small" onclick={undo} aria-label={$t.trim.undo}><Undo2 size={14} />{$t.trim.undo}</button>
+        <button class="small" onclick={undo} aria-label={$t.trim.undo}><Undo2 size={14} />{$t.trim.undo}</button>
         <span class="spacer"></span>
         <label class="inline small muted">
           {$t.trim.rate}
@@ -1004,7 +1048,7 @@
             {/each}
           </select>
         </label>
-        <button class={["ghost small", loop && "active-toggle"]} onclick={() => (loop = !loop)} aria-pressed={loop} aria-label={$t.trim.loop}>
+        <button class={["small", loop && "active-toggle"]} onclick={() => (loop = !loop)} aria-pressed={loop} aria-label={$t.trim.loop}>
           <Repeat size={14} />{$t.trim.loop}
         </button>
       </div>
@@ -1082,11 +1126,18 @@
   .inline { display: flex; gap: 6px; align-items: center; }
   .time { font-variant-numeric: tabular-nums; font-weight: 600; }
   .preset-group { display: flex; gap: 4px; }
+  /* 選取/啟用態：淡填色 + 2px accent 邊框 + 底指示條；
+     與 primary 動作按鈕（實心 accent 白字）明確區隔。
+     一般按鈕：描邊 + 底色（全域 button），未選取工具也有邊框。 */
   .active-toggle {
-    background: var(--accent);
-    color: #fff;
-    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--text);
+    border: 2px solid var(--accent);
+    box-shadow: inset 0 -3px 0 var(--accent);
+    font-weight: 700;
   }
+  .ann-props { min-height: 38px; display: flex; flex-direction: column; justify-content: center; }
+  .ann-props-empty { min-height: 38px; }
 
   .timeline {
     position: relative;
@@ -1145,7 +1196,7 @@
   }
   .segment.selected {
     border: 2px solid var(--accent);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5), inset 0 -3px 0 var(--accent);
   }
   .handle {
     position: absolute;
@@ -1200,7 +1251,10 @@
     cursor: grab; opacity: 0.85; min-width: 14px;
     display: flex; align-items: center; overflow: visible;
   }
-  .ann-block.selected { opacity: 1; outline: 2px solid #fff; outline-offset: -2px; }
+  .ann-block.selected {
+    opacity: 1; outline: 2px solid var(--accent); outline-offset: -2px;
+    box-shadow: inset 0 -3px 0 var(--accent);
+  }
   .ann-block-label {
     font-size: 10px; color: #fff; padding: 0 6px; white-space: nowrap;
     overflow: hidden; text-overflow: ellipsis; pointer-events: none;
@@ -1212,5 +1266,5 @@
     transform: rotate(45deg); cursor: pointer; z-index: 2;
     border: 1px solid rgba(0,0,0,0.5);
   }
-  .kf-dot.selected { background: #ffd60a; }
+  .kf-dot.selected { background: var(--accent); border: 2px solid #fff; }
 </style>
