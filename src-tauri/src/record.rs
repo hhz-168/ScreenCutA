@@ -291,7 +291,7 @@ pub fn start_recording(
 ) -> Result<RecorderHandle, String> {
     let fps = fps.clamp(1, 60);
     let ffmpeg_path = ffmpeg::find_ffmpeg(ffmpeg_configured)
-        .ok_or_else(|| "找不到 ffmpeg，請先執行 scripts/download-ffmpeg.ps1 或安裝系統 ffmpeg（見 README）".to_string())?;
+        .ok_or_else(|| "找不到 ffmpeg，請到設定頁點「下載 ffmpeg」一鍵下載，或安裝系統 ffmpeg".to_string())?;
     let encoder = ffmpeg::encoder_for(&ffmpeg_path);
     let monitor = capture::find_monitor(target.monitor_id)?;
     let monitor_w = monitor.width().unwrap_or(0);

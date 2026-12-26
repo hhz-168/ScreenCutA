@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { t, fmt } from "$lib/i18n";
+  import { isImeComposing } from "$lib/ime";
   import { api, type VideoInfo, type BurnPayloadArg } from "$lib/api";
   import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
   import {
@@ -254,7 +255,7 @@
       if (ctxMenu && !(e.target as Element).closest?.(".ctx-menu")) ctxMenu = null;
     };
     const onWinKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && ctxMenu) ctxMenu = null;
+      if (e.key === "Escape" && ctxMenu && !isImeComposing(e)) ctxMenu = null;
     };
     window.addEventListener("pointerdown", onWinPointerDown, true);
     window.addEventListener("keydown", onWinKeyDown);
@@ -1192,7 +1193,7 @@
       <div class="stage-row">
       {#if trimMode === "edit"}
         <!-- 左側標註工具列：可折疊成圖示窄條，預覽模式隱藏 -->
-        <div class={["ann-rail card", annRailCollapsed && "collapsed"]}>
+        <div class={["ann-rail card", annRailCollapsed && "collapsed", selectedAnn && "has-props"]}>
           <button
             class="small rail-toggle"
             onclick={toggleAnnRail}
@@ -1224,94 +1225,10 @@
               </label>
             {/if}
           </div>
-        </div>
-      {/if}
-      <div class={["video-wrap", recordingTrack && "track-recording"]}>
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <video
-        bind:this={videoEl}
-        bind:clientWidth={videoBoxW}
-        bind:clientHeight={videoBoxH}
-        {src}
-        preload="metadata"
-        aria-label={$t.trim.openVideo}
-        onclick={togglePlay}
-        oncontextmenu={onVideoContextMenu}
-        onloadedmetadata={onLoadedMetadata}
-        onplay={() => {
-          playing = true;
-          playLoop();
-        }}
-        onpause={() => (playing = false)}
-        onended={() => {
-          playing = false;
-          if (loop && segments.length > 0) {
-            seek(segments[0].start);
-            videoEl?.play().catch(() => {});
-          }
-        }}
-        onerror={() => (previewError = true)}
-      >
-        <track kind="captions" />
-      </video>
-      {#if info && contentRect}
-        <div
-          class="ann-overlay"
-          style="left:{contentRect.left}px;top:{contentRect.top}px;width:{contentRect.width}px;height:{contentRect.height}px"
-          oncontextmenu={onVideoContextMenu}
-          onpointerdown={(e) => { previewDown = e.button === 0 && trimMode === "preview" ? { x: e.clientX, y: e.clientY } : null; }}
-          onpointerup={(e) => {
-            if (trimMode !== "preview" || !previewDown) return;
-            const moved = Math.hypot(e.clientX - previewDown.x, e.clientY - previewDown.y);
-            previewDown = null;
-            // 預覽拖曳編輯無反應要明講；單擊維持播放/暫停
-            if (moved > 6) onToast($t.trim.annPreviewNoEdit, true);
-            else togglePlay();
-          }}
-        >
-          <AnnotationLayer
-            annotations={anns}
-            {current}
-            {duration}
-            videoW={info.width}
-            videoH={info.height}
-            tool={annTool}
-            color={annColor}
-            strokeWidth={annStroke}
-            fontSize={annFont}
-            selectedId={selectedAnnId}
-            recording={recordingTrack}
-            previewMode={trimMode === "preview"}
-            videoEl={videoEl}
-            onChange={onAnnsChange}
-            onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
-            onTrackDrag={(geom) => { trackGeom = geom; }}
-            onCorrectDrag={(span) => {
-              if (lostRanges[span.annId]?.length) {
-                lostRanges = { ...lostRanges,
-                  [span.annId]: subtractRanges(lostRanges[span.annId], span.from, span.to) };
-              }
-              onToast(fmt($t.trim.annCorrected, {
-                from: Math.min(span.from, span.to).toFixed(1),
-                to: Math.max(span.from, span.to).toFixed(1),
-              }));
-            }}
-            onEmptyDoubleClick={togglePlay}
-            onToolDone={(shift) => { if (!shift) annTool = "select"; }}
-            onContextMenu={onAnnContextMenu}
-          />
-        </div>
-      {/if}
-      </div>
+          {#if selectedAnn}
+          <div class="ann-props">
+            <div class="small muted ann-props-title">{$t.trim.annPropsTitle}</div>
 
-      </div>
-
-      <!-- 標註屬性列（工具在左側直列；預覽模式隱藏） -->
-      {#if trimMode === "edit"}
-      <div class="card ann-bar">
-        {#if trimMode === "edit"}
-        <div class="ann-props">
-{#if selectedAnn}
           <div class="row wrap">
             {#if canAutoFollow}
               {#if followProgress}
@@ -1408,13 +1325,90 @@
           {#if recordingTrack}
             <div class="recording-hint small" role="status">{$t.trim.annRecording}</div>
           {/if}
-        {:else}
-          <div class="row wrap ann-props-empty"></div>
-        {/if}
+          </div>
+          {/if}
         </div>
-        {/if}
-      </div>
       {/if}
+      <div class={["video-wrap", recordingTrack && "track-recording"]}>
+      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+      <video
+        bind:this={videoEl}
+        bind:clientWidth={videoBoxW}
+        bind:clientHeight={videoBoxH}
+        {src}
+        preload="metadata"
+        aria-label={$t.trim.openVideo}
+        onclick={togglePlay}
+        oncontextmenu={onVideoContextMenu}
+        onloadedmetadata={onLoadedMetadata}
+        onplay={() => {
+          playing = true;
+          playLoop();
+        }}
+        onpause={() => (playing = false)}
+        onended={() => {
+          playing = false;
+          if (loop && segments.length > 0) {
+            seek(segments[0].start);
+            videoEl?.play().catch(() => {});
+          }
+        }}
+        onerror={() => (previewError = true)}
+      >
+        <track kind="captions" />
+      </video>
+      {#if info && contentRect}
+        <div
+          class="ann-overlay"
+          style="left:{contentRect.left}px;top:{contentRect.top}px;width:{contentRect.width}px;height:{contentRect.height}px"
+          oncontextmenu={onVideoContextMenu}
+          onpointerdown={(e) => { previewDown = e.button === 0 && trimMode === "preview" ? { x: e.clientX, y: e.clientY } : null; }}
+          onpointerup={(e) => {
+            if (trimMode !== "preview" || !previewDown) return;
+            const moved = Math.hypot(e.clientX - previewDown.x, e.clientY - previewDown.y);
+            previewDown = null;
+            // 預覽拖曳編輯無反應要明講；單擊維持播放/暫停
+            if (moved > 6) onToast($t.trim.annPreviewNoEdit, true);
+            else togglePlay();
+          }}
+        >
+          <AnnotationLayer
+            annotations={anns}
+            {current}
+            {duration}
+            videoW={info.width}
+            videoH={info.height}
+            tool={annTool}
+            color={annColor}
+            strokeWidth={annStroke}
+            fontSize={annFont}
+            selectedId={selectedAnnId}
+            recording={recordingTrack}
+            previewMode={trimMode === "preview"}
+            videoEl={videoEl}
+            onChange={onAnnsChange}
+            onSelect={(id) => { selectedAnnId = id; selectedKf = null; }}
+            onTrackDrag={(geom) => { trackGeom = geom; }}
+            onCorrectDrag={(span) => {
+              if (lostRanges[span.annId]?.length) {
+                lostRanges = { ...lostRanges,
+                  [span.annId]: subtractRanges(lostRanges[span.annId], span.from, span.to) };
+              }
+              onToast(fmt($t.trim.annCorrected, {
+                from: Math.min(span.from, span.to).toFixed(1),
+                to: Math.max(span.from, span.to).toFixed(1),
+              }));
+            }}
+            onEmptyDoubleClick={togglePlay}
+            onToolDone={(shift) => { if (!shift) annTool = "select"; }}
+            onContextMenu={onAnnContextMenu}
+          />
+        </div>
+      {/if}
+      </div>
+
+      </div>
+
     {/if}
 
     <div class="card controls">
@@ -1766,8 +1760,13 @@
     box-shadow: inset 0 -3px 0 var(--accent);
     font-weight: 700;
   }
-  .ann-props { min-height: 38px; display: flex; flex-direction: column; justify-content: center; }
-  .ann-props-empty { min-height: 38px; }
+  /* 選取標註的屬性面板：左側工具列下方直列，沒選取不出現、不佔高度 */
+  .ann-props { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; margin-top: 2px; }
+  .ann-props-title { font-weight: 700; }
+  .ann-props .row { flex-direction: column; align-items: stretch; gap: 6px; }
+  .ann-props .row button { justify-content: flex-start; }
+  .ann-props input[type="number"], .ann-props input[type="text"] { width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
+  .ann-props progress { width: 100%; }
 
   .timeline {
     position: relative;
@@ -1870,10 +1869,13 @@
   .video-wrap { position: relative; flex: 1; min-width: 0; }
   /* 左側標註工具列：直列，折疊成圖示窄條 */
   .ann-rail {
-    width: 112px; flex: none; display: flex; flex-direction: column; gap: 6px;
+    width: 176px; flex: none; display: flex; flex-direction: column; gap: 6px;
     padding: 10px 8px; align-self: flex-start;
+    position: sticky; top: 0; max-height: calc(100vh - 24px); overflow-y: auto;
   }
   .ann-rail.collapsed { width: 54px; }
+  /* 折疊時選到標註：暫時展開寬度放屬性面板（折疊設定保留，取消選取回窄條） */
+  .ann-rail.collapsed.has-props { width: 176px; }
   .ann-rail .rail-toggle { align-self: flex-end; padding: 4px 6px; }
   .ann-rail.collapsed .rail-toggle { align-self: center; }
   .rail-tool { justify-content: flex-start; width: 100%; }
@@ -1889,7 +1891,6 @@
   .tl-inner { min-width: 100%; display: flex; flex-direction: column; gap: 6px; }
   .tl-zoom-row { gap: 8px; }
   .ann-overlay { position: absolute; }
-  .ann-bar { display: flex; flex-direction: column; gap: 8px; }
   .ann-track {
     position: relative;
     border: 1px solid var(--border, rgba(128, 128, 128, 0.35));

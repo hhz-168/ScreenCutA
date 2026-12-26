@@ -70,6 +70,12 @@ export interface Settings {
   annRailCollapsed: boolean;
 }
 
+export interface FfmpegDownloadProgress {
+  stage: "download" | "verify" | "extract" | "install" | "done";
+  percent: number;
+  downloaded: number;
+  total: number;
+}
 export interface FfmpegStatus {
   found: boolean;
   path: string | null;
@@ -222,6 +228,8 @@ export const api = {
   stopRecording: () => invoke<string>("stop_recording"),
   recordingStatus: () => invoke<RecordingStatus>("recording_status"),
   ffmpegStatus: () => invoke<FfmpegStatus>("ffmpeg_status"),
+  /** 一鍵下載 ffmpeg（進度事件 ffmpeg-download-progress），回傳安裝路徑 */
+  downloadFfmpeg: () => invoke<string>("download_ffmpeg"),
   probeVideo: (path: string) => invoke<VideoInfo>("probe_video", { path }),
   /** 保留段匯出 MP4（preset: original/720p/480p；單段原畫質後端自動快速 copy） */
   exportSegments: (
@@ -242,8 +250,9 @@ export const api = {
   /** 匯出圖檔到使用者存檔視窗選的路徑（PNG/JPG，後端驗副檔名與檔頭一致） */
   saveImageBytesTo: (base64: string, path: string) =>
     invoke<string>("save_image_bytes_to", { base64Data: base64, path }),
-  saveTextFile: (content: string, suggestedName: string) =>
-    invoke<string>("save_text_file", { content, suggestedName }),
+  /** 專案分頁自動存檔：寫回原 .screencut.json（後端驗格式/路徑，原子寫） */
+  writeSceneProject: (path: string, content: string) =>
+    invoke<void>("write_scene_project", { path, content }),
   readFileBase64: (path: string) => invoke<string>("read_file_base64", { path }),
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
   /** 直接以 base64 PNG 複製到剪貼簿，不落檔 */

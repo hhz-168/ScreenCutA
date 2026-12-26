@@ -107,6 +107,9 @@ fn candidates(configured: &str) -> Vec<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         list.push(cwd.join("ffmpeg").join(exe_name("ffmpeg")));
     }
+    if let Some(dir) = APP_FFMPEG_DIR.get() {
+        list.push(dir.join(exe_name("ffmpeg")));
+    }
     list.push(PathBuf::from(exe_name("ffmpeg")));
     list
 }
@@ -525,6 +528,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn download_assets_pinned() {
+        // 支援平台：資產 URL 為 https、SHA-256 pin 為 64 hex
+        if let Ok(assets) = download_assets() {
+            assert!(!assets.is_empty());
+            for a in &assets {
+                assert!(a.url.starts_with("https://"), "{}", a.url);
+                assert_eq!(a.sha256.len(), 64);
+                assert!(a.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
+    }
+
+    #[test]
+    fn sha256_file_known_vector() {
+        let dir = std::env::temp_dir().join(format!("screencuta-sha-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn looks_like_ffmpeg_names() {
         assert!(looks_like_ffmpeg(Path::new("/usr/bin/ffmpeg")));
         assert!(looks_like_ffmpeg(Path::new("C:\\tools\\ffmpeg.exe")));
@@ -582,4 +611,311 @@ mod tests {
         assert_eq!(parse_frame_rate(""), 0.0);
     }
 
+}
+
+// ---- 一鍵下載 ffmpeg（設定頁紅字 link）----
+// ScreenCutA 不打包/散布 ffmpeg（LGPL/GPL 授權，見 README）；使用者點擊後
+// 才自行下載固定版本，SHA-256 pin 驗證通過才安裝（fail-closed，與
+// scripts/download-ffmpeg.* 同來源同 pin，更新時一起改）。
+// 下載用系統 curl（Windows 10+/macOS/Linux 內建），解壓用系統 tar，
+// 不引入 HTTP/TLS 依賴；進度以檔案大小輪詢回報。
+
+use std::io::Read as _;
+use std::sync::OnceLock;
+
+static APP_FFMPEG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// app 資料目錄下的 ffmpeg 安裝目錄（setup 時設定，偵測候選之一）。
+pub fn set_app_ffmpeg_dir(dir: PathBuf) {
+    let _ = APP_FFMPEG_DIR.set(dir);
+}
+
+pub fn clear_caches() {
+    *FIND_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *STATUS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ENCODER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    /// download | verify | extract | install | done
+    pub stage: String,
+    /// 0-100（總進度；下載段佔 0-80）
+    pub percent: u32,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+struct Asset {
+    url: String,
+    sha256: &'static str,
+    file_name: &'static str,
+}
+
+fn download_assets() -> Result<Vec<Asset>, String> {
+    const TAG: &str = "autobuild-2026-11-30-12-45";
+    const VER: &str = "n8.1.3-1018-g945159fc5b";
+    let btbn = |asset: &str, sha256: &'static str, file_name: &'static str| Asset {
+        url: format!("https://github.com/BtbN/FFmpeg-Builds/releases/download/{TAG}/{asset}"),
+        sha256,
+        file_name,
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        Ok(vec![btbn(
+            &format!("ffmpeg-{VER}-win64-lgpl-8.1.zip"),
+            "a38f0e8a61686838186ac51e7b81afe3e23a5950b5e9346b38114689da8e02bc",
+            "ffmpeg.zip",
+        )])
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok(vec![btbn(
+            &format!("ffmpeg-{VER}-linux64-lgpl-8.1.tar.xz"),
+            "254dbd9798cfd2248168239121a3385f06c6d41919051ebe11a5317c2ac2af5e",
+            "ffmpeg.tar.xz",
+        )])
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Ok(vec![btbn(
+            &format!("ffmpeg-{VER}-linuxarm64-lgpl-8.1.tar.xz"),
+            "7bb6b61d7b6883f65ad77a674872e2884cbac6de4537bea9d7c99c99642c207c",
+            "ffmpeg.tar.xz",
+        )])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // evermeet.cx 靜態 build（x86_64 + GPL，Apple Silicon 以 Rosetta 2 執行；
+        // 原生 arm64 請用 Homebrew 並在設定指定路徑，見 README）
+        Ok(vec![
+            Asset {
+                url: "https://evermeet.cx/ffmpeg/ffmpeg-9.0.zip".into(),
+                sha256: "b1bd0cbaa0c889a08589dc1d14e4a08eebf425b8726c31a7e270e08552d0f271",
+                file_name: "ffmpeg.zip",
+            },
+            Asset {
+                url: "https://evermeet.cx/ffmpeg/ffprobe-9.0.zip".into(),
+                sha256: "66a5102de63ce1c6a203d05a463ac836100eba9403d16968674366de17452da6",
+                file_name: "ffprobe.zip",
+            },
+        ])
+    }
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        target_os = "macos"
+    )))]
+    {
+        Err("此平台/架構不支援一鍵下載，請手動安裝 ffmpeg 並在設定指定路徑".into())
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn curl_total_bytes(url: &str) -> u64 {
+    let out = util::hidden_command(exe_name("curl"))
+        .args(["-sIL", "--max-time", "20", url])
+        .output();
+    let Ok(out) = out else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .last()
+        .unwrap_or(0)
+}
+
+fn find_in_tree(root: &Path, file_name: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().map(|n| n == file_name).unwrap_or(false) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 下載並安裝 ffmpeg+ffprobe 到 dest_dir，回傳 ffmpeg 路徑。
+/// progress 回呼在下載執行緒呼叫（stage/percent）。
+pub fn download_and_install(
+    dest_dir: &Path,
+    progress: &(dyn Fn(DownloadProgress) + Send + Sync),
+) -> Result<PathBuf, String> {
+    let assets = download_assets()?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let tmp = dest_dir.join(format!(
+        ".download-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = download_and_install_inner(dest_dir, &tmp, &assets, progress);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+fn download_and_install_inner(
+    dest_dir: &Path,
+    tmp: &Path,
+    assets: &[Asset],
+    progress: &(dyn Fn(DownloadProgress) + Send + Sync),
+) -> Result<PathBuf, String> {
+    let total_all: u64 = assets.iter().map(|a| curl_total_bytes(&a.url)).sum();
+    let mut downloaded_base: u64 = 0;
+    let mut archives = Vec::new();
+    for asset in assets {
+        let archive = tmp.join(asset.file_name);
+        let mut child = util::hidden_command(exe_name("curl"))
+            .args([
+                "-fL",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "20",
+                "-o",
+                &archive.to_string_lossy(),
+                &asset.url,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("無法啟動 curl 下載：{e}"))?;
+        loop {
+            let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+            let downloaded = downloaded_base + size;
+            let percent = if total_all > 0 {
+                ((downloaded.min(total_all) as f64 / total_all as f64) * 80.0) as u32
+            } else {
+                0
+            };
+            progress(DownloadProgress {
+                stage: "download".into(),
+                percent,
+                downloaded,
+                total: total_all,
+            });
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => {
+                    if !status.success() {
+                        return Err(format!(
+                            "下載失敗（curl 結束碼 {}），請檢查網路後重試",
+                            status.code().unwrap_or(-1)
+                        ));
+                    }
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+        downloaded_base += std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        progress(DownloadProgress {
+            stage: "verify".into(),
+            percent: 85,
+            downloaded: downloaded_base,
+            total: total_all,
+        });
+        let actual = sha256_file(&archive)?;
+        if actual != asset.sha256 {
+            return Err(format!(
+                "SHA-256 不符，拒絕安裝。預期：{} 實際：{actual}（檔案可能損毀或上游已更換，請勿手動略過）",
+                asset.sha256
+            ));
+        }
+        archives.push(archive);
+    }
+
+    progress(DownloadProgress {
+        stage: "extract".into(),
+        percent: 92,
+        downloaded: downloaded_base,
+        total: total_all,
+    });
+    let extract = tmp.join("extract");
+    std::fs::create_dir_all(&extract).map_err(|e| e.to_string())?;
+    for archive in &archives {
+        let status = util::hidden_command(exe_name("tar"))
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&extract)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("無法啟動 tar 解壓：{e}"))?;
+        if !status.success() {
+            return Err("解壓失敗，下載內容可能損毀".into());
+        }
+    }
+
+    progress(DownloadProgress {
+        stage: "install".into(),
+        percent: 97,
+        downloaded: downloaded_base,
+        total: total_all,
+    });
+    for name in ["ffmpeg", "ffprobe"] {
+        let file_name = exe_name(name);
+        let src = find_in_tree(&extract, &file_name)
+            .ok_or_else(|| format!("下載內容中找不到 {file_name}"))?;
+        let dst = dest_dir.join(&file_name);
+        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+        }
+        let ok = util::hidden_command(&dst)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(format!("安裝後 {file_name} 無法執行"));
+        }
+    }
+    clear_caches();
+    progress(DownloadProgress {
+        stage: "done".into(),
+        percent: 100,
+        downloaded: downloaded_base,
+        total: total_all,
+    });
+    Ok(dest_dir.join(exe_name("ffmpeg")))
 }

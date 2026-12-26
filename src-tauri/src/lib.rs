@@ -1953,9 +1953,31 @@ async fn ffmpeg_status(
     .map_err(|e| e.to_string())
 }
 
+/// 一鍵下載 ffmpeg：設定頁紅字 link 點擊後下載固定版本、SHA-256 驗證、
+/// 安裝到 app 資料目錄 ffmpeg/，進度以 ffmpeg-download-progress 事件回報。
+#[tauri::command]
+async fn download_ffmpeg(app: AppHandle, window: WebviewWindow) -> Result<String, String> {
+    require_main(&window)?;
+    let dest = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("ffmpeg");
+    ffmpeg::set_app_ffmpeg_dir(dest.clone());
+    let emit_app = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg::download_and_install(&dest, &|p| {
+            let _ = emit_app.emit("ffmpeg-download-progress", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn require_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
     ffmpeg::find_ffmpeg(&settings::load(app).ffmpeg_path)
-        .ok_or_else(|| "找不到 ffmpeg，請先執行 scripts/download-ffmpeg.ps1 或安裝系統 ffmpeg（見 README）".to_string())
+        .ok_or_else(|| "找不到 ffmpeg，請到設定頁點「下載 ffmpeg」一鍵下載，或安裝系統 ffmpeg".to_string())
 }
 
 #[tauri::command]
@@ -2527,26 +2549,54 @@ async fn save_image_bytes_to(
     .map_err(|e| e.to_string())?
 }
 
+/// 專案分頁自動存檔：寫回原 .screencut.json（無儲存按鈕）。
+/// 路徑安全：既有檔案、檔名須 .screencut.json 結尾、非敏感目錄、
+/// 內容須為 screencuta-project JSON，原子寫（同目錄 temp + rename）。
 #[tauri::command]
-async fn save_text_file(
-    app: AppHandle,
+async fn write_scene_project(
     window: WebviewWindow,
+    path: String,
     content: String,
-    suggested_name: String,
-) -> Result<String, String> {
+) -> Result<(), String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         if content.len() as u64 > MAX_TEXT_BYTES {
             return Err("專案檔太大（上限 96MB）".into());
         }
-        let dir = settings::load(&app).screenshot_dir;
-        let name = util::sanitize_file_name(&suggested_name);
-        if !name.to_lowercase().ends_with(".screencut.json") {
-            return Err("專案檔名必須以 .screencut.json 結尾".into());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&content).map_err(|_| "專案內容不是有效的 JSON".to_string())?;
+        if parsed.get("format").and_then(|v| v.as_str()) != Some("screencuta-project") {
+            return Err("不是 ScreenCutA 專案檔".into());
         }
-        let path = unique_in_dir(&dir, &name)?;
-        std::fs::write(&path, content).map_err(|e| e.to_string())?;
-        Ok(path.to_string_lossy().into_owned())
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|_| format!("檔案不存在：{path}"))?;
+        if !canonical.is_file()
+            || !canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase().ends_with(".screencut.json"))
+                .unwrap_or(false)
+        {
+            return Err("只能自動儲存 .screencut.json 專案檔".into());
+        }
+        if is_sensitive_path(&canonical) {
+            return Err("不能寫入系統敏感目錄".into());
+        }
+        let dir = canonical.parent().ok_or("專案檔目錄不存在")?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = dir.join(format!(
+            ".screencut-project-{}-{}.tmp",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&temp, &content).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&temp, &canonical) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.to_string());
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3411,6 +3461,9 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let handle = app.handle().clone();
+            if let Ok(data_dir) = handle.path().app_data_dir() {
+                ffmpeg::set_app_ffmpeg_dir(data_dir.join("ffmpeg"));
+            }
             let settings = settings::load(&handle);
             grant_asset_scope(&handle, &settings);
             match setup_tray(&handle) {
@@ -3513,6 +3566,7 @@ pub fn run() {
             record_preview_delete,
             record_preview_close,
             ffmpeg_status,
+            download_ffmpeg,
             probe_video,
             export_segments,
             export_gif_segments,
@@ -3520,7 +3574,7 @@ pub fn run() {
             extract_frame,
             save_image_bytes,
             save_image_bytes_to,
-            save_text_file,
+            write_scene_project,
             read_file_base64,
             read_text_file,
             copy_image_file,

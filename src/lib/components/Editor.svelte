@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick, untrack } from "svelte";
   import { t, fmt } from "$lib/i18n";
+  import { isImeComposing } from "$lib/ime";
   import { api } from "$lib/api";
   import { captureFileName } from "$lib/util";
   import {
@@ -32,7 +33,7 @@
     setInternalClipboard, getInternalClipboard, clearInternalClipboard, decidePaste, decideCopy,
   } from "$lib/clipboard";
   import {
-    Download, Save, ImagePlus, FolderOpen, MousePointer2, Square,
+    Download, ImagePlus, MousePointer2, Square,
     PaintBucket, Circle, Type, ArrowUpRight, ListOrdered, Pencil, Grid2x2,
     Undo2, Redo2, Copy, CopyPlus, Maximize, Layers, Eye, EyeOff,
     Lock, LockOpen, GripVertical, StickyNote,
@@ -40,7 +41,7 @@
     ChevronRight, ChevronDown, Crop, ScanText, ScanSearch, X,
   } from "@lucide/svelte";
 
-  // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔。
+  // imagePath：截圖分頁（標註自動存 sidecar）；scenePath：.screencut.json 專案檔（自動寫回原檔，無開啟/儲存按鈕）。
   // active：keep-alive/分頁下是否顯示中；onDirtyChange：未存狀態回報父層。
   let {
     imagePath = null,
@@ -48,7 +49,6 @@
     active = true,
     onToast,
     onOpenImage,
-    onOpenScene,
     onDirtyChange,
     toolDefaults: toolDefaultsProp = null,
     onToolDefaultsChange,
@@ -66,7 +66,6 @@
     onCaptureEditor?: (path: string) => void;
     onToast: (msg: string, isError?: boolean) => void;
     onOpenImage?: (path: string) => void;
-    onOpenScene?: (path: string) => void;
     onDirtyChange?: (dirty: boolean) => void;
     /** 父層持久化的 per-tool 預設值（settings.toolDefaults）；變更以 onToolDefaultsChange 回報。 */
     toolDefaults?: Record<string, ToolDefault> | null;
@@ -426,7 +425,7 @@
   }
   function refreshDirty() {
     const sig = currentSig();
-    if (imagePath && !scenePath) {
+    if (imagePath || scenePath) {
       setDirty(sig !== sidecarSig);
       scheduleAutosave(sig);
     } else {
@@ -435,23 +434,30 @@
   }
   function markSaved() {
     baselineSig = currentSig();
-    if (!imagePath || scenePath) setDirty(false);
+    if (!imagePath && !scenePath) setDirty(false);
     else refreshDirty();
   }
   function scheduleAutosave(sig: string) {
-    if (!imagePath || scenePath || !loaded || autosaveDisabled) return;
+    if ((!imagePath && !scenePath) || !loaded || autosaveDisabled) return;
     if (sig === sidecarSig) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(() => { void saveSidecarNow(); }, 1000);
   }
   async function saveSidecarNow() {
-    if (!imagePath || scenePath || autosaveDisabled) return;
+    if ((!imagePath && !scenePath) || autosaveDisabled) return;
     const sig = currentSig();
     if (sig === sidecarSig) return;
     try {
-      await api.writeSidecar(imagePath, serializeSidecar({
-        annotations: cloneAnnotations(annotations), groups,
-      }));
+      if (scenePath) {
+        // 專案分頁自動寫回原專案檔（無儲存按鈕也不丟編輯）
+        await api.writeSceneProject(scenePath, serializeProject({
+          annotations: cloneAnnotations(annotations), groups,
+        }));
+      } else {
+        await api.writeSidecar(imagePath!, serializeSidecar({
+          annotations: cloneAnnotations(annotations), groups,
+        }));
+      }
       sidecarSig = sig;
       setDirty(currentSig() !== sidecarSig);
     } catch {
@@ -1699,7 +1705,6 @@
         { label: $t.editor.exportImage, disabled: busy, action: close(() => void doExportImage()) },
         { label: $t.editor.copy, shortcut: "Ctrl+C", disabled: busy, action: close(() => void copyUnified()) },
         { label: $t.editor.copyAll, disabled: busy || !annotations.length, action: close(() => void copyAll()) },
-        { label: $t.editor.saveScene, disabled: busy, action: close(() => void doSaveScene()) },
       ];
     }
     const items: Array<CtxItem | "sep"> = [];
@@ -2156,24 +2161,10 @@
       onToast($t.editor.copied);
     } catch (e) { onToast(fmt($t.editor.copyFailed, { error: String(e) }), true); } finally { busy = false; }
   }
-  async function doSaveScene() {
-    busy = true;
-    try {
-      const path = await api.saveTextFile(serializeProject({ annotations, groups }), `${baseName}.screencut.json`);
-      markSaved();
-      onToast(fmt($t.editor.sceneSaved, { path }));
-    } catch (e) { onToast(String(e), true); } finally { busy = false; }
-  }
   async function pickImage() {
     try {
       const selectedPath = await open({ multiple: false, filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }] });
       if (typeof selectedPath === "string") onOpenImage?.(selectedPath);
-    } catch (e) { onToast(String(e), true); }
-  }
-  async function pickScene() {
-    try {
-      const selectedPath = await open({ multiple: false, filters: [{ name: "ScreenCutA project", extensions: ["json"] }] });
-      if (typeof selectedPath === "string") onOpenScene?.(selectedPath);
     } catch (e) { onToast(String(e), true); }
   }
 
@@ -2247,7 +2238,6 @@
       </button>
     {/if}
     <button onclick={pickImage} aria-label={$t.editor.openImage}><ImagePlus size={16} />{$t.editor.openImage}</button>
-    <button onclick={pickScene} aria-label={$t.editor.openScene}><FolderOpen size={16} />{$t.editor.openScene}</button>
     <button class="icon" disabled={!canUndo} onclick={undo} title={$t.editor.undo} aria-label={$t.editor.undo}><Undo2 size={16} /></button>
     <button class="icon" disabled={!canRedo} onclick={redo} title={$t.editor.redo} aria-label={$t.editor.redo}><Redo2 size={16} /></button>
     <button class="icon" disabled={!loaded} onclick={fit} title={$t.editor.zoomFit} aria-label={$t.editor.zoomFit}><Maximize size={16} /></button>
@@ -2283,9 +2273,6 @@
     </label>
     <button class="primary" disabled={!loaded || busy} onclick={doExportImage} aria-label={$t.editor.exportImage}>
       <Download size={16} />{$t.editor.exportImage}
-    </button>
-    <button disabled={!loaded || busy} onclick={doSaveScene} aria-label={$t.editor.saveScene}>
-      <Save size={16} />{$t.editor.saveScene}
     </button>
   </div>
 
@@ -2575,9 +2562,11 @@
                     <input class="rename-input" bind:value={renameGroupValue}
                       onclick={(e) => e.stopPropagation()}
                       onkeydown={(e) => {
+                        e.stopPropagation();
+                        // IME 組字中的 Enter/Esc 是選字/取消組字，不是改名/取消改名
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") renameGroup(group.id, renameGroupValue);
                         if (e.key === "Escape") renamingGroupId = null;
-                        e.stopPropagation();
                       }}
                       onblur={() => renameGroup(group.id, renameGroupValue)} />
                   {:else}

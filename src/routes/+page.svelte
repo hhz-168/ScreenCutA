@@ -8,12 +8,13 @@
     type WindowInfo,
     type HistoryItem,
     type FfmpegStatus,
+    type FfmpegDownloadProgress,
     type CaptureResult,
   } from "$lib/api";
   import { listen } from "@tauri-apps/api/event";
   import { getVersion } from "@tauri-apps/api/app";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
-  import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+  import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
     enable as enableAutostart,
     disable as disableAutostart,
@@ -72,6 +73,20 @@
   let ffmpeg = $state<FfmpegStatus | null>(null);
   let windows = $state<WindowInfo[] | null>(null);
   let history = $state<HistoryItem[]>([]);
+  // 歷史 filter：全部/影片（含 GIF）/圖片（含專案檔）；session 內記住選擇
+  let historyFilter = $state<"all" | "videos" | "images">("all");
+  const historyFiltered = $derived(
+    historyFilter === "all"
+      ? history
+      : history.filter((i) =>
+          historyFilter === "videos"
+            ? i.kind === "video" || i.kind === "gif"
+            : i.kind === "image" || i.kind === "scene"),
+  );
+  const historyVideoCount = $derived(
+    history.filter((i) => i.kind === "video" || i.kind === "gif").length,
+  );
+  const historyImageCount = $derived(history.length - historyVideoCount);
   let version = $state("");
   let toast = $state<{ msg: string; error: boolean } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,7 +105,6 @@
   let trimDirty = $state(false);
   let pendingOpen = $state<{ kind: "editor" | "scene" | "trim"; path: string; message: string } | null>(null);
   const seenEvents = new Map<string, number>();
-  let savingSettings = $state(false);
   // 開機自動啟動：狀態以系統實際值為準（isEnabled），不存 settings，避免與系統啟動設定不一致
   let autostart = $state<boolean | null>(null);
   let autostartBusy = $state(false);
@@ -118,7 +132,7 @@
   const historyCols = $derived(
     Math.max(1, Math.floor((historyViewportW + HISTORY_GAP) / (HISTORY_CARD_W + HISTORY_GAP))),
   );
-  const historyTotalRows = $derived(Math.ceil(history.length / historyCols));
+  const historyTotalRows = $derived(Math.ceil(historyFiltered.length / historyCols));
   const historyWindow = $derived(
     virtualWindow({
       scrollTop: historyScrollTop,
@@ -130,7 +144,7 @@
   );
   // virtualWindow 的 endRow 為 exclusive。
   const historyVisibleItems = $derived(
-    history.slice(historyWindow.startRow * historyCols, historyWindow.endRow * historyCols),
+    historyFiltered.slice(historyWindow.startRow * historyCols, historyWindow.endRow * historyCols),
   );
   const historyBottomSpacer = $derived(
     Math.max(
@@ -478,6 +492,107 @@
     }
   }
 
+  // 一鍵下載 ffmpeg：設定頁紅字 link，進度條（下載/驗證/解壓/安裝）
+  let ffmpegDownloading = $state(false);
+  let ffmpegProgress = $state<FfmpegDownloadProgress | null>(null);
+  let ffmpegFieldEl = $state<HTMLLabelElement | undefined>(undefined);
+  let ffmpegHighlight = $state(false);
+  async function downloadFfmpeg() {
+    if (ffmpegDownloading) return;
+    ffmpegDownloading = true;
+    ffmpegProgress = { stage: "download", percent: 0, downloaded: 0, total: 0 };
+    const unlisten = await listen<FfmpegDownloadProgress>(
+      "ffmpeg-download-progress",
+      (e) => { ffmpegProgress = e.payload; },
+    ).catch(() => null);
+    try {
+      const path = await api.downloadFfmpeg();
+      if (settings) settings.ffmpegPath = path; // 自動填路徑（autosave 存檔）
+      await refreshFfmpeg();
+      showToast(fmt($t.settings.ffmpegDownloadDone, { path }));
+    } catch (e) {
+      showToast(fmt($t.settings.ffmpegDownloadFailed, { error: String(e) }), true);
+    } finally {
+      unlisten?.();
+      ffmpegDownloading = false;
+      ffmpegProgress = null;
+    }
+  }
+  function ffmpegStageLabel(stage: string): string {
+    switch (stage) {
+      case "verify": return $t.settings.ffmpegStageVerify;
+      case "extract": return $t.settings.ffmpegStageExtract;
+      case "install": case "done": return $t.settings.ffmpegStageInstall;
+      default: return $t.settings.ffmpegStageDownload;
+    }
+  }
+  /** 錄製前檢查：缺 ffmpeg 提示並導到設定頁 ffmpeg 欄位（捲動+高亮）。 */
+  async function ensureFfmpegForRecord(): Promise<boolean> {
+    await refreshFfmpeg();
+    if (ffmpeg?.found) return true;
+    showToast($t.home.ffmpegMissing, true);
+    view = "settings";
+    await tick();
+    ffmpegFieldEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+    ffmpegHighlight = true;
+    setTimeout(() => (ffmpegHighlight = false), 2600);
+    return false;
+  }
+
+  // 版本檢查（參考 FileMgrA）：全部前端、不用 updater plugin、不自動下載。
+  // 版號單一來源 tauri.conf（getVersion）；GitHub 尚未開源時查無 release
+  // 優雅顯示檢查失敗，不假裝有新版。
+  const RELEASES_URL = "https://github.com/hhz-168/ScreenCutA/releases";
+  const LATEST_RELEASE_API =
+    "https://api.github.com/repos/hhz-168/ScreenCutA/releases/latest";
+  type UpdateStatus =
+    | { kind: "idle" }
+    | { kind: "checking" }
+    | { kind: "upToDate" }
+    | { kind: "available"; version: string; url: string }
+    | { kind: "error" };
+  let updateStatus = $state<UpdateStatus>({ kind: "idle" });
+  function compareVersions(a: string, b: string): number {
+    const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+  function openExternal(url: string) {
+    void openUrl(url).catch(() => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    });
+  }
+  async function checkForUpdate() {
+    updateStatus = { kind: "checking" };
+    try {
+      const res = await fetch(LATEST_RELEASE_API, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!res.ok) {
+        updateStatus = { kind: "error" };
+        return;
+      }
+      const data = (await res.json()) as { tag_name?: string; html_url?: string };
+      const tag = data.tag_name?.trim();
+      if (!tag) {
+        updateStatus = { kind: "error" };
+        return;
+      }
+      if (compareVersions(tag, version) > 0) {
+        updateStatus = { kind: "available", version: tag, url: data.html_url || RELEASES_URL };
+      } else {
+        updateStatus = { kind: "upToDate" };
+      }
+    } catch {
+      updateStatus = { kind: "error" };
+    }
+  }
+
   onMount(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (view !== "home" && view !== "history") return;
@@ -619,6 +734,7 @@
   }
 
   async function doRecordFullscreen() {
+    if (!(await ensureFfmpegForRecord())) return;
     busy = true;
     try {
       // 進待命浮動控制條（主視窗由後端隱藏），按開始倒數後錄製
@@ -631,6 +747,7 @@
   }
 
   async function doRecordRegion() {
+    if (!(await ensureFfmpegForRecord())) return;
     busy = true;
     try {
       await api.startRegionSelect("record", 0);
@@ -717,27 +834,49 @@ function fmtElapsed(s: number): string {
     }
   }
 
-  async function saveSettings() {
-    if (!settings || savingSettings) return;
-    savingSettings = true;
-    const seq = ++settingsSaveSeq;
+  // 設定自動儲存：所有欄位（目錄/熱鍵/音訊/倒數/放大鏡/語言/ffmpeg 等）
+  // 變更 debounce 1s 自動存，無儲存按鈕；主題/版面/工具預設/自動啟動本就即時存。
+  // 語言與主題變更即時套用，不等存檔回應；存檔失敗 toast 明示（同內容不重複跳）。
+  let settingsAutosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastAutosaveErrorSnapshot = "";
+  $effect(() => {
+    if (!settings || !lastSavedSettings) return;
     const snapshot = JSON.stringify(settings);
+    if (settings.language) {
+      locale.set(settings.language);
+      document.documentElement.lang = settings.language;
+    }
+    applyThemeToDocument(sanitizeTheme(settings.theme));
+    if (snapshot === JSON.stringify(lastSavedSettings)) return;
+    if (settingsAutosaveTimer) clearTimeout(settingsAutosaveTimer);
+    settingsAutosaveTimer = setTimeout(() => {
+      settingsAutosaveTimer = null;
+      void autosaveSettings(snapshot);
+    }, 1000);
+  });
+  async function autosaveSettings(snapshot: string) {
+    const seq = ++settingsSaveSeq;
+    const prev = lastSavedSettings;
     try {
       // save_settings 失敗回 Err（例如快捷鍵衝突），必須顯示給使用者
       const saved = await api.saveSettings(JSON.parse(snapshot) as Settings);
       if (seq !== settingsSaveSeq) return; // 已有更新的儲存，舊回應丟棄
-      if (JSON.stringify(settings) !== snapshot) {
-        // 儲存期間使用者又改了設定：不以舊回應覆蓋新編輯，提示再存一次
-        showToast($t.settings.changedDuringSave, true);
-        return;
+      lastSavedSettings = { ...saved, theme: sanitizeTheme(saved.theme) };
+      lastAutosaveErrorSnapshot = "";
+      // 目錄/ffmpeg 路徑變更後刷新相依狀態（不覆蓋使用者正在編輯的欄位）
+      if (prev && (prev.ffmpegPath !== saved.ffmpegPath
+        || prev.screenshotDir !== saved.screenshotDir
+        || prev.videoDir !== saved.videoDir)) {
+        await refreshFfmpeg();
+        void refreshHistory();
+        void loadTabs();
       }
-      applySettings(saved);
-      await refreshFfmpeg();
-      showToast($t.settings.saved);
+      // 存檔期間又有新變更：effect 會再排一次自動存，不需使用者動作
     } catch (e) {
-      showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
-    } finally {
-      if (seq === settingsSaveSeq) savingSettings = false;
+      if (seq === settingsSaveSeq && snapshot !== lastAutosaveErrorSnapshot) {
+        lastAutosaveErrorSnapshot = snapshot;
+        showToast(fmt($t.settings.saveFailed, { error: String(e) }), true);
+      }
     }
   }
 
@@ -1016,6 +1155,7 @@ function fmtElapsed(s: number): string {
         <div class="banner warn" style="margin-bottom:14px">
           <CircleAlert size={18} />
           <span>{$t.home.ffmpegMissing}</span>
+          <button class="small" onclick={() => void ensureFfmpegForRecord()}>{$t.home.ffmpegGoSettings}</button>
         </div>
       {/if}
       <div class="action-grid">
@@ -1097,7 +1237,6 @@ function fmtElapsed(s: number): string {
               active={view === "editor"}
               onToast={showToast}
               onOpenImage={(path) => openInEditor(path)}
-              onOpenScene={(path) => openSceneInEditor(path)}
               onDirtyChange={(d) => (editorDirty = d)}
             />
           {/key}
@@ -1115,7 +1254,6 @@ function fmtElapsed(s: number): string {
               active={view === "editor" && path === activeTabPath}
               onToast={showToast}
               onOpenImage={(p) => openInEditor(p)}
-              onOpenScene={(p) => openSceneInEditor(p)}
               onDirtyChange={() => {}}
             />
           </div>
@@ -1131,7 +1269,6 @@ function fmtElapsed(s: number): string {
             active={view === "editor"}
             onToast={showToast}
             onOpenImage={(p) => openInEditor(p)}
-            onOpenScene={(p) => openSceneInEditor(p)}
             onDirtyChange={() => {}}
           />
         </div>
@@ -1170,7 +1307,20 @@ function fmtElapsed(s: number): string {
       </div>
 
       <div class="page-head" style="margin-top:18px">
-        <h2 style="margin:0">{$t.history.allItems} ({history.length})</h2>
+        <div class="mode-seg" role="group" aria-label={$t.history.allItems}>
+          <button class={historyFilter === "all" ? "mode-on" : ""} aria-pressed={historyFilter === "all"}
+            onclick={() => { historyFilter = "all"; historyScrollTop = 0; historyScrollEl?.scrollTo({ top: 0 }); }}>
+            {$t.history.filterAll} ({history.length})
+          </button>
+          <button class={historyFilter === "videos" ? "mode-on" : ""} aria-pressed={historyFilter === "videos"}
+            onclick={() => { historyFilter = "videos"; historyScrollTop = 0; historyScrollEl?.scrollTo({ top: 0 }); }}>
+            {$t.history.filterVideos} ({historyVideoCount})
+          </button>
+          <button class={historyFilter === "images" ? "mode-on" : ""} aria-pressed={historyFilter === "images"}
+            onclick={() => { historyFilter = "images"; historyScrollTop = 0; historyScrollEl?.scrollTo({ top: 0 }); }}>
+            {$t.history.filterImages} ({historyImageCount})
+          </button>
+        </div>
         <span class="spacer"></span>
         <button class="primary" onclick={() => { view = "editor"; if (tabs.length) selectTab(activeTabPath ?? tabs[0].path); }}>
           <Images size={15} />{$t.history.openTabs}
@@ -1178,6 +1328,8 @@ function fmtElapsed(s: number): string {
       </div>
       {#if history.length === 0}
         <div class="empty card"><p class="muted">{$t.history.empty}</p></div>
+      {:else if historyFiltered.length === 0}
+        <div class="empty card"><p class="muted">{$t.history.filterEmpty}</p></div>
       {:else}
         <div
           class="history-scroll"
@@ -1376,7 +1528,7 @@ function fmtElapsed(s: number): string {
             {/each}
           </div>
         </div>
-        <label class="field">
+        <label class={["field", ffmpegHighlight && "ffmpeg-highlight"]} bind:this={ffmpegFieldEl}>
           <span>{$t.settings.ffmpegPath}</span>
           <input bind:value={settings.ffmpegPath} placeholder="ffmpeg" />
         </label>
@@ -1385,12 +1537,45 @@ function fmtElapsed(s: number): string {
             ffmpeg: {ffmpeg.found ? `${ffmpeg.path} (${ffmpeg.version ?? ""})` : "✕"}
           </p>
         {/if}
-        <div>
-          <button class="primary" disabled={savingSettings} onclick={saveSettings} aria-label={$t.settings.save}>{$t.settings.save}</button>
-        </div>
+        {#if ffmpeg && !ffmpeg.found && !ffmpegDownloading}
+          <p style="margin:0">
+            <button type="button" class="ffmpeg-download-link" onclick={() => void downloadFfmpeg()}
+              aria-label={$t.settings.ffmpegDownload}>{$t.settings.ffmpegDownload}</button>
+            <span class="muted small"> {$t.settings.ffmpegDownloadHint}</span>
+          </p>
+        {/if}
+        {#if ffmpegDownloading && ffmpegProgress}
+          <div class="ffmpeg-progress" role="status" aria-label={$t.settings.ffmpegDownload}>
+            <span class="small">{ffmpegStageLabel(ffmpegProgress.stage)} {ffmpegProgress.percent}%</span>
+            <progress value={ffmpegProgress.percent} max="100"></progress>
+          </div>
+        {/if}
+        <p class="muted small" style="margin:0">{$t.settings.autosaveHint}</p>
       </div>
       <div class="card" style="margin-top:16px">
-        <p style="margin:0 0 6px"><img class="about-logo" src={logoUrl} alt="" /><strong>ScreenCutA</strong> · {$t.settings.version} {version}</p>
+        <p style="margin:0 0 6px"><img class="about-logo" src={logoUrl} alt="" /><strong>ScreenCutA</strong> · {$t.settings.version} {version}
+          <button type="button" class="small" disabled={updateStatus.kind === "checking"}
+            onclick={() => void checkForUpdate()} aria-label={$t.settings.checkUpdate}>
+            {updateStatus.kind === "checking" ? $t.settings.checkingUpdate : $t.settings.checkUpdate}
+          </button>
+        </p>
+        {#if updateStatus.kind === "upToDate"}
+          <p class="muted small" style="margin:0 0 6px" role="status">{$t.settings.upToDate}</p>
+        {:else if updateStatus.kind === "available"}
+          <p class="small" style="margin:0 0 6px" role="status">
+            {fmt($t.settings.updateAvailable, { version: updateStatus.version })}
+            <button type="button" class="ffmpeg-download-link" onclick={() => openExternal(updateStatus.kind === "available" ? updateStatus.url : RELEASES_URL)}>
+              {$t.settings.openReleases} ↗
+            </button>
+          </p>
+        {:else if updateStatus.kind === "error"}
+          <p class="muted small" style="margin:0 0 6px" role="status">
+            {$t.settings.checkUpdateFailed}
+            <button type="button" class="ffmpeg-download-link" onclick={() => openExternal(RELEASES_URL)}>
+              {$t.settings.openReleases} ↗
+            </button>
+          </p>
+        {/if}
         <p class="muted small" style="margin:0;line-height:1.6">{$t.settings.about}</p>
       </div>
     {/if}
@@ -1610,6 +1795,26 @@ function fmtElapsed(s: number): string {
   .page-head { display: flex; align-items: center; gap: 10px; }
   .page-head h1 { margin: 0; }
   .empty { text-align: center; padding: 48px 24px; margin-top: 16px; }
+  /* 歷史 filter segmented：選中實心 accent 白字，未選描邊 */
+  .mode-seg {
+    display: flex; gap: 0; border: 2px solid var(--accent);
+    border-radius: var(--radius); overflow: hidden;
+  }
+  .mode-seg button {
+    border: none; border-radius: 0; padding: 7px 16px;
+    font-size: 14px; font-weight: 600; background: var(--surface, transparent);
+  }
+  .mode-seg button + button { border-left: 2px solid var(--accent); }
+  .mode-seg button.mode-on {
+    background: var(--accent); color: #fff; font-weight: 800; box-shadow: none;
+  }
+  .ffmpeg-download-link {
+    background: none; border: none; padding: 0; cursor: pointer;
+    color: #dc2626; font-weight: 700; text-decoration: underline; font-size: 14px;
+  }
+  .ffmpeg-progress { display: flex; align-items: center; gap: 10px; }
+  .ffmpeg-progress progress { flex: 1; height: 14px; }
+  .ffmpeg-highlight { outline: 2px solid #dc2626; outline-offset: 4px; border-radius: var(--radius); }
   .history-scroll {
     margin-top: 14px;
     height: calc(100dvh - 250px);

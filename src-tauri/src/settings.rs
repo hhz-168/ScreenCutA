@@ -101,7 +101,7 @@ fn default_true() -> bool {
 }
 
 fn default_after_record() -> String {
-    "preview".into()
+    "trim".into() // 預設：錄製完成直接進剪輯
 }
 
 /// after_record 未知值回 preview。
@@ -140,7 +140,7 @@ impl Default for Settings {
         Self {
             screenshot_dir: String::new(),
             video_dir: String::new(),
-            after_capture: "editor".into(),
+            after_capture: "both".into(), // 預設：複製並開啟編輯器
             hotkey_region: "Ctrl+Shift+A".into(),
             hotkey_fullscreen: "Ctrl+Shift+F".into(),
             hotkey_record: "Ctrl+Shift+R".into(),
