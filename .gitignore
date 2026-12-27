@@ -84,3 +84,5 @@ credentials*.json
 !docs/**/*.screencut.json
 recordings/
 screenshots/
+!docs/screenshots/
+!docs/screenshots/*.png

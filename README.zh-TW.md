@@ -4,7 +4,15 @@
 
 開源的螢幕截取、標註與錄製工具，支援 **Windows / macOS / Linux**，以 **Tauri 2 + Rust + Svelte 5** 開發。
 
-<!-- TODO: 截圖 -->
+## 畫面截圖
+
+![標註編輯](docs/screenshots/editor-zh-TW.png)
+
+| ![截圖 / 錄製主畫面](docs/screenshots/home-zh-TW.png) | ![影片剪輯](docs/screenshots/trim-zh-TW.png) |
+| --- | --- |
+| 截圖 / 錄製主畫面 | 影片剪輯（標註軌） |
+| ![歷史紀錄](docs/screenshots/history-zh-TW.png) | ![設定](docs/screenshots/settings-zh-TW.png) |
+| 歷史紀錄 | 設定 |
 
 ## 功能
 

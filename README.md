@@ -4,7 +4,15 @@
 
 Open-source screenshot, annotation and screen-recording tool for **Windows, macOS and Linux**, built with **Tauri 2 + Rust + Svelte 5**.
 
-<!-- TODO: screenshots -->
+## Screenshots
+
+![Annotation editor](docs/screenshots/editor-en.png)
+
+| ![Capture / Record home](docs/screenshots/home-en.png) | ![Video trimming](docs/screenshots/trim-en.png) |
+| --- | --- |
+| Capture / Record | Video trimming with annotation track |
+| ![History](docs/screenshots/history-en.png) | ![Settings](docs/screenshots/settings-en.png) |
+| History | Settings |
 
 ## Features
 
