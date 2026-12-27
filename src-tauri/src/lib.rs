@@ -4,7 +4,6 @@ mod ocr;
 mod ffmpeg;
 mod record;
 mod settings;
-mod textdet;
 mod track;
 mod transparency;
 mod util;
