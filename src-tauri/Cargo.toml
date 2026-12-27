@@ -49,7 +49,7 @@ strip = true
 # OCR（Windows）：OneOCR 動態載入 + Windows.Media.Ocr 備援
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
   "Media_Ocr",
   "Globalization",
   "Graphics_Imaging",
