@@ -1696,11 +1696,11 @@ function fmtElapsed(s: number): string {
   .panel-resizer:hover { background: var(--accent-soft); }
   /* 主選單 overflow:hidden 會裁掉伸出欄外的半邊把手，改完整落在欄內 */
   .sidebar .panel-resizer { right: 0; }
-  .content { flex: 1; overflow-y: auto; padding: 26px 30px; min-width: 0; }
-  .keepalive { height: calc(100vh - 52px); min-height: 0; }
+  .content { flex: 1; overflow-y: auto; padding: 14px 14px; min-width: 0; }
+  .keepalive { height: calc(100vh - 28px); min-height: 0; }
   .keepalive.trim-keepalive { height: auto; }
   .keepalive.hidden { display: none; }
-  .editor-keepalive { display: flex; flex-direction: row; gap: 10px; }
+  .editor-keepalive { display: flex; flex-direction: row; gap: 8px; }
   .editor-keepalive.hidden { display: none; }
   /* 左側直列歷史縮圖（Ken 要求）：可折疊、可拖拉寬度、只顯示圖片、檔名 tooltip */
   .tab-strip {
