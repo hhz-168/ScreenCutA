@@ -130,6 +130,8 @@ export interface ElbowAnnotation extends BaseAnnotation {
   x1: number; y1: number; x2: number; y2: number;
   midRatio: number;
   arrowHead: boolean;
+  /** 末段方向：h=水平末段（箭頭左右，預設/舊檔）、v=垂直末段（箭頭上下）。 */
+  axis?: "h" | "v";
 }
 /**
  * 圖片物件（第一張截圖與貼上圖片同等地位）；tornSides = 手撕邊四邊開關（clip + 陰影），
@@ -1296,9 +1298,18 @@ export function curvePath(points: readonly Point[]): string {
 
 /** elbow 四點路徑：start → (midX, y1) → (midX, y2) → end（相鄰段必為水平/垂直）。 */
 export function elbowPoints(
-  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio">,
+  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio" | "axis">,
 ): Point[] {
   const ratio = clampNumber(a.midRatio, 0.05, 0.95, 0.5);
+  if (a.axis === "v") {
+    const midY = a.y1 + (a.y2 - a.y1) * ratio;
+    return [
+      { x: a.x1, y: a.y1 },
+      { x: a.x1, y: midY },
+      { x: a.x2, y: midY },
+      { x: a.x2, y: a.y2 },
+    ];
+  }
   const midX = a.x1 + (a.x2 - a.x1) * ratio;
   return [
     { x: a.x1, y: a.y1 },
@@ -1308,9 +1319,37 @@ export function elbowPoints(
   ];
 }
 
+/** 依滑鼠 offset 判斷 elbow 末段方向：垂直位移較大 → v（箭頭上下），否則 h（左右）。 */
+export function elbowAxisForOffset(dx: number, dy: number): "h" | "v" {
+  return Math.abs(dy) > Math.abs(dx) ? "v" : "h";
+}
+
+function distToSeg(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq === 0 ? 0 : Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+}
+
+/**
+ * 點是否落在線類元件（arrow/elbow/curve/pen）本體附近。
+ * 選取後邊控制點常壓在箭身命中區上，拖本體應移動而非縮放（判定用）。
+ */
+export function nearAnnotationPath(a: Annotation, point: Point, tol: number): boolean {
+  let pts: Point[] = [];
+  if (a.kind === "arrow") pts = [{ x: a.x1, y: a.y1 }, { x: a.x2, y: a.y2 }];
+  else if (a.kind === "elbow") pts = elbowPoints(a);
+  else if (a.kind === "curve" || a.kind === "pen") pts = a.points;
+  else return false;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    if (distToSeg(point, pts[i], pts[i + 1]) <= tol) return true;
+  }
+  return pts.length === 1 && Math.hypot(point.x - pts[0].x, point.y - pts[0].y) <= tol;
+}
+
 /** elbow 的 SVG path d（polyline 形式）。 */
 export function elbowPath(
-  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio">,
+  a: Pick<ElbowAnnotation, "x1" | "y1" | "x2" | "y2" | "midRatio" | "axis">,
 ): string {
   return elbowPoints(a)
     .map((p, i) => `${i === 0 ? "M" : "L"}${num(p.x)} ${num(p.y)}`)
@@ -1418,7 +1457,8 @@ function sanitizeAnnotation(raw: unknown, pointBudget: { left: number }): Annota
       return { ...base, kind: "elbow", x1: finite(r.x1), y1: finite(r.y1),
         x2: finite(r.x2), y2: finite(r.y2),
         midRatio: clampNumber(r.midRatio, 0.05, 0.95, 0.5),
-        arrowHead: r.arrowHead === true };
+        arrowHead: r.arrowHead === true,
+        axis: r.axis === "v" ? "v" : "h" };
     case "image": {
       // fileRef 物件（sidecar 的截圖本身）允許空 dataUrl，載入時由 Editor 填回；
       // 其他圖片沒有合法 dataUrl 就沒有內容，整筆拒絕（不像 mosaic 留灰框）

@@ -5,7 +5,7 @@ import {
   nextStepValue, mosaicGrid, History, serializeProject, parseProject, buildExportSvg,
   moveLayerOrder, reorderAnnotations, visibleAnnotations, annotationSummary,
   tornPaperPath, wrapTextLines, serializeSidecar, parseSidecar,
-  curvePath, elbowPoints, elbowPath, lineArrowHead, arrowHeadPoints,
+  curvePath, elbowPoints, elbowPath, elbowAxisForOffset, nearAnnotationPath, lineArrowHead, arrowHeadPoints,
   DEFAULT_TOOL_DEFAULTS, sanitizeToolDefaults,
   visualBoundsOf, unionBounds, contentBounds, exportBounds, exportSizeOk,
   fitCamera, zoomCameraAt, buildCompositeSvg,
@@ -1059,4 +1059,20 @@ test("offsetOcrLines: bbox 平移到文件座標", async () => {
   assert.deepEqual(out.map((l) => [l.x, l.y]), [[-40, 320], [-40, 360]]);
   assert.equal(out[0].text, "第一行");
   assert.equal(lines[0].x, 10); // 原陣列不變
+});
+
+test("elbow axis v: 垂直末段箭頭上下＋offset 判斷＋舊檔預設 h", () => {
+  const pts = elbowPoints({ x1: 0, y1: 0, x2: 100, y2: 200, midRatio: 0.5, axis: "v" });
+  assert.deepEqual(pts, [{x:0,y:0},{x:0,y:100},{x:100,y:100},{x:100,y:200}]);
+  assert.equal(elbowAxisForOffset(30, 120), "v");
+  assert.equal(elbowAxisForOffset(-120, 30), "h");
+  assert.equal(elbowAxisForOffset(0, -50), "v");
+});
+test("nearAnnotationPath: 箭身命中判定（拖本體移動非縮放）", () => {
+  const arrow = { kind: "arrow", x1: 0, y1: 0, x2: 200, y2: 0, strokeWidth: 3 };
+  assert.equal(nearAnnotationPath(arrow, { x: 100, y: 4 }, 7), true);
+  assert.equal(nearAnnotationPath(arrow, { x: 100, y: 30 }, 7), false);
+  const elbow = { kind: "elbow", x1: 0, y1: 0, x2: 100, y2: 200, midRatio: 0.5, axis: "v", strokeWidth: 3 };
+  assert.equal(nearAnnotationPath(elbow, { x: 100, y: 180 }, 7), true);
+  assert.equal(nearAnnotationPath({ kind: "rect" }, { x: 0, y: 0 }, 7), false);
 });

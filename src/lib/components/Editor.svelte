@@ -10,7 +10,7 @@
     newId, nextStepValue, parseProject, parseSidecar, resizeAnnotation, resizeBounds,
     serializeProject, serializeSidecar, simplifyPoints, tornPaperPath, translateAnnotation,
     arrowHeadPoints, annotationSummary, reorderAnnotations, wrapTextLines,
-    curvePath, elbowPath, elbowPoints, lineArrowHead, zoomCameraAt,
+    curvePath, elbowPath, elbowPoints, elbowAxisForOffset, nearAnnotationPath, lineArrowHead, zoomCameraAt,
     documentPoint, cutSelectionBounds, isCutSelectionTooSmall, buildCutSvg,
     scrollAxisGeometry, clampScrollPos, wheelDeltaPx, type ScrollAxis,
     groupLabelPosition, resolveExportImagePath, offsetOcrLines, type OcrLineResult,
@@ -908,7 +908,7 @@
       case "arrow": return { ...base, kind: "arrow", x1: at.x, y1: at.y, x2: at.x, y2: at.y };
       case "pen": return { ...base, kind: "pen", points: [at] };
       case "curve": return { ...base, kind: "curve", points: [at], arrowHead: def.arrowHead };
-      case "elbow": return { ...base, kind: "elbow", x1: at.x, y1: at.y, x2: at.x, y2: at.y, midRatio: 0.5, arrowHead: def.arrowHead };
+      case "elbow": return { ...base, kind: "elbow", x1: at.x, y1: at.y, x2: at.x, y2: at.y, midRatio: 0.5, arrowHead: def.arrowHead, axis: "h" };
       case "mosaic": return { ...base, kind: "mosaic", x: at.x, y: at.y, width: 1, height: 1, blockSize: def.blockSize, dataUrl: "" };
       case "text": {
         const draft: TextAnnotation = {
@@ -971,7 +971,14 @@
     const target = e.target as Element;
     const handleEl = target.closest?.("[data-handle]") as HTMLElement | null;
     const point = clampPoint(toImagePoint(e));
-    if (handleEl && selectedBounds && selectionMovable().length) {
+    // 線類元件選取後邊控制點壓在箭身命中區上：拖本體移動，不要誤判縮放
+    // （第一次拖曳是繪製、之後拖本體變縮放的根因）；角控制點仍縮放。
+    const soleSelected = selectedList.length === 1 ? selectedList[0] : null;
+    const bodyDrag = tool === "select" && handleEl && soleSelected
+      && !["nw", "ne", "se", "sw"].includes(handleEl.dataset.handle ?? "")
+      && nearAnnotationPath(soleSelected, point, Math.max(7, soleSelected.strokeWidth * 1.5) / scale)
+      ? soleSelected : null;
+    if (handleEl && !bodyDrag && selectedBounds && selectionMovable().length) {
       const targets = selectionMovable();
       drag = {
         type: "resize", ids: targets.map((a) => a.id),
@@ -991,7 +998,7 @@
           : null;
         return;
       }
-      const hit = hitAnnotation(e);
+      const hit = hitAnnotation(e) ?? bodyDrag;
       // elbow 中段拖曳調整 midRatio
       const elbowTarget =
         (selected?.kind === "elbow" && !lockedOf(selected) && nearElbowMid(selected, point) ? selected : null)
@@ -1082,8 +1089,12 @@
       if (current.kind === "rect" || current.kind === "ellipse" || current.kind === "mosaic") {
         next = { ...current, x: Math.min(s.x, point.x), y: Math.min(s.y, point.y),
           width: Math.max(1, Math.abs(point.x - s.x)), height: Math.max(1, Math.abs(point.y - s.y)) };
-      } else if (current.kind === "arrow" || current.kind === "elbow") {
+      } else if (current.kind === "arrow") {
         next = { ...current, x2: point.x, y2: point.y };
+      } else if (current.kind === "elbow") {
+        // 滑鼠 offset 決定末段方向：垂直位移大 → 箭頭上下，水平大 → 左右
+        next = { ...current, x2: point.x, y2: point.y,
+          axis: elbowAxisForOffset(point.x - s.x, point.y - s.y) };
       } else if (current.kind === "pen" || current.kind === "curve") {
         const last = current.points[current.points.length - 1];
         if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 1.5) {
