@@ -235,6 +235,15 @@ pub const THEME_IDS: [&str; 12] = [
     "sakura", "ocean", "lavender", "amoled", "sunset",
 ];
 
+/// 介面語言正規化：只接受 zh-TW / en，未知值（手改設定檔/舊版）回 zh-TW，
+/// 不讓前端字典查到 undefined。前端 normalizeLocale 為第二道防線。
+pub fn normalize_language(language: &str) -> &'static str {
+    match language {
+        "en" => "en",
+        _ => "zh-TW",
+    }
+}
+
 /// 未知主題值（舊版/手改設定檔）回 system，不讓 UI 套到不存在的主題。
 pub fn normalize_theme(theme: &str) -> &str {
     if THEME_IDS.contains(&theme) {
@@ -271,7 +280,10 @@ pub fn load_from_path(path: &Path) -> (Settings, Option<String>) {
         return (Settings::default(), None);
     };
     match serde_json::from_str::<Settings>(&content) {
-        Ok(settings) => (settings, None),
+        Ok(mut settings) => {
+            settings.language = normalize_language(&settings.language).into();
+            (settings, None)
+        }
         Err(e) => {
             let bak = backup_corrupt(path);
             let warning = match bak {
@@ -321,6 +333,7 @@ pub fn load(app: &AppHandle) -> Settings {
     if settings.record_fps == 0 || settings.record_fps > 60 {
         settings.record_fps = 24;
     }
+    settings.language = normalize_language(&settings.language).into();
     settings.theme = normalize_theme(&settings.theme).into();
     settings.record_audio = crate::audio::normalize_audio_mode(&settings.record_audio).into();
     settings.after_record = normalize_after_record(&settings.after_record).into();
@@ -434,6 +447,26 @@ mod tests {
         assert_eq!(normalize_theme("system"), "system");
         assert_eq!(normalize_theme("bogus"), "system");
         assert_eq!(normalize_theme(""), "system");
+    }
+
+    #[test]
+    fn language_normalize_known_and_unknown() {
+        assert_eq!(normalize_language("en"), "en");
+        assert_eq!(normalize_language("zh-TW"), "zh-TW");
+        assert_eq!(normalize_language("ja"), "zh-TW");
+        assert_eq!(normalize_language("EN"), "zh-TW");
+        assert_eq!(normalize_language(""), "zh-TW");
+        // 手改設定檔的未知語言載入時正規化，不原樣傳給前端
+        let dir = temp_dir("language");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"language":"fr"}"#).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.language, "zh-TW");
+        std::fs::write(&path, r#"{"language":"en"}"#).unwrap();
+        let (loaded, _) = load_from_path(&path);
+        assert_eq!(loaded.language, "en");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

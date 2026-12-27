@@ -338,9 +338,19 @@ pub fn start_recording(
         };
         options = options.region(xcap_region);
     }
+    // xcap 的 options 版（區域/fps/游標）只有 Windows/macOS；Linux 用 plain
+    // 版供整螢幕幀，區域由下游裁切邏輯處理（first_frame 尺寸判定）。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let (recorder, frames) = monitor
         .video_recorder_with_options(options)
         .map_err(|e| format!("無法建立錄製器：{e}"))?;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (recorder, frames) = {
+        let _ = options;
+        monitor
+            .video_recorder()
+            .map_err(|e| format!("無法建立錄製器：{e}"))?
+    };
 
     let output_path = capture::output_path(video_dir, "recording", "mp4")?;
 
@@ -402,7 +412,7 @@ pub fn start_recording(
         &video_path.to_string_lossy(),
     );
     let mut child: Child = match util::hidden_command(&ffmpeg_path)
-        .args(&args)
+        .args(util::with_ffmpeg_input_whitelists(&args))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -622,7 +632,7 @@ pub fn start_recording(
                             &output_path_thread.to_string_lossy(),
                         );
                         let mux_status = util::hidden_command(&ffmpeg_path_thread)
-                            .args(&mux)
+                            .args(util::with_ffmpeg_input_whitelists(&mux))
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .status();

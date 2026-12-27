@@ -14,7 +14,7 @@ mod macos_vision;
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, WebviewWindow};
 
 /// 單行辨識結果。bbox 為輸入圖像素座標（左上原點）。
 #[derive(Debug, Clone, Serialize)]
@@ -157,19 +157,29 @@ pub(crate) fn capability(_app: &AppHandle) -> OcrCapability {
 }
 
 #[tauri::command]
-pub async fn ocr_capability(app: AppHandle) -> OcrCapability {
+pub async fn ocr_capability(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<OcrCapability, String> {
+    // 與其他 command 一致：只允許主視窗呼叫（overlay/recbar 不需要 OCR）
+    crate::require_main(&window)?;
     // Windows 偵測要跑 Get-AppxPackage（子程序），放 blocking 執行緒不卡 UI。
-    tauri::async_runtime::spawn_blocking(move || capability(&app))
+    Ok(tauri::async_runtime::spawn_blocking(move || capability(&app))
         .await
         .unwrap_or(OcrCapability {
             supported: false,
             engine: None,
             message: Some("OCR 能力偵測失敗".to_string()),
-        })
+        }))
 }
 
 #[tauri::command]
-pub async fn ocr_recognize(app: AppHandle, base64_data: String) -> Result<OcrResult, String> {
+pub async fn ocr_recognize(
+    app: AppHandle,
+    window: WebviewWindow,
+    base64_data: String,
+) -> Result<OcrResult, String> {
+    crate::require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let img = decode_for_ocr(&base64_data)?;
         #[cfg(windows)]

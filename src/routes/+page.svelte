@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { t, locale, fmt } from "$lib/i18n";
+  import { t, locale, fmt, normalizeLocale } from "$lib/i18n";
   import {
     api,
     type Settings,
@@ -209,15 +209,17 @@
 
   function applySettings(s: Settings) {
     // 舊設定 theme 只有 system/light/dark，原樣對應；未知值淨化回 system
-    s = { ...s, theme: sanitizeTheme(s.theme) };
+    // language 未知值（手改設定/舊版）正規化回 zh-TW，不讓字典變 undefined
+    const lang = normalizeLocale(s.language);
+    s = { ...s, theme: sanitizeTheme(s.theme), language: lang };
     settings = s;
     lastSavedSettings = s;
     tabStripWidth = clampTabStripWidth(s.tabStripWidth ?? TAB_STRIP_DEFAULT_W);
     tabStripCollapsed = s.tabStripCollapsed ?? false;
     sidebarWidth = clampSidebarWidth(s.sidebarWidth ?? SIDEBAR_DEFAULT_W);
     sidebarCollapsed = s.sidebarCollapsed ?? false;
-    locale.set(s.language);
-    document.documentElement.lang = s.language;
+    locale.set(lang);
+    document.documentElement.lang = lang;
     applyThemeToDocument(s.theme);
   }
 
@@ -842,10 +844,9 @@ function fmtElapsed(s: number): string {
   $effect(() => {
     if (!settings || !lastSavedSettings) return;
     const snapshot = JSON.stringify(settings);
-    if (settings.language) {
-      locale.set(settings.language);
-      document.documentElement.lang = settings.language;
-    }
+    const lang = normalizeLocale(settings.language);
+    locale.set(lang);
+    document.documentElement.lang = lang;
     applyThemeToDocument(sanitizeTheme(settings.theme));
     if (snapshot === JSON.stringify(lastSavedSettings)) return;
     if (settingsAutosaveTimer) clearTimeout(settingsAutosaveTimer);

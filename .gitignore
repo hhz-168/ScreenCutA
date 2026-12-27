@@ -42,3 +42,45 @@ oneocr.dll
 oneocr.onemodel
 onnxruntime.dll
 oneocr_engine/
+
+# whisper.cpp 引擎/模型（首次使用下載到 app 資料目錄，絕不入庫）
+whisper/
+ggml-*.bin
+ggml-*.gguf
+whisper-cli
+whisper-cli.exe
+# YuNet 權重是專案資產（MIT，見 THIRD-PARTY-NOTICES），必須入庫
+!src-tauri/assets/yunet-weights.bin
+
+# 原生二進位/安裝包（build 產物與第三方 binary 不入庫）
+*.exe
+*.dll
+*.dylib
+*.so
+*.msi
+*.dmg
+*.AppImage
+*.deb
+
+# 憑證類（簽章/金鑰/帳號憑證，絕不入庫）
+id_rsa*
+id_ed25519*
+*.keystore
+*.jks
+*.mobileprovision
+credentials*.json
+*secret*
+.npmrc
+
+# 個人媒體/標註（錄製、截圖、sidecar 專案檔不入庫；docs 範例除外）
+*.mov
+*.mkv
+*.webm
+*.wav
+*.mp3
+*.screencut.json
+!docs/**/*.mp4
+!docs/**/*.gif
+!docs/**/*.screencut.json
+recordings/
+screenshots/

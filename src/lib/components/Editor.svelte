@@ -4,6 +4,7 @@
   import { isImeComposing } from "$lib/ime";
   import { api } from "$lib/api";
   import { captureFileName } from "$lib/util";
+  import { createSerialQueue, isOutsideScreenshotDirError } from "$lib/autosave";
   import {
     History, boundsOf, buildCompositeSvg, buildExportSvg, cloneAnnotations, contentBounds,
     estimateTextSize, exportSizeOk, fitCamera, mosaicGrid,
@@ -354,7 +355,12 @@
   let baselineSig = EMPTY_SIG;
   let sidecarSig = EMPTY_SIG;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let autosaveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveDisabled = false;
+  // autosave 序列化佇列：慢寫入不蓋新編輯（S1-4）；失敗 sig 供 toast 去重/重試一次
+  const autosaveQueue = createSerialQueue();
+  let autosaveFailedSig = "";
+  let autosaveRetriedSig = "";
   let dirty = false;
   let cancelled = false;
   let timers: ReturnType<typeof setTimeout>[] = [];
@@ -444,29 +450,63 @@
     if ((!imagePath && !scenePath) || !loaded || autosaveDisabled) return;
     if (sig === sidecarSig) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
-    autosaveTimer = setTimeout(() => { void saveSidecarNow(); }, 1000);
+    if (autosaveRetryTimer) { clearTimeout(autosaveRetryTimer); autosaveRetryTimer = null; }
+    autosaveTimer = setTimeout(() => {
+      autosaveTimer = null;
+      void saveSidecarNow();
+    }, 1000);
   }
-  async function saveSidecarNow() {
-    if ((!imagePath && !scenePath) || autosaveDisabled) return;
-    const sig = currentSig();
-    if (sig === sidecarSig) return;
-    try {
-      if (scenePath) {
-        // 專案分頁自動寫回原專案檔（無儲存按鈕也不丟編輯）
-        await api.writeSceneProject(scenePath, serializeProject({
-          annotations: cloneAnnotations(annotations), groups,
-        }));
-      } else {
-        await api.writeSidecar(imagePath!, serializeSidecar({
-          annotations: cloneAnnotations(annotations), groups,
-        }));
+  /**
+   * 自動存檔（序列化）：排隊依序寫，內容在實際執行當下才組，
+   * 排隊期間的新編輯不會被舊內容覆蓋；成功只認本次寫入的 sig，
+   * 寫入期間又有編輯則保留 dirty 並再排一次（S1-4）。
+   * 錯誤分類（S1-1）：只有截圖目錄外才停用並明示；其餘 toast、
+   * 保留 dirty、5 秒後自動重試一次，之後等下一次編輯再試。
+   */
+  function saveSidecarNow(): Promise<void> {
+    return autosaveQueue.run(async () => {
+      if ((!imagePath && !scenePath) || autosaveDisabled) return;
+      const sig = currentSig();
+      if (sig === sidecarSig) return;
+      try {
+        if (scenePath) {
+          // 專案分頁自動寫回原專案檔（無儲存按鈕也不丟編輯）
+          await api.writeSceneProject(scenePath, serializeProject({
+            annotations: cloneAnnotations(annotations), groups,
+          }));
+        } else {
+          await api.writeSidecar(imagePath!, serializeSidecar({
+            annotations: cloneAnnotations(annotations), groups,
+          }));
+        }
+        sidecarSig = sig;
+        autosaveFailedSig = "";
+        autosaveRetriedSig = "";
+        const nowSig = currentSig();
+        setDirty(nowSig !== sidecarSig);
+        if (nowSig !== sidecarSig) scheduleAutosave(nowSig);
+      } catch (e) {
+        setDirty(currentSig() !== sidecarSig);
+        if (isOutsideScreenshotDirError(e)) {
+          // 截圖目錄外的圖片（dialog 開啟）不自動存，之後不再嘗試（明示一次）
+          autosaveDisabled = true;
+          if (!cancelled) onToast($t.editor.autosaveOutsideDir, true);
+          return;
+        }
+        if (!cancelled && autosaveFailedSig !== sig) {
+          autosaveFailedSig = sig;
+          onToast(fmt($t.editor.autosaveFailed, { error: String(e) }), true);
+        }
+        if (!cancelled && autosaveRetriedSig !== sig) {
+          autosaveRetriedSig = sig;
+          if (autosaveRetryTimer) clearTimeout(autosaveRetryTimer);
+          autosaveRetryTimer = setTimeout(() => {
+            autosaveRetryTimer = null;
+            void saveSidecarNow();
+          }, 5000);
+        }
       }
-      sidecarSig = sig;
-      setDirty(currentSig() !== sidecarSig);
-    } catch {
-      // 截圖目錄外的圖片（dialog 開啟）不自動存，之後不再嘗試
-      autosaveDisabled = true;
-    }
+    });
   }
   function replaceAnnotation(next: Annotation) {
     annotations = annotations.map((a) => (a.id === next.id ? next : a));
@@ -586,16 +626,29 @@
           color: "#e11d48", strokeWidth: 4, opacity: 1, visible: true, locked: false,
         };
         annotations = [firstImage];
-        // MinorTool 作法：開啟分頁自動還原 sidecar 物件狀態（v1 自動遷移）
+        // MinorTool 作法：開啟分頁自動還原 sidecar 物件狀態（v1 自動遷移）。
+        // 區分三種情況（S1-2）：不存在（null）靜默開新；內容損壞明示警告、
+        // 開新標註，之後存檔時後端先把損壞檔備份為 .bak 才覆寫；
+        // 讀取本身失敗（權限/symlink/過大）明示並停用 autosave，避免覆寫未知檔案。
+        let sidecarText: string | null = null;
         try {
-          const sidecarText = await api.readSidecar(imagePath);
-          if (!cancelled && sidecarText) {
+          sidecarText = await api.readSidecar(imagePath);
+        } catch (e) {
+          if (!cancelled) {
+            autosaveDisabled = true;
+            onToast(fmt($t.editor.sidecarReadFailed, { error: String(e) }), true);
+          }
+        }
+        if (!cancelled && sidecarText) {
+          try {
             const sidecar = parseSidecar(sidecarText);
             annotations = sidecar.annotations.map((a) =>
               a.kind === "image" && a.fileRef ? { ...a, dataUrl } : a);
             groups = sidecar.groups;
+          } catch {
+            if (!cancelled) onToast($t.editor.sidecarCorrupt, true);
           }
-        } catch { /* sidecar 損壞不擋開啟圖片 */ }
+        }
       }
       if (cancelled) return;
       baselineSig = currentSig();
@@ -786,10 +839,10 @@
       emitDefaults();
     }
     for (const id of timers) clearTimeout(id);
-    if (autosaveTimer) {
-      clearTimeout(autosaveTimer);
-      void saveSidecarNow();
-    }
+    if (autosaveTimer) clearTimeout(autosaveTimer);
+    if (autosaveRetryTimer) clearTimeout(autosaveRetryTimer);
+    // 離開前 flush 未存編輯（排在 in-flight autosave 之後序列化執行）
+    if (loaded && dirty && (imagePath || scenePath)) void saveSidecarNow();
     setDirty(false);
   });
 

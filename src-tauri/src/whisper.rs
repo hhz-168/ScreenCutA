@@ -332,8 +332,9 @@ fn find_in_tree(root: &Path, file_name: &str) -> Option<PathBuf> {
 fn is_engine_file(name: &str) -> bool {
     name == exe_name("whisper-cli")
         || name == "LICENSE"
-        || name.to_lowercase().ends_with(".dll")
-        || (name.starts_with("lib") && name.contains(".so"))
+        || (cfg!(windows) && name.to_lowercase().ends_with(".dll"))
+        || (cfg!(target_os = "linux") && name.starts_with("lib") && name.contains(".so"))
+        || (cfg!(target_os = "macos") && name.starts_with("lib") && name.ends_with(".dylib"))
 }
 
 fn copy_engine_dir(src_dir: &Path, dest_dir: &Path) -> Result<(), String> {
@@ -886,8 +887,11 @@ mod tests {
     #[test]
     fn engine_file_filter() {
         assert!(is_engine_file(&exe_name("whisper-cli")));
+        #[cfg(windows)]
         assert!(is_engine_file("ggml.dll"));
+        #[cfg(target_os = "linux")]
         assert!(is_engine_file("libwhisper.so.1"));
+        #[cfg(target_os = "linux")]
         assert!(is_engine_file("libggml-cpu-haswell.so"));
         assert!(is_engine_file("LICENSE"));
         assert!(!is_engine_file("whisper-server.exe"));

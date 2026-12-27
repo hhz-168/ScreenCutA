@@ -242,6 +242,10 @@ pub fn validate_input_file(path: &str, allowed_exts: &[&str]) -> Result<PathBuf,
     }
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| format!("輸入檔案不存在：{path}"))?;
+    // symlink/掛載指向 UNC 網路路徑也拒（canonical 後檢查）
+    if util::is_unc_path(&canonical.to_string_lossy()) {
+        return Err("不接受 UNC 網路路徑".into());
+    }
     if !canonical.is_file() {
         return Err("輸入路徑不是檔案".into());
     }
@@ -283,7 +287,8 @@ pub fn run(ffmpeg: &PathBuf, args: &[String]) -> Result<(), String> {
     if !args.iter().any(|a| a == "-loglevel") {
         full.extend(["-loglevel".into(), "error".into()]);
     }
-    full.extend(args.iter().cloned());
+    // 每個檔案輸入加 protocol/format whitelist（擋協定/concat 參照）
+    full.extend(util::with_ffmpeg_input_whitelists(args));
     let output = util::hidden_command(ffmpeg)
         .args(&full)
         .stdin(Stdio::null())
@@ -343,6 +348,10 @@ pub fn probe(ffmpeg: &PathBuf, path: &str) -> Result<VideoInfo, String> {
         .args([
             "-v",
             "quiet",
+            "-protocol_whitelist",
+            util::FFMPEG_PROTOCOL_WHITELIST,
+            "-format_whitelist",
+            util::FFMPEG_FORMAT_WHITELIST,
             "-print_format",
             "json",
             "-show_format",
@@ -411,7 +420,7 @@ pub fn run_capture_stdout(
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut child = util::hidden_command(ffmpeg)
-        .args(args)
+        .args(util::with_ffmpeg_input_whitelists(args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -556,6 +565,7 @@ mod tests {
     #[test]
     fn looks_like_ffmpeg_names() {
         assert!(looks_like_ffmpeg(Path::new("/usr/bin/ffmpeg")));
+        #[cfg(windows)]
         assert!(looks_like_ffmpeg(Path::new("C:\\tools\\ffmpeg.exe")));
         assert!(looks_like_ffmpeg(Path::new("/opt/ffmpeg-7.1")));
         assert!(!looks_like_ffmpeg(Path::new("/tmp/evil.exe")));
@@ -589,6 +599,8 @@ mod tests {
     #[test]
     fn validate_input_and_output_guard() {
         assert!(validate_input_file("https://example.com/a.mp4", &["mp4"]).is_err());
+        assert!(validate_input_file(r"\\server\share\a.mp4", &["mp4"]).is_err());
+        assert!(validate_input_file("//server/share/a.mp4", &["mp4"]).is_err());
         assert!(validate_input_file("-i", &["mp4"]).is_err());
         let dir = std::env::temp_dir().join(format!("screencuta-test2-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

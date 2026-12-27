@@ -21,7 +21,7 @@
 到 GitHub Releases 下載對應平台的安裝包。
 
 - **Windows**（`.msi` / NSIS `.exe`）：目前 build **未簽章**，SmartScreen 可能跳「Windows 已保護您的電腦」。確認下載來源可信後，點 **其他資訊 → 仍要執行**。錄製/剪輯另需 ffmpeg（見下）。
-- **macOS**（universal `.dmg`，Apple Silicon + Intel，macOS 11+）：若 build 未簽章/未公證，Gatekeeper 可能拒絕開啟（顯示「已損毀」或「未識別的開發者」）。在 app 上按右鍵 → **打開**，或到系統設定 → 隱私權與安全性 → **仍要打開**。首次擷取需授權**螢幕錄製**權限（系統設定 → 隱私權與安全性 → 螢幕錄製），授權後重開 app。
+- **macOS**（universal `.dmg`，Apple Silicon + Intel，macOS 12.3+）：若 build 未簽章/未公證，Gatekeeper 可能拒絕開啟（顯示「已損毀」或「未識別的開發者」）。在 app 上按右鍵 → **打開**，或到系統設定 → 隱私權與安全性 → **仍要打開**。首次擷取需授權**螢幕錄製**權限（系統設定 → 隱私權與安全性 → 螢幕錄製），授權後重開 app。
 - **Linux**（`.deb` / `.AppImage`）：在 Ubuntu 22.04 上建置，需要 **glibc ≥ 2.35**（Ubuntu 22.04+、Debian 12+、Fedora 36+ 或同級）與 WebKitGTK 4.1。`.deb` 已宣告相依套件（含 ffmpeg）；AppImage 仍需系統的 WebKitGTK/GTK 函式庫，某些發行版還需 FUSE 2（`libfuse2`）才能執行。
 
 截圖與標註不需 ffmpeg；錄製與剪輯需要。
@@ -56,7 +56,7 @@
 
 ## 平台注意事項與限制
 
-- **macOS**：首次擷取需授權螢幕錄製權限（見上）；未授權時截圖會是空白/黑畫面。區域座標以 point 計，Retina scale 已處理，匯出 PNG 為完整 Retina 解析度。全域快捷鍵依 macOS 版本可能另需輔助使用/輸入監控權限。
+- **macOS**（12.3+）：首次擷取需授權螢幕錄製權限（見上）；未授權時截圖會是空白/黑畫面。區域座標以 point 計，Retina scale 已處理，匯出 PNG 為完整 Retina 解析度。全域快捷鍵依 macOS 版本可能另需輔助使用/輸入監控權限。錄製選麥克風音訊來源時另需麥克風權限（系統設定 → 隱私權與安全性 → 麥克風），首次使用會跳授權框。
 - **Windows**：擷取使用 DXGI；HDR 螢幕以 SDR 擷取。
 - **Linux / Wayland**：X11 是完整支援路徑。Wayland 下依 compositor 與 xcap/portal 支援程度而定：
   - *截圖/視窗擷取*：可能走 xdg-desktop-portal（會跳授權/選擇視窗），或在缺少所需協定的 compositor 上失敗。
@@ -78,11 +78,11 @@ pnpm tauri build      # 目前作業系統的 release 打包
 cd src-tauri; cargo test
 ```
 
-版號同步於 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；設定頁顯示的版號由 Tauri runtime 讀取，不寫死。CI（`.github/workflows/ci.yml`）在每次 push/PR 於 Windows/macOS/Linux 跑 type-check、前端 build、`cargo test --locked` 與不打包的 Tauri build。
+版號同步於 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 與 `src-tauri/Cargo.lock` 的 `screencuta` 條目；設定頁顯示的版號由 Tauri runtime 讀取，不寫死。CI（`.github/workflows/ci.yml`）在每次 push/PR 於 Windows/macOS/Linux 跑前端單元測試（`pnpm test`）、type-check、前端 build、`cargo test --locked` 與不打包的 Tauri build。
 
 ### 發版流程（維護者）
 
-1. 三處版號一起 bump、commit，打 `vX.Y.Z` tag（必須等於版號）並 push；或手動執行 Release workflow（`workflow_dispatch`，以目前版號為 tag 名）。
+1. 四處版號一起 bump、commit，打 `vX.Y.Z` tag（必須等於版號）並 push；或手動執行 Release workflow（`workflow_dispatch`，以目前版號為 tag 名）。
 2. Workflow 會驗證 tag/版號一致、三平台建置，並建立 **draft** release，此時尚未公開。Apple 簽章 secrets 只設一部分時 macOS job 會故意失敗（6 個全設或全不設；全不設 = 未簽章 dmg）。
 3. 等三平台 job 都完成，確認 draft 資產齊全（`.dmg`、`.msi`、NSIS `.exe`、`.deb`、`.AppImage`），能實測就先測，再到 GitHub 手動 **Publish release**。
 
@@ -92,3 +92,4 @@ cd src-tauri; cargo test
 MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Svelte、Lucide、Tauri、xcap）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 - v0.15.2：修復文字跟隨「OCR 執行緒異常」（搜尋區/裁切超界 panic 與引擎鎖毒化防護）。
+- v0.21.1：自動存檔強化（序列化寫入、錯誤 toast＋重試、損壞 sidecar/專案備份為 `.bak` 不靜默覆寫、改回未編輯會存回不讓舊專案復活）、錄製停止/開始競態修復、字幕燒錄分批多 pass（上限 1000 個標註）、ffmpeg protocol/format whitelist 與拒 UNC 路徑、macOS 麥克風權限（Info.plist＋entitlements）、language 正規化、CI 前端測試與 Dependabot。

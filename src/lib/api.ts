@@ -128,7 +128,7 @@ export interface RecordingStatus {
 }
 
 export interface RecordSessionInfo {
-  phase: "standby" | "recording" | "preview";
+  phase: "standby" | "starting" | "recording" | "preview";
   region: { x: number; y: number; width: number; height: number } | null;
   monitorWidth: number;
   monitorHeight: number;

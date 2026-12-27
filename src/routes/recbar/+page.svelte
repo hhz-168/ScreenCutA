@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-  import { t, locale, fmt } from "$lib/i18n";
+  import { t, locale, fmt, normalizeLocale } from "$lib/i18n";
   import {
     Circle, Square, Pause, Play, X, Mic, Volume2, VolumeX,
     ClipboardCopy, Scissors, Trash2, FolderInput, Check,
@@ -30,7 +30,7 @@
   function applySession(s: RecordSessionInfo | null) {
     session = s;
     if (s) {
-      locale.set(s.language === "en" ? "en" : "zh-TW");
+      locale.set(normalizeLocale(s.language));
       if (s.phase === "preview" && s.previewPath && s.previewPath !== lastPreviewPath) {
         lastPreviewPath = s.previewPath;
         renameText = fileName.replace(/\.mp4$/i, "");
@@ -228,7 +228,7 @@
       <div class="row">
         {#if countdown > 0}
           <span class="countdown">{countdown}</span>
-        {:else if session.phase === "recording"}
+        {:else if session.phase === "recording" || session.phase === "starting"}
           <span class={["rec-dot", session.paused && "paused"]}></span>
           <strong>{session.paused ? $t.recbar.paused : $t.recbar.recording}</strong>
           <span class="time">{elapsedText}</span>

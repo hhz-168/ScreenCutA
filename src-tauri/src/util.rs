@@ -121,11 +121,32 @@ pub fn extension_allowed(path: &std::path::Path, allowed: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// ffmpeg 輸入路徑字串基本檢查：擋 URL/協定（http:、pipe:、lavfi: 等）
-/// 與以 `-` 開頭（會被當成選項）。Windows 磁碟機路徑 `C:\\...` 放行。
+/// 是否為 UNC/網路路徑（`\\server\share`、`//server/share`、verbatim `\\?\UNC\...`）。
+/// 網路路徑會觸發 SMB 連線與憑證外洩風險，一律拒絕（本機磁碟機/絕對路徑不受影響）。
+pub fn is_unc_path(s: &str) -> bool {
+    let s = s.trim();
+    // Windows canonicalize 回傳 verbatim 磁碟路徑 \\?\C:\... 不是 UNC，放行；
+    // \\?\UNC\server\share 才是網路路徑。
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        let b = rest.as_bytes();
+        let is_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        return !is_drive;
+    }
+    s.starts_with("\\\\") || s.starts_with("//")
+}
+
+/// ffmpeg 輸入路徑字串基本檢查：擋 URL/協定（http:、pipe:、lavfi: 等）、
+/// UNC 網路路徑、控制字元與以 `-` 開頭（會被當成選項）。
+/// Windows 磁碟機路徑 `C:\\...` 放行。
 pub fn ffmpeg_input_string_ok(s: &str) -> bool {
     let s = s.trim();
-    if s.is_empty() || s.starts_with('-') || s.contains("://") {
+    if s.is_empty() || s.starts_with('-') || s.contains("://") || is_unc_path(s) {
+        return false;
+    }
+    if s.chars().any(|c| c.is_control()) {
         return false;
     }
     if let Some(colon) = s.find(':') {
@@ -137,6 +158,41 @@ pub fn ffmpeg_input_string_ok(s: &str) -> bool {
         }
     }
     true
+}
+
+/// ffmpeg 輸入協定白名單：只允許本機檔案，擋 http/pipe/concat 等協定
+/// （惡意影片的 playlist/參照也無法外連或讀任意檔）。
+pub const FFMPEG_PROTOCOL_WHITELIST: &str = "file";
+/// ffmpeg 輸入格式白名單：只允許本 app 實際處理的容器
+/// （mp4/mov=mov 家族、mkv/webm=matroska、燒錄 PNG=image2/png_pipe、
+/// 錄製 mux 的 wav）。擋 concat/lavfi 等可參照外部檔案的 demuxer。
+pub const FFMPEG_FORMAT_WHITELIST: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,image2,png_pipe,wav,gif";
+
+/// 在每個 `-i <檔案>` 前插入 protocol/format whitelist（input option，
+/// 每個輸入都要各自帶）。stdin 輸入（`-i -`，錄製 rawvideo）不加，
+/// 已帶 whitelist 的不重複加。
+pub fn with_ffmpeg_input_whitelists(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 8);
+    // 上一個 -i 之後是否已插入/已有 whitelist（每個輸入各自需要一份）
+    let mut whitelist_for_next_input = false;
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "-protocol_whitelist" {
+            whitelist_for_next_input = true;
+        }
+        if arg == "-i" {
+            let next = args.get(i + 1).map(|s| s.as_str());
+            if next != Some("-") && next.is_some() && !whitelist_for_next_input {
+                out.push("-protocol_whitelist".into());
+                out.push(FFMPEG_PROTOCOL_WHITELIST.into());
+                out.push("-format_whitelist".into());
+                out.push(FFMPEG_FORMAT_WHITELIST.into());
+            }
+            whitelist_for_next_input = false;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 /// 時間區間驗證：有限、非負、end > start、可選時長上限。
@@ -800,8 +856,78 @@ impl BurnPayload {
     }
 }
 
-pub const MAX_BURN_ITEMS: usize = 64;
+/// 燒錄 payload 總上限（靜態 PNG 群組 + 遮罩），與前端 MAX_BURN_ITEMS /
+/// MAX_VIDEO_ANNS 一致：1000 條自動字幕也要能燒（S2-9）。
+pub const MAX_BURN_ITEMS: usize = 1000;
+/// 單 pass 上限：每項 filter 約 200 字元（靜態圖）+ 每軌跡點約 170 字元
+/// （4 條 lerp 表達式），48 項靜態圖 filter 約 10k 字元、輸入路徑參數
+/// 約 4k，遠低於 Windows 命令列 32767 上限；超過由 burn_batches 分批
+/// 多 pass 燒錄（每 pass 重新編碼，遮罩先、靜態圖後，與既有兩 pass 順序一致）。
+pub const MAX_BURN_ITEMS_PER_PASS: usize = 48;
+/// 單 pass filter 估計長度上限（字元）：移動標註軌跡點多時提前分批。
+pub const MAX_BURN_FILTER_CHARS_PER_PASS: usize = 12_000;
 pub const MAX_BURN_POINTS: usize = 650;
+
+/// 估計單一燒錄項產生的 filter 字元數（分批用，非精確值）。
+fn burn_item_filter_chars(points: usize) -> usize {
+    220 + points * 170
+}
+
+/// 把 payload 切成多個 pass：遮罩批次在前、靜態圖批次在後
+/// （維持既有「先遮罩、後靜態圖」順序），每批 ≤48 項且估計
+/// filter 長度 ≤12000 字元（至少 1 項，單項超長也獨立成批）。
+pub fn burn_batches(payload: &BurnPayload) -> Vec<BurnPayload> {
+    fn chunk<T: Clone>(
+        items: &[T],
+        points_of: impl Fn(&T) -> usize,
+        make: impl Fn(Vec<T>) -> BurnPayload,
+        out: &mut Vec<BurnPayload>,
+    ) {
+        let mut batch: Vec<T> = Vec::new();
+        let mut chars = 0usize;
+        for item in items {
+            let cost = burn_item_filter_chars(points_of(item));
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BURN_ITEMS_PER_PASS
+                    || chars + cost > MAX_BURN_FILTER_CHARS_PER_PASS)
+            {
+                out.push(make(std::mem::take(&mut batch)));
+                chars = 0;
+            }
+            chars += cost;
+            batch.push(item.clone());
+        }
+        if !batch.is_empty() {
+            out.push(make(batch));
+        }
+    }
+    let mut out = Vec::new();
+    chunk(
+        &payload.masks,
+        |m| m.points.len(),
+        |masks| BurnPayload { images: Vec::new(), masks },
+        &mut out,
+    );
+    chunk(
+        &payload.images,
+        |i| i.points.len(),
+        |images| BurnPayload { images, masks: Vec::new() },
+        &mut out,
+    );
+    out
+}
+
+/// 單 pass 驗證：總量驗證之外，單批不得超過 per-pass 上限
+/// （防繞過分批直接組出超長命令列）。
+pub fn validate_burn_pass(payload: &BurnPayload, kept_secs: f64) -> Result<(), String> {
+    validate_burn(payload, kept_secs)?;
+    if payload.images.len() + payload.masks.len() > MAX_BURN_ITEMS_PER_PASS {
+        return Err(format!(
+            "單批燒錄標註太多（上限 {MAX_BURN_ITEMS_PER_PASS} 個，需分批）"
+        ));
+    }
+    Ok(())
+}
 
 fn validate_burn_interval(start: f64, end: f64, kept: f64) -> Result<(), String> {
     if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
@@ -1080,7 +1206,7 @@ pub fn export_segments_annotated_args(
 ) -> Result<Vec<String>, String> {
     let max_height = preset_max_height(preset)?;
     let kept = segments_total_secs(segments);
-    validate_burn(payload, kept)?;
+    validate_burn_pass(payload, kept)?;
     if image_paths.len() != payload.images.len() {
         return Err("標註圖片數量不一致".into());
     }
@@ -1136,7 +1262,7 @@ pub fn gif_segments_annotated_args(
     payload: &BurnPayload,
 ) -> Result<Vec<String>, String> {
     let kept = segments_total_secs(segments);
-    validate_burn(payload, kept)?;
+    validate_burn_pass(payload, kept)?;
     if image_paths.len() != payload.images.len() {
         return Err("標註圖片數量不一致".into());
     }
@@ -1363,6 +1489,77 @@ mod tests {
         assert!(!ffmpeg_input_string_ok("pipe:0"));
         assert!(!ffmpeg_input_string_ok("-i"));
         assert!(!ffmpeg_input_string_ok("lavfi:testsrc"));
+        // UNC 網路路徑一律拒（SMB/憑證外洩風險）
+        assert!(!ffmpeg_input_string_ok(r"\\server\share\a.mp4"));
+        assert!(!ffmpeg_input_string_ok("//server/share/a.mp4"));
+        assert!(!ffmpeg_input_string_ok(r"\\?\UNC\server\share\a.mp4"));
+        assert!(is_unc_path(r"\\server\share"));
+        assert!(!is_unc_path(r"C:\videos\a.mp4"));
+        assert!(!is_unc_path("/home/u/a.mp4"));
+        // 控制字元拒絕
+        assert!(!ffmpeg_input_string_ok("/home/u/a\n.mp4"));
+    }
+
+    #[test]
+    fn ffmpeg_whitelist_injection() {
+        let args: Vec<String> = ["-n", "-i", "in.mp4", "-loop", "1", "-i", "ann.png", "out.mp4"]
+            .iter().map(|s| s.to_string()).collect();
+        let out = with_ffmpeg_input_whitelists(&args);
+        // 每個檔案輸入前各一份 whitelist
+        assert_eq!(out.iter().filter(|a| *a == "-protocol_whitelist").count(), 2);
+        assert_eq!(out.iter().filter(|a| *a == "-format_whitelist").count(), 2);
+        let first_i = out.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(out[first_i - 1], FFMPEG_FORMAT_WHITELIST);
+        // stdin 輸入（錄製 rawvideo）不加
+        let rec = record_args(64, 64, 24, "libx264", "out.mp4");
+        assert_eq!(with_ffmpeg_input_whitelists(&rec), rec);
+        // 已帶 whitelist 不重複
+        let once = with_ffmpeg_input_whitelists(&args);
+        assert_eq!(with_ffmpeg_input_whitelists(&once), once);
+    }
+
+    #[test]
+    fn burn_batches_split_and_limits() {
+        let img = |start: f64| BurnImage {
+            png_base64: String::new(), start, end: start + 1.0,
+            fade_in: false, fade_out: false, points: vec![],
+        };
+        // 1000 條字幕（靜態圖）可通過總量驗證，分批每批 ≤48
+        let payload = BurnPayload {
+            images: (0..1000).map(|i| img(i as f64)).collect(),
+            masks: vec![],
+        };
+        assert!(validate_burn(&payload, 2000.0).is_ok());
+        assert!(validate_burn_pass(&payload, 2000.0).is_err(), "單批超限應擋");
+        let batches = burn_batches(&payload);
+        assert_eq!(batches.iter().map(|b| b.images.len()).sum::<usize>(), 1000);
+        assert!(batches.iter().all(|b| b.images.len() <= MAX_BURN_ITEMS_PER_PASS));
+        assert!(batches.iter().all(|b| validate_burn_pass(b, 2000.0).is_ok()));
+        // 超過總上限 1000 擋下
+        let too_many = BurnPayload {
+            images: (0..1001).map(|i| img(i as f64)).collect(),
+            masks: vec![],
+        };
+        assert!(validate_burn(&too_many, 2000.0).is_err());
+        // 遮罩批次在靜態圖之前；軌跡點多時依 filter 長度提前分批
+        let mask = |n: usize| MaskRegion {
+            kind: "mosaic".into(), start: 0.0, end: 10.0,
+            fade_in: false, fade_out: false,
+            points: (0..n).map(|i| BurnPoint {
+                t: i as f64 * 0.1, x: 0.0, y: 0.0, width: 10.0, height: 10.0,
+            }).collect(),
+        };
+        let mixed = BurnPayload {
+            images: vec![img(0.0)],
+            masks: vec![mask(100), mask(100)],
+        };
+        let batches = burn_batches(&mixed);
+        assert!(!batches[0].masks.is_empty(), "遮罩批次應在前");
+        assert!(!batches[batches.len() - 1].images.is_empty(), "靜態圖批次應在後");
+        // 每個 100 點遮罩估計 17220 字元 > 12000，各自成批
+        assert_eq!(batches.iter().filter(|b| !b.masks.is_empty()).count(), 2);
+        // 空 payload 無批次
+        assert!(burn_batches(&BurnPayload::default()).is_empty());
     }
 
     #[test]

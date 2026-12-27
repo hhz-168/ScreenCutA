@@ -59,6 +59,14 @@ export const DEFAULT_ANN_SECS = 3;
 export const ANN_FADE_SECS = 0.3;
 // 自動字幕段落可達數百，64 上限會擋下整批字幕；提高至 1000（燒錄 PNG 數隨之增加）
 export const MAX_VIDEO_ANNS = 1000;
+// 燒錄 payload 上限（靜態 PNG 群組 + 遮罩合計），與後端 util::MAX_BURN_ITEMS 一致；
+// 後端分批多 pass 燒錄，單 pass 上限見 util::MAX_BURN_ITEMS_PER_PASS。
+export const MAX_BURN_ITEMS = 1000;
+
+/** 燒錄前預檢：payload 項目數是否在上限內（超限前端先擋，不白渲染 PNG）。 */
+export function burnItemCountOk(imageCount: number, maskCount: number): boolean {
+  return imageCount + maskCount <= MAX_BURN_ITEMS;
+}
 export const MAX_KEYFRAMES = 600;
 export const MIN_ANN_SECS = 0.1;
 

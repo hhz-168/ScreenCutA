@@ -57,7 +57,7 @@ Annotation is an object model (select / move / resize / restyle / undo), which m
 
 ## Platform notes & limitations
 
-- **macOS**: grant Screen Recording permission on first capture (see above); without it captures come out blank/black. Region coordinates use points; Retina scale is handled, and exported PNGs are at full Retina resolution. Global hotkeys may need Accessibility/Input Monitoring permission depending on macOS version.
+- **macOS** (12.3+): grant Screen Recording permission on first capture (see above); without it captures come out blank/black. Recording with a microphone audio source also needs Microphone permission (System Settings → Privacy & Security → Microphone), prompted on first use. Region coordinates use points; Retina scale is handled, and exported PNGs are at full Retina resolution. Global hotkeys may need Accessibility/Input Monitoring permission depending on macOS version.
 - **Windows**: capture uses DXGI; HDR displays are captured in SDR.
 - **Linux / Wayland**: X11 is the fully supported path. On Wayland, support depends on your compositor and xcap/portal availability:
   - *Screenshot/window capture*: may go through the xdg-desktop-portal (you may get a permission prompt / picker), or fail on compositors without the needed protocols.
@@ -79,11 +79,11 @@ pnpm tauri build      # release bundles for the current OS
 cd src-tauri && cargo test
 ```
 
-Version is kept in sync across `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`; the settings page reads the runtime version from Tauri. CI (`.github/workflows/ci.yml`) runs type-check, frontend build, `cargo test --locked` and a no-bundle Tauri build on Windows/macOS/Linux for every push and PR.
+Version is kept in sync across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and the `screencuta` entry in `src-tauri/Cargo.lock`; the settings page reads the runtime version from Tauri. CI (`.github/workflows/ci.yml`) runs frontend unit tests (`pnpm test`), type-check, frontend build, `cargo test --locked` and a no-bundle Tauri build on Windows/macOS/Linux for every push and PR.
 
 ### Releasing (maintainers)
 
-1. Bump the version in all three files above, commit, then tag `vX.Y.Z` (must equal the version) and push the tag — or run the Release workflow manually (`workflow_dispatch`), which uses the current version as the tag name.
+1. Bump the version in all four places above, commit, then tag `vX.Y.Z` (must equal the version) and push the tag — or run the Release workflow manually (`workflow_dispatch`), which uses the current version as the tag name.
 2. The workflow verifies tag/version consistency, builds all three platforms, and creates a **draft** release. Nothing is public yet. If only some Apple signing secrets are set, the macOS job fails on purpose (all six or none; none = unsigned dmg).
 3. Wait for all three platform jobs, check the draft has the full asset set (`.dmg`, `.msi`, NSIS `.exe`, `.deb`, `.AppImage`), smoke-test if possible, then **Publish release** manually on GitHub.
 4. Installers must include `THIRD-PARTY-NOTICES.md` (bundle it via `bundle.resources` in `tauri.conf.json`).
@@ -93,3 +93,4 @@ Version is kept in sync across `package.json`, `src-tauri/Cargo.toml` and `src-t
 MIT — see [LICENSE](LICENSE). Bundled third-party components (Svelte, Lucide, Tauri, xcap) and the ffmpeg situation are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 - v0.15.2: fix text-follow "OCR thread error" (out-of-frame crop panic and engine lock poisoning guards).
+- v0.21.1: autosave hardening (serialized writes, error toasts with retry, corrupt sidecar/project backed up as `.bak` instead of silently overwritten, reverting to unedited saves back instead of resurrecting the old project), recording stop/begin race fixes, subtitle burn-in batched multi-pass (up to 1000 annotations), ffmpeg protocol/format whitelists and UNC path rejection, macOS microphone permission (Info.plist + entitlements), language normalization, CI frontend tests and Dependabot.

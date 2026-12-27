@@ -100,7 +100,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn require_main(window: &WebviewWindow) -> Result<(), String> {
+pub(crate) fn require_main(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "main" {
         Ok(())
     } else {
@@ -525,7 +525,8 @@ struct MonitorGeom {
 }
 
 struct RecordSession {
-    /// standby | recording | preview
+    /// standby | starting | recording | preview
+    /// starting：begin 進行中（CAS 佔位，cancel/update 不可介入，防孤兒錄製）
     phase: String,
     target: RecordTarget,
     monitor: MonitorGeom,
@@ -891,6 +892,19 @@ fn prepare_fullscreen(app: &AppHandle, monitor_id: Option<u32>) -> Result<Record
     )
 }
 
+/// session 是否可取消：standby/preview 可；starting/recording 不可
+/// （begin 進行中取消會留下無 session 的孤兒錄製，S1-6）。
+fn can_cancel_session(phase: Option<&str>) -> bool {
+    matches!(phase, None | Some("standby") | Some("preview"))
+}
+
+/// finish 失敗後是否收尾 session：recorder 已 Idle（停止已嘗試或本來
+/// 就沒在錄）才收尾；Starting/Stopping 進行中不收尾，避免殺掉
+/// 正在啟動的錄製 session 造成孤兒（S1-5/S1-6）。
+fn finish_failure_should_cleanup(phase: util::RecorderPhase) -> bool {
+    matches!(phase, util::RecorderPhase::Idle)
+}
+
 fn begin_recording(app: &AppHandle) -> Result<RecordSessionInfo, String> {
     let (target, audio_mode, fps) = {
         let state = app.state::<AppState>();
@@ -899,6 +913,9 @@ fn begin_recording(app: &AppHandle) -> Result<RecordSessionInfo, String> {
         if session.phase != "standby" {
             return Err("錄製不在待命狀態".into());
         }
+        // CAS：standby -> starting 佔位。啟動期間 cancel/update/再次 begin
+        // 都被 phase 擋下，不會出現 session 已取消、錄製卻啟動的孤兒（S1-6）。
+        session.phase = "starting".into();
         // 停待命監測，避免與錄製擷取搶裝置
         session.level_monitor = None;
         (
@@ -907,28 +924,46 @@ fn begin_recording(app: &AppHandle) -> Result<RecordSessionInfo, String> {
             session.fps,
         )
     };
+    emit_session(app);
     match start_recording_inner(app, target, Some((audio_mode, fps))) {
         Ok(_) => {
-            {
+            let still_starting = {
                 let state = app.state::<AppState>();
                 let mut guard = lock(&state.record_session);
-                if let Some(session) = guard.as_mut() {
-                    session.phase = "recording".into();
+                match guard.as_mut() {
+                    Some(session) if session.phase == "starting" => {
+                        session.phase = "recording".into();
+                        true
+                    }
+                    _ => false,
                 }
+            };
+            if !still_starting {
+                // 防禦：session 在啟動期間消失/被改（正常路徑已被 CAS 擋住），
+                // 立刻停掉剛啟動的錄製，不留孤兒。
+                let _ = stop_recording_inner(app);
+                set_tray_recording(app, false);
+                return Err("錄製工作階段遺失，已停止錄製".into());
             }
             set_tray_recording(app, true);
             emit_session(app);
             session_info(app).ok_or_else(|| "錄製工作階段遺失".to_string())
         }
         Err(e) => {
-            // 失敗回待命（重啟音量監測），使用者可調整後再試或取消
+            // 失敗回待命（starting -> standby，重啟音量監測），可調整後再試或取消
             let state = app.state::<AppState>();
-            let mut guard = lock(&state.record_session);
-            if let Some(session) = guard.as_mut() {
-                session.level_monitor = Some(audio::LevelMonitor::start(audio::AudioMode::parse(
-                    &session.audio_mode.clone(),
-                )));
-            };
+            {
+                let mut guard = lock(&state.record_session);
+                if let Some(session) = guard.as_mut() {
+                    if session.phase == "starting" {
+                        session.phase = "standby".into();
+                        session.level_monitor =
+                            Some(audio::LevelMonitor::start(audio::AudioMode::parse(
+                                &session.audio_mode.clone(),
+                            )));
+                    }
+                }
+            }
             emit_session(app);
             Err(e)
         }
@@ -938,7 +973,23 @@ fn begin_recording(app: &AppHandle) -> Result<RecordSessionInfo, String> {
 /// 停止錄製並依 after_record 設定收尾：preview 浮動預覽卡 /
 /// trim 直接進剪輯 / none 回主視窗。回傳檔案路徑。
 fn finish_recording(app: &AppHandle) -> Result<String, String> {
-    let path = stop_recording_inner(app)?;
+    let path = match stop_recording_inner(app) {
+        Ok(path) => path,
+        Err(e) => {
+            // 停止失敗也收尾（S1-5）：session/錄製視窗/托盤/主視窗回到
+            // 未錄製狀態並明示錯誤，不讓 session 卡在 recording。
+            // Starting/Stopping 進行中除外（見 finish_failure_should_cleanup）。
+            let phase = lock(&app.state::<AppState>().recorder).phase();
+            if finish_failure_should_cleanup(phase) {
+                *lock(&app.state::<AppState>().record_session) = None;
+                close_rec_windows(app);
+                set_tray_recording(app, false);
+                show_main(app);
+                let _ = app.emit("capture-error", e.clone());
+            }
+            return Err(e);
+        }
+    };
     set_tray_recording(app, false);
     let after = settings::load(app).after_record;
     let has_session = lock(&app.state::<AppState>().record_session).is_some();
@@ -1015,13 +1066,8 @@ fn toggle_recording(app: &AppHandle) {
                 }
                 return;
             }
-            if let Err(e) = finish_recording(app) {
-                *lock(&app.state::<AppState>().record_session) = None;
-                close_rec_windows(app);
-                set_tray_recording(app, false);
-                show_main(app);
-                let _ = app.emit("capture-error", e);
-            }
+            // finish_recording 失敗時已自行收尾 session/視窗/托盤並 emit 錯誤
+            let _ = finish_recording(app);
         }
         util::RecorderPhase::Idle => {
             // 熱鍵錄製：進待命控制條（主視窗隱藏，不跳出來入鏡）
@@ -1411,6 +1457,7 @@ fn save_settings(
     mut settings: Settings,
 ) -> Result<Settings, String> {
     require_main(&window)?;
+    settings.language = settings::normalize_language(&settings.language).into();
     settings.record_audio = audio::normalize_audio_mode(&settings.record_audio).into();
     settings.after_record = settings::normalize_after_record(&settings.after_record).into();
     settings.tab_strip_width = settings::clamp_tab_strip_width(settings.tab_strip_width);
@@ -1724,8 +1771,8 @@ fn record_session_cancel(app: AppHandle, window: WebviewWindow) -> Result<(), St
     let phase = lock(&app.state::<AppState>().record_session)
         .as_ref()
         .map(|s| s.phase.clone());
-    if phase.as_deref() == Some("recording") {
-        return Err("錄製中不可取消，請先停止".into());
+    if !can_cancel_session(phase.as_deref()) {
+        return Err("錄製啟動中或錄製中不可取消，請先停止".into());
     }
     cancel_session(&app);
     Ok(())
@@ -2157,7 +2204,8 @@ fn write_burn_images(payload: &util::BurnPayload) -> Result<(Vec<String>, PathBu
 
 
 /// 標註燒錄匯出：靜態 PNG overlay 與遮罩 crop 同 graph 會互相干擾
-/// （crop 分支變黑，實測），兩者都有時分兩 pass：先遮罩、後靜態圖。
+/// （crop 分支變黑，實測），故遮罩與靜態圖分開 pass（先遮罩、後靜態圖）；
+/// 項目多時再依 util::burn_batches 分批多 pass（總上限 1000，S2-9）。
 #[allow(clippy::too_many_arguments)]
 fn run_burn_export(
     ffmpeg_path: &PathBuf,
@@ -2212,57 +2260,79 @@ fn run_burn_export(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         result
     };
-    if payload.images.is_empty() || payload.masks.is_empty() {
+    // 總量上限 1000（與前端一致）；單 pass 上限 48 項/filter 長度，
+    // 超過分批多 pass（遮罩批次先、靜態圖批次後，S2-9）。
+    util::validate_burn(payload, kept)?;
+    let batches = util::burn_batches(payload);
+    if batches.len() <= 1 {
         return run_pass(input, output, segments, preset, src_w, src_h, payload, gif);
     }
-    // Pass 1：遮罩 -> 中間檔（已縮放到 preset 尺寸）
-    let mask_payload = util::BurnPayload {
-        images: Vec::new(),
-        masks: payload.masks.clone(),
-    };
-    let image_payload = util::BurnPayload {
-        images: payload.images.clone(),
-        masks: Vec::new(),
-    };
-    let intermediate = output.with_extension("burn-tmp.mp4");
-    let _ = std::fs::remove_file(&intermediate);
-    run_pass(
-        input,
-        &intermediate,
-        segments,
-        preset,
-        src_w,
-        src_h,
-        &mask_payload,
-        None,
-    )?;
-    // Pass 2：靜態圖疊到中間檔（尺寸已是輸出尺寸，座標等比換算）
+    // 第一 pass：原段拼接 + preset 縮放；後續 pass：全長段、輸出尺寸、
+    // 座標等比換算。GIF 轉換只在最後一 pass，中間檔一律 MP4。
     let max_height = util::preset_max_height(preset)?;
     let (out_w, out_h) = util::output_dims(src_w, src_h, max_height);
     let sx = if src_w > 0 { out_w as f64 / src_w as f64 } else { 1.0 };
     let sy = if src_h > 0 { out_h as f64 / src_h as f64 } else { 1.0 };
-    let mut scaled_payload = image_payload;
-    for img in &mut scaled_payload.images {
-        for point in &mut img.points {
-            point.x *= sx;
-            point.y *= sy;
-            point.width *= sx;
-            point.height *= sy;
+    let full = [util::Segment { start: 0.0, end: kept }];
+    let mut current_input = input.to_path_buf();
+    let total = batches.len();
+    for (i, batch) in batches.into_iter().enumerate() {
+        let is_last = i + 1 == total;
+        let pass_output = if is_last {
+            output.to_path_buf()
+        } else {
+            output.with_extension(format!("burn-tmp{i}.mp4"))
+        };
+        if !is_last {
+            let _ = std::fs::remove_file(&pass_output);
+        }
+        let (pass_segments, pass_preset, pass_w, pass_h, pass_payload) = if i == 0 {
+            (segments, preset, src_w, src_h, batch)
+        } else {
+            let mut scaled = batch;
+            for img in &mut scaled.images {
+                for point in &mut img.points {
+                    point.x *= sx;
+                    point.y *= sy;
+                    point.width *= sx;
+                    point.height *= sy;
+                }
+            }
+            for mask in &mut scaled.masks {
+                for point in &mut mask.points {
+                    point.x *= sx;
+                    point.y *= sy;
+                    point.width *= sx;
+                    point.height *= sy;
+                }
+            }
+            (&full[..], "original", out_w, out_h, scaled)
+        };
+        let result = run_pass(
+            &current_input,
+            &pass_output,
+            pass_segments,
+            pass_preset,
+            pass_w,
+            pass_h,
+            &pass_payload,
+            if is_last { gif } else { None },
+        );
+        // 上一 pass 的中間檔用完即清（第一 pass 的輸入是使用者原檔，不動）
+        if i > 0 {
+            let _ = std::fs::remove_file(&current_input);
+        }
+        match result {
+            Ok(()) => current_input = pass_output,
+            Err(e) => {
+                if !is_last {
+                    let _ = std::fs::remove_file(&pass_output);
+                }
+                return Err(e);
+            }
         }
     }
-    let full = [util::Segment { start: 0.0, end: kept }];
-    let result = run_pass(
-        &intermediate,
-        output,
-        &full,
-        "original",
-        out_w,
-        out_h,
-        &scaled_payload,
-        gif,
-    );
-    let _ = std::fs::remove_file(&intermediate);
-    result
+    Ok(())
 }
 
 /// 剪輯一期匯出 MP4：保留段清單 + 預設（original/720p/480p）。
@@ -3495,6 +3565,38 @@ async fn read_sidecar(window: WebviewWindow, path: String) -> Result<Option<Stri
     .map_err(|e| e.to_string())?
 }
 
+/// 覆寫 sidecar 前保護損壞的既有檔（S1-2）：既有檔不存在或內容為
+/// 合法 ScreenCutA JSON（format 相符且 annotations 為陣列）→ 不備份；
+/// 損壞/格式不符/過大 → 改名備份為 `<檔名>.bak`（已存在加時間戳），
+/// 備份失敗回 Err 禁止覆寫，不靜默吞掉使用者的舊標註。
+fn backup_corrupt_sidecar(sidecar: &Path, expected_format: &str) -> Result<Option<PathBuf>, String> {
+    if !sidecar.exists() {
+        return Ok(None);
+    }
+    let valid = std::fs::metadata(sidecar)
+        .map(|m| m.len() <= MAX_TEXT_BYTES)
+        .unwrap_or(false)
+        && std::fs::read_to_string(sidecar)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .map(|v| {
+                v.get("format").and_then(|f| f.as_str()) == Some(expected_format)
+                    && v.get("annotations").map(|a| a.is_array()).unwrap_or(false)
+            })
+            .unwrap_or(false);
+    if valid {
+        return Ok(None);
+    }
+    let mut bak = sidecar.with_extension("json.bak");
+    if bak.exists() {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        bak = sidecar.with_extension(format!("json.{stamp}.bak"));
+    }
+    std::fs::rename(sidecar, &bak)
+        .map_err(|e| format!("既有標註檔損壞且備份失敗，已取消覆寫：{e}"))?;
+    Ok(Some(bak))
+}
+
 /// 寫圖片的 sidecar 伴隨標註檔；只允許截圖目錄內的圖片，原子寫入（temp + rename）。
 #[tauri::command]
 async fn write_sidecar(
@@ -3531,6 +3633,7 @@ async fn write_sidecar(
             return Err("只能為截圖目錄內的圖片儲存標註".into());
         }
         let sidecar = sidecar_path_for(&canonical_image);
+        backup_corrupt_sidecar(&sidecar, "screencuta-sidecar")?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -3628,6 +3731,7 @@ async fn write_video_project(
             .parent()
             .ok_or_else(|| "影片路徑沒有目錄".to_string())?
             .to_path_buf();
+        backup_corrupt_sidecar(&sidecar, "screencuta-video-project")?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -4158,6 +4262,53 @@ mod tests {
         let traversal = shots.join("..").join("outside").join("e.png");
         assert!(validate_history_path(&traversal.to_string_lossy(), &dir_refs).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_cancel_and_finish_cleanup_phases() {
+        // starting/recording 不可取消（防 begin/cancel 競態孤兒錄製）
+        assert!(can_cancel_session(None));
+        assert!(can_cancel_session(Some("standby")));
+        assert!(can_cancel_session(Some("preview")));
+        assert!(!can_cancel_session(Some("starting")));
+        assert!(!can_cancel_session(Some("recording")));
+        // finish 失敗：Idle 才收尾，Starting/Stopping 不殺 session
+        assert!(finish_failure_should_cleanup(util::RecorderPhase::Idle));
+        assert!(!finish_failure_should_cleanup(util::RecorderPhase::Starting));
+        assert!(!finish_failure_should_cleanup(util::RecorderPhase::Stopping));
+        assert!(!finish_failure_should_cleanup(util::RecorderPhase::Recording));
+    }
+
+    #[test]
+    fn backup_corrupt_sidecar_only_when_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "screencuta-bak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("shot.png.screencut.json");
+        // 不存在：不備份
+        assert!(backup_corrupt_sidecar(&sidecar, "screencuta-sidecar").unwrap().is_none());
+        // 合法：不備份、原檔不動
+        std::fs::write(&sidecar, r#"{"format":"screencuta-sidecar","version":3,"annotations":[],"groups":[]}"#).unwrap();
+        assert!(backup_corrupt_sidecar(&sidecar, "screencuta-sidecar").unwrap().is_none());
+        assert!(sidecar.exists());
+        // 損壞 JSON：備份為 .bak、原路徑清空供新檔寫入
+        std::fs::write(&sidecar, "{oops").unwrap();
+        let bak = backup_corrupt_sidecar(&sidecar, "screencuta-sidecar").unwrap().unwrap();
+        assert!(bak.to_string_lossy().ends_with(".json.bak"), "{bak:?}");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{oops");
+        assert!(!sidecar.exists());
+        // 格式不符（別的 format）：也備份，且不覆蓋既有 .bak（加時間戳）
+        std::fs::write(&sidecar, r#"{"format":"other","annotations":[]}"#).unwrap();
+        let bak2 = backup_corrupt_sidecar(&sidecar, "screencuta-sidecar").unwrap().unwrap();
+        assert_ne!(bak, bak2);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{oops");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

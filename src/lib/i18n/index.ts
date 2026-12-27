@@ -2,7 +2,8 @@ import { writable, derived } from "svelte/store";
 import { zhTW, type Messages } from "./zh-TW";
 import { en } from "./en";
 
-export type Locale = "zh-TW" | "en";
+export { normalizeLocale, type Locale } from "./locale";
+import type { Locale } from "./locale";
 
 export const locale = writable<Locale>("zh-TW");
 

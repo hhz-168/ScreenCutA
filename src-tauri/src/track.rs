@@ -1010,7 +1010,7 @@ fn spawn_frame_stream(
     .map(|s| s.to_string())
     .collect();
     let mut child = util::hidden_command(ffmpeg)
-        .args(&args)
+        .args(util::with_ffmpeg_input_whitelists(&args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

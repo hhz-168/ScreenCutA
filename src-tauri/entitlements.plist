@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened Runtime：錄製麥克風音訊需要 audio-input entitlement，
+	     搭配 Info.plist 的 NSMicrophoneUsageDescription 才會跳授權框。
+	     簽章/公證時由 tauri.conf.json bundle.macOS.entitlements 指定。 -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+</dict>
+</plist>

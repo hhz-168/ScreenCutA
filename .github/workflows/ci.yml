@@ -75,6 +75,7 @@ jobs:
             libasound2-dev \
             libwayland-dev \
             libegl-dev \
+            libgbm-dev \
             build-essential \
             curl \
             wget \
@@ -82,6 +83,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Frontend unit tests
+        run: pnpm test
 
       - name: Type-check frontend (svelte-check)
         run: pnpm check

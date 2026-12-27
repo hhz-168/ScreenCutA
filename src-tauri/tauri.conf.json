@@ -55,15 +55,18 @@
     "longDescription": "ScreenCutA is an open-source screenshot, annotation and screen recording tool for Windows, macOS and Linux. Built-in SVG annotation editor (MinorTool-style tools).",
     "macOS": {
       "minimumSystemVersion": "12.3",
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "entitlements": "entitlements.plist",
+      "hardenedRuntime": true
     },
     "shortDescription": "Screenshot, annotation and screen recording",
     "targets": "all",
     "resources": [
-      "../THIRD-PARTY-NOTICES.md"
+      "../THIRD-PARTY-NOTICES.md",
+      "assets/YUNET-LICENSE.txt"
     ]
   },
   "identifier": "com.screencuta.app",
   "productName": "ScreenCutA",
-  "version": "0.21.0"
+  "version": "0.21.1"
 }

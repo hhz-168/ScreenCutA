@@ -126,6 +126,7 @@ jobs:
             libasound2-dev \
             libwayland-dev \
             libegl-dev \
+            libgbm-dev \
             build-essential \
             curl \
             wget \

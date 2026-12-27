@@ -4,12 +4,14 @@
   import { isImeComposing } from "$lib/ime";
   import { api, type VideoInfo, type BurnPayloadArg, type WhisperStatus, type WhisperDownloadProgress, type TranscribeProgress } from "$lib/api";
   import { segmentsToSubtitleAnns, buildSrt } from "$lib/subtitles";
+  import { createSerialQueue, shouldSaveVideoProject } from "$lib/autosave";
   import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
     deleteKeyframe, applyTrack, clearKeyframes, keyframeAdded,
     clipAnnInterval, subtractRanges, duplicateVideoAnn,
-    MAX_VIDEO_ANNS, type VideoAnnotation, type TrackSample, type LostBehavior,
+    MAX_VIDEO_ANNS, MAX_BURN_ITEMS, burnItemCountOk,
+    type VideoAnnotation, type TrackSample, type LostBehavior,
   } from "$lib/video-annotations";
   import {
     buildVideoProject, serializeVideoProject, parseVideoProject,
@@ -108,8 +110,14 @@
   // 剪輯專案自動存檔（sidecar，比照圖片編輯；無 load/儲存 button）
   let projectReady = $state(false);
   let savedProjectSig = $state("");
+  // 磁碟上已有專案檔（載入時存在或本次存過）：改回未編輯也要存回，不讓舊專案復活
+  let hasSavedProject = $state(false);
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let autosaveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let autosaveFailedSig = "";
+  let autosaveRetriedSig = "";
+  // autosave 序列化佇列：慢寫入不蓋新編輯（S1-4）
+  const autosaveQueue = createSerialQueue();
   // 左側標註工具列折疊（settings 持久化）
   let annRailCollapsed = $state(false);
   // 時間軸縮放：內層寬度 = zoom×可視寬，水平捲動；縮圖/波形/標註軌同座標
@@ -298,9 +306,13 @@
       JSON.stringify(anns) + JSON.stringify(lostRanges) +
       exportTab + preset + gifPresetId + gifWidth + gifFps,
   );
-  // dirty = 有編輯且尚未自動存檔成功（存檔後切換影片不跳捨棄確認）
+  // dirty = 目前 sig 與已存 sig 不同且需要存檔（S1-3：改回未編輯也算，
+  // 存回未編輯狀態才不會讓舊專案復活；從未編輯且無專案不建檔也不 dirty）
   const dirty = $derived(
-    !!videoPath && projectReady && isEdited && editSig !== savedProjectSig,
+    !!videoPath && projectReady &&
+      shouldSaveVideoProject({
+        sig: editSig, savedSig: savedProjectSig, isEdited, hasSavedProject,
+      }),
   );
   $effect(() => {
     onDirtyChange?.(dirty);
@@ -376,6 +388,8 @@
         .then((text) => {
           if (cancelled) return;
           if (text) {
+            // 專案檔存在（損壞也算）：之後 sig 不同就存回，損壞檔由後端備份 .bak
+            hasSavedProject = true;
             try {
               applyVideoProject(parseVideoProject(text, duration));
               onToast($t.trim.projectLoaded);
@@ -389,6 +403,7 @@
         })
         .catch((e) => {
           if (cancelled) return;
+          hasSavedProject = true; // 讀取失敗也可能有專案檔，sig 不同就嘗試存回
           onToast(fmt($t.trim.projectSaveFailed, { error: String(e) }), true);
           savedProjectSig = editSig;
           projectReady = true;
@@ -434,10 +449,11 @@
   });
 
   onDestroy(() => {
-    // 離開前 flush 未存的專案編輯（fire-and-forget）
+    // 離開前 flush 未存的專案編輯（fire-and-forget，排在 in-flight autosave 之後）
     if (autosaveTimer) clearTimeout(autosaveTimer);
-    if (projectReady && videoPath && isEdited && editSig !== savedProjectSig) {
-      void api.writeVideoProject(videoPath, projectContent()).catch(() => {});
+    if (autosaveRetryTimer) clearTimeout(autosaveRetryTimer);
+    if (projectReady && videoPath && dirty) {
+      void saveProjectNow();
     }
     cancelled = true;
     cancelAnimationFrame(rafId);
@@ -530,21 +546,53 @@
     }));
   }
 
-  // 自動存檔：編輯後 debounce 800ms 寫 sidecar；未編輯不建檔
+  /**
+   * 自動存檔（序列化，S1-4）：排隊依序寫，內容在實際執行當下才組，
+   * 舊的慢寫入不會蓋掉新編輯；成功只認本次寫入的 sig，寫入期間
+   * 又有編輯則 dirty 保留、effect 會再排一次。失敗 toast（同 sig 去重）、
+   * 保留 dirty、5 秒後自動重試一次。
+   */
+  function saveProjectNow(): Promise<void> {
+    return autosaveQueue.run(async () => {
+      if (!projectReady || !videoPath) return;
+      const sig = editSig;
+      if (!shouldSaveVideoProject({
+        sig, savedSig: savedProjectSig, isEdited, hasSavedProject,
+      })) return;
+      try {
+        await api.writeVideoProject(videoPath, projectContent());
+        savedProjectSig = sig;
+        hasSavedProject = true;
+        autosaveFailedSig = "";
+        autosaveRetriedSig = "";
+      } catch (e) {
+        if (!cancelled && autosaveFailedSig !== sig) {
+          autosaveFailedSig = sig;
+          onToast(fmt($t.trim.projectSaveFailed, { error: String(e) }), true);
+        }
+        if (!cancelled && autosaveRetriedSig !== sig) {
+          autosaveRetriedSig = sig;
+          if (autosaveRetryTimer) clearTimeout(autosaveRetryTimer);
+          autosaveRetryTimer = setTimeout(() => {
+            autosaveRetryTimer = null;
+            void saveProjectNow();
+          }, 5000);
+        }
+      }
+    });
+  }
+
+  // 自動存檔：sig 變更後 debounce 800ms 寫 sidecar（條件見 shouldSaveVideoProject）
   $effect(() => {
     const sig = editSig;
-    if (!projectReady || !videoPath || !isEdited || sig === savedProjectSig) return;
+    if (!projectReady || !videoPath) return;
+    if (!shouldSaveVideoProject({
+      sig, savedSig: savedProjectSig, isEdited, hasSavedProject,
+    })) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
-    const path = videoPath;
     autosaveTimer = setTimeout(() => {
-      api.writeVideoProject(path, projectContent())
-        .then(() => { savedProjectSig = sig; })
-        .catch((e) => {
-          if (autosaveFailedSig !== sig) {
-            autosaveFailedSig = sig;
-            onToast(fmt($t.trim.projectSaveFailed, { error: String(e) }), true);
-          }
-        });
+      autosaveTimer = null;
+      void saveProjectNow();
     }, 800);
   });
 
@@ -1434,8 +1482,18 @@
       try { proceed = window.confirm(msg); } catch { onToast(msg, true); }
       if (!proceed) return null;
     }
+    const groups = groupStaticPieces(pieces, info.width, info.height);
+    const maskPieces = pieces.filter(
+      (piece) => piece.ann.kind === "mosaic" || piece.ann.kind === "blur");
+    // 燒錄預檢（S2-9）：payload 項目數超上限先擋，不白渲染上千張 PNG 才被後端拒
+    if (!burnItemCountOk(groups.length, maskPieces.length)) {
+      onToast(fmt($t.trim.burnTooMany, {
+        count: groups.length + maskPieces.length, max: MAX_BURN_ITEMS,
+      }), true);
+      return null;
+    }
     const images: BurnPayloadArg["images"] = [];
-    for (const group of groupStaticPieces(pieces, info.width, info.height)) {
+    for (const group of groups) {
       if (!group.points || !group.bounds) {
         const svg = buildVideoAnnSvg(group.anns, group.anns[0].start, info.width, info.height);
         images.push({
@@ -1471,8 +1529,7 @@
         });
       }
     }
-    const masks: BurnPayloadArg["masks"] = pieces
-      .filter((piece) => piece.ann.kind === "mosaic" || piece.ann.kind === "blur")
+    const masks: BurnPayloadArg["masks"] = maskPieces
       .map((piece) => ({
         kind: piece.ann.kind as "mosaic" | "blur",
         start: piece.outStart, end: piece.outEnd,

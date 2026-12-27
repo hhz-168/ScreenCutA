@@ -1,0 +1,20 @@
+# Dependabot：追蹤 GitHub Actions / npm / Cargo 依賴更新。
+# 每週檢查、PR 上限 5 個；版本更新仍需人工 review 後合併
+# （release 用 --locked / --frozen-lockfile，合併後 lockfile 同步更新）。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

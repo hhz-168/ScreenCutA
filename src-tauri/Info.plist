@@ -4,5 +4,7 @@
 <dict>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>ScreenCutA 需要螢幕錄製權限才能截圖與錄製螢幕畫面。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ScreenCutA 需要麥克風權限才能在錄製時錄下麥克風聲音（僅在選擇麥克風音訊來源時使用）。</string>
 </dict>
 </plist>
