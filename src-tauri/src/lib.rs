@@ -2371,6 +2371,7 @@ async fn track_face(
             initial,
             info.width,
             info.height,
+            info.fps,
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -2407,7 +2408,7 @@ async fn track_object(
         let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
         let app_progress = app.clone();
         track::track_object(
-            &ffmpeg_path, &input, start, end, initial, info.width, info.height,
+            &ffmpeg_path, &input, start, end, initial, info.width, info.height, info.fps,
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -2445,8 +2446,9 @@ async fn ocr_text_probe(
     .map_err(|e| e.to_string())?
 }
 
-/// 文字跟隨：確認樣式（可含 * ?）後 3fps 逐幀 OCR 定位＋位移補償；
-/// all_matches 時全畫面符合文字各一條軌道（Linux 無 OCR，前端隱藏入口）。
+/// 文字跟隨：確認樣式（可含 * ?）後固定 24fps 批次畫布 OCR 定位
+/// （源 fps 較低不超過源 fps）；all_matches 時全畫面符合文字各一條
+/// 軌道（Linux 無 OCR，前端隱藏入口）。
 #[tauri::command]
 async fn track_text(
     app: AppHandle,
@@ -2457,7 +2459,6 @@ async fn track_text(
     initial: track::FaceBox,
     pattern: Option<String>,
     all_matches: bool,
-    ocr_fps: Option<f64>,
 ) -> Result<track::FaceTrackResult, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -2470,9 +2471,7 @@ async fn track_text(
         let app_progress = app.clone();
         track::track_text(
             Some(&app), &ffmpeg_path, &input, start, end, initial, info.width, info.height,
-            pattern, all_matches,
-            // OCR fps 預設 24，源 fps 較低時不超過源 fps 取樣
-            if info.fps > 0.0 { ocr_fps.unwrap_or(24.0).min(info.fps) } else { ocr_fps.unwrap_or(24.0) },
+            pattern, all_matches, info.fps,
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -3713,17 +3712,17 @@ pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -
                 None, &ffmpeg_path, &input, 0.0, info.duration_secs,
                 initial, info.width, info.height,
                 if mode == "textall" { Some("目標*".to_string()) } else { None },
-                mode == "textall", 6.0, &progress,
+                mode == "textall", info.fps, &progress,
             )?
         } else if mode == "object" {
             track::track_object(
                 &ffmpeg_path, &input, 0.0, info.duration_secs,
-                initial, info.width, info.height, &progress,
+                initial, info.width, info.height, info.fps, &progress,
             )?
         } else {
             track::track_face(
                 &ffmpeg_path, &input, 0.0, info.duration_secs,
-                initial, info.width, info.height, &progress,
+                initial, info.width, info.height, info.fps, &progress,
             )?
         };
         serde_json::to_value(&result).map_err(|e| e.to_string())

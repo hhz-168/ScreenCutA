@@ -72,9 +72,8 @@ pub struct Settings {
     /// 跟丟行為 stay（停留最後位置，預設）| hide（該段暫時消失）。
     #[serde(default = "default_lost_behavior")]
     pub lost_behavior: String,
-    /// 文字跟隨 OCR 取樣率 fps（1–24，預設 6）：批次畫布每秒格數。
-    #[serde(default = "default_text_ocr_fps")]
-    pub text_ocr_fps: u32,
+    // v0.20.0：文字跟隨 fps 固定 24，textOcrFps 設定欄位移除；
+    // 舊設定檔的 textOcrFps 由 serde 未知欄位預設忽略，不壞。
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -155,15 +154,6 @@ fn default_lost_behavior() -> String {
     "stay".into()
 }
 
-fn default_text_ocr_fps() -> u32 {
-    24
-}
-
-/// 文字跟隨 OCR fps 正規化：1–24（24 為批次畫布上限概念）。
-pub fn normalize_text_ocr_fps(v: u32) -> u32 {
-    v.clamp(1, 24)
-}
-
 /// lost_behavior 未知值回 stay（停留最後位置）。
 pub fn normalize_lost_behavior(s: &str) -> &'static str {
     match s {
@@ -235,7 +225,6 @@ impl Default for Settings {
             export_format: default_export_format(),
             last_follow_kind: default_last_follow_kind(),
             lost_behavior: default_lost_behavior(),
-            text_ocr_fps: default_text_ocr_fps(),
         }
     }
 }
@@ -342,7 +331,6 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.export_format = normalize_export_format(&settings.export_format).into();
     settings.last_follow_kind = normalize_last_follow_kind(&settings.last_follow_kind).into();
     settings.lost_behavior = normalize_lost_behavior(&settings.lost_behavior).into();
-    settings.text_ocr_fps = normalize_text_ocr_fps(settings.text_ocr_fps);
     if !settings.magnifier_zoom.is_finite() {
         settings.magnifier_zoom = default_magnifier_zoom();
     }
@@ -479,6 +467,21 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(loaded.record_fps, 30);
         assert_eq!(loaded.tool_defaults, serde_json::json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_text_ocr_fps_ignored() {
+        // v0.20.0 移除 textOcrFps：舊設定含此欄位照常載入、存檔後消失
+        let dir = temp_dir("old-ocr-fps");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"recordFps":30,"textOcrFps":6}"#).unwrap();
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.record_fps, 30);
+        save_to_path(&path, &loaded).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("textOcrFps"), "存檔不應再寫 textOcrFps");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

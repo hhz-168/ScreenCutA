@@ -89,7 +89,6 @@
   let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
   let lastFollowKind = $state<"face" | "text" | "object">("face");
   let lostBehavior = $state<LostBehavior>("stay");
-  let textOcrFps = $state(24);
   // 文字跟隨確認框：先 OCR 一張，確認/修改文字（* ? 萬用）與全畫面開關後才跟隨
   let textConfirm = $state<{
     annId: string; from: number; fromCurrent: boolean;
@@ -353,7 +352,6 @@
         annRailCollapsed = st.annRailCollapsed ?? false;
         if (st.lastFollowKind) lastFollowKind = st.lastFollowKind;
         if (st.lostBehavior) lostBehavior = st.lostBehavior;
-        if (st.textOcrFps) textOcrFps = st.textOcrFps;
       })
       .catch(() => {});
     // 載入剪輯專案 sidecar（歷史剪刀圖示點擊即還原；無專案開新剪輯）
@@ -895,7 +893,7 @@
       const result = kind === "face"
         ? await api.trackFace(videoPath, from, ann.end, initial)
         : kind === "text"
-          ? await api.trackText(videoPath, from, ann.end, initial, textOpts?.pattern, textOpts?.all ?? false, textOcrFps)
+          ? await api.trackText(videoPath, from, ann.end, initial, textOpts?.pattern, textOpts?.all ?? false)
           : await api.trackObject(videoPath, from, ann.end, initial);
       if (result.coverage <= 0 || result.samples.length === 0) {
         onToast(kind === "object" ? $t.trim.annObjectFollowNone : $t.trim.annFaceFollowNone, true);
@@ -1519,16 +1517,6 @@
                     <option value="stay">{$t.trim.annLostStay}</option>
                     <option value="hide">{$t.trim.annLostHide}</option>
                   </select>
-                </label>
-                {/if}
-                {#if selectedFollowKind === "text"}<label class="inline small muted">{$t.trim.annTextOcrFps}
-                  <input type="number" min="1" max="24" step="1" style="width:56px" value={textOcrFps}
-                    aria-label={$t.trim.annTextOcrFps}
-                    onchange={(e) => {
-                      textOcrFps = Math.min(24, Math.max(1, Math.round(Number(e.currentTarget.value) || 24)));
-                      const next = textOcrFps;
-                      api.getSettings().then((st) => api.saveSettings({ ...st, textOcrFps: next })).catch(() => {});
-                    }} />
                 </label>
                 {/if}
                 {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
