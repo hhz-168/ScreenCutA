@@ -1682,7 +1682,135 @@ fn track_text_all(
     Ok(result)
 }
 
-/// 文字跟隨首幀 probe：框內擴 20% OCR，回傳辨識文字供使用者確認/修改
+/// 首幀 OCR 裁切區：框外擴 pad（夾回影格內）。
+fn expanded_region(init: FaceBox, fw: u32, fh: u32, pad_x: f64, pad_y: f64) -> (u32, u32, u32, u32) {
+    let cx = (init.x - pad_x).max(0.0) as u32;
+    let cy = (init.y - pad_y).max(0.0) as u32;
+    let cw = ((init.width + pad_x * 2.0).ceil() as u32)
+        .min(fw.saturating_sub(cx))
+        .max(1);
+    let ch = ((init.height + pad_y * 2.0).ceil() as u32)
+        .min(fh.saturating_sub(cy))
+        .max(1);
+    (cx, cy, cw, ch)
+}
+
+/// 從首幀 OCR 行（影格座標）挑屬於初始框的行：與框（外擴 15%+8px）
+/// 重疊者全取；都沒重疊時取中心最近且在合理距離內的一行
+/// （框與文字略偏移/整幀 OCR 時仍找得到，太遠的不誤認）。
+fn select_first_lines(lines: &[crate::ocr::OcrLine], init: FaceBox) -> Vec<crate::ocr::OcrLine> {
+    let pad_x = init.width * 0.15 + 8.0;
+    let pad_y = init.height * 0.15 + 8.0;
+    let (x0, y0) = (init.x - pad_x, init.y - pad_y);
+    let (x1, y1) = (init.x + init.width + pad_x, init.y + init.height + pad_y);
+    let overlapping: Vec<crate::ocr::OcrLine> = lines
+        .iter()
+        .filter(|l| {
+            !l.text.trim().is_empty()
+                && l.x < x1
+                && l.x + l.width > x0
+                && l.y < y1
+                && l.y + l.height > y0
+        })
+        .cloned()
+        .collect();
+    if !overlapping.is_empty() {
+        return overlapping;
+    }
+    let (icx, icy) = init.center();
+    let diag = (init.width.powi(2) + init.height.powi(2)).sqrt();
+    let max_dist = (diag * 1.5).max(160.0);
+    lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty())
+        .map(|l| {
+            let d = (l.x + l.width / 2.0 - icx).hypot(l.y + l.height / 2.0 - icy);
+            (d, l)
+        })
+        .filter(|(d, _)| *d <= max_dist)
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, l)| vec![l.clone()])
+        .unwrap_or_default()
+}
+
+/// 首幀取目標文字（v0.16.1 修「框內辨識不到文字」）：舊版只裁框外擴
+/// 20% 原尺寸 OCR 一次，框貼緊文字/字小/框略偏移時裁切太小或切到字，
+/// OneOCR 直接回空。改多段嘗試：①外擴（至少 24×16px）②大外擴
+/// （至少 64×40px）③整幀 OCR 找框附近行；裁切高 <72px 時放大到
+/// 約 96px 高再 OCR（小字），行座標映射回影格座標。
+/// 回傳 (文字, 選中行[影格座標])；全失敗回空文字由呼叫端決定。
+fn ocr_first_frame_text(
+    app: Option<&tauri::AppHandle>,
+    frame: &[u8],
+    fw: u32,
+    fh: u32,
+    init: FaceBox,
+) -> Result<(String, Vec<crate::ocr::OcrLine>), String> {
+    let regions = [
+        expanded_region(
+            init, fw, fh,
+            (init.width * 0.2).max(24.0),
+            (init.height * 0.2).max(16.0),
+        ),
+        expanded_region(
+            init, fw, fh,
+            (init.width * 0.6).max(64.0),
+            (init.height * 0.8).max(40.0),
+        ),
+        (0, 0, fw, fh),
+    ];
+    let mut tried: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for region in regions {
+        if tried.contains(&region) {
+            continue;
+        }
+        tried.push(region);
+        let (cx, cy, cw, ch) = region;
+        let crop = crop_rgb_rgba(frame, fw, region);
+        // 小裁切放大再 OCR：字高太小是 OneOCR 回空的主因之一
+        let factor = if ch < 72 {
+            ((96.0 / ch as f64).ceil() as u32).clamp(2, 4)
+        } else {
+            1
+        };
+        let img = if factor > 1 {
+            image::imageops::resize(
+                &crop,
+                cw * factor,
+                ch * factor,
+                image::imageops::FilterType::Lanczos3,
+            )
+        } else {
+            crop
+        };
+        let (_, lines) = crate::ocr::recognize_image(app, &img)?;
+        let global: Vec<crate::ocr::OcrLine> = lines
+            .into_iter()
+            .map(|l| crate::ocr::OcrLine {
+                text: l.text,
+                x: cx as f64 + l.x / factor as f64,
+                y: cy as f64 + l.y / factor as f64,
+                width: l.width / factor as f64,
+                height: l.height / factor as f64,
+                confidence: l.confidence,
+            })
+            .collect();
+        let selected = select_first_lines(&global, init);
+        let text = selected
+            .iter()
+            .map(|l| l.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !normalize_text(&text).is_empty() {
+            return Ok((text, selected));
+        }
+    }
+    Ok((String::new(), Vec::new()))
+}
+
+/// 文字跟隨首幀 probe：框內 OCR（多段擴張/放大/整幀，見
+/// ocr_first_frame_text），回傳辨識文字供使用者確認/修改
 /// （可加 * ? 萬用字元）後再正式跟隨。
 #[allow(clippy::too_many_arguments)]
 pub fn probe_text(
@@ -1710,22 +1838,11 @@ pub fn probe_text(
         width: initial.width * sx,
         height: initial.height * sy,
     };
-    let pad_x = init.width * 0.2;
-    let pad_y = init.height * 0.2;
-    let cx = (init.x - pad_x).max(0.0) as u32;
-    let cy = (init.y - pad_y).max(0.0) as u32;
-    let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
-    let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
-    let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
-    let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
-    let text = lines
-        .iter()
-        .map(|l| l.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let (text, _) = ocr_first_frame_text(app, &first, fw, fh, init)?;
     if normalize_text(&text).is_empty() {
-        return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+        return Err(
+            "框內辨識不到文字：可放大框住整行文字再試，或直接手動輸入要跟隨的文字".into(),
+        );
     }
     Ok(text)
 }
@@ -1782,20 +1899,7 @@ fn track_text_ocr(
         stdout
             .read_exact(&mut first)
             .map_err(|_| "抽不到影格，無法跟隨".to_string())?;
-        let pad_x = init.width * 0.2;
-        let pad_y = init.height * 0.2;
-        let cx = (init.x - pad_x).max(0.0) as u32;
-        let cy = (init.y - pad_y).max(0.0) as u32;
-        let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
-        let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
-        let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
-        let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
-        let ocr_text = lines
-            .iter()
-            .map(|l| l.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (ocr_text, lines) = ocr_first_frame_text(app, &first, fw, fh, init)?;
         // 使用者確認/修改過的比對樣式（可含 * ?）優先；未提供用首幀 OCR 文字
         let text = pattern
             .as_deref()
@@ -1805,13 +1909,13 @@ fn track_text_ocr(
         if normalize_pattern(&text).is_empty()
             || normalize_pattern(&text).chars().all(|c| c == '*')
         {
-            return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+            return Err("框內辨識不到文字：可放大框住整行文字再試，或直接手動輸入要跟隨的文字".into());
         }
         let mut union: Option<FaceBox> = None;
         for l in &lines {
             let b = FaceBox {
-                x: cx as f64 + l.x,
-                y: cy as f64 + l.y,
+                x: l.x,
+                y: l.y,
                 width: l.width,
                 height: l.height,
             };
@@ -2101,20 +2205,7 @@ fn track_text_det(
         stdout
             .read_exact(&mut first)
             .map_err(|_| "抽不到影格，無法跟隨".to_string())?;
-        let pad_x = init.width * 0.2;
-        let pad_y = init.height * 0.2;
-        let cx = (init.x - pad_x).max(0.0) as u32;
-        let cy = (init.y - pad_y).max(0.0) as u32;
-        let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
-        let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
-        let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
-        let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
-        let ocr_text = lines
-            .iter()
-            .map(|l| l.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (ocr_text, lines) = ocr_first_frame_text(app, &first, fw, fh, init)?;
         let text = pattern
             .as_deref()
             .map(|p| p.trim().to_string())
@@ -2123,13 +2214,13 @@ fn track_text_det(
         if normalize_pattern(&text).is_empty()
             || normalize_pattern(&text).chars().all(|c| c == '*')
         {
-            return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+            return Err("框內辨識不到文字：可放大框住整行文字再試，或直接手動輸入要跟隨的文字".into());
         }
         let mut union: Option<FaceBox> = None;
         for l in &lines {
             let b = FaceBox {
-                x: cx as f64 + l.x,
-                y: cy as f64 + l.y,
+                x: l.x,
+                y: l.y,
                 width: l.width,
                 height: l.height,
             };
@@ -2453,6 +2544,33 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_region_and_line_selection() {
+        // 小框外擴至少 24x16（v0.16.1：舊 20% 對小框裁切太小 OCR 回空）
+        let init = FaceBox { x: 100.0, y: 100.0, width: 80.0, height: 24.0 };
+        let (x, y, w, h) = expanded_region(init, 1920, 1080, 24.0, 16.0);
+        assert_eq!((x, y, w, h), (76, 84, 128, 56));
+        // 貼邊夾回影格
+        let edge = FaceBox { x: 0.0, y: 1070.0, width: 100.0, height: 20.0 };
+        let (x, y, w, h) = expanded_region(edge, 1920, 1080, 64.0, 40.0);
+        assert!(x + w <= 1920 && y + h <= 1080);
+        let line = |text: &str, x: f64, y: f64| crate::ocr::OcrLine {
+            text: text.into(), x, y, width: 80.0, height: 24.0, confidence: None,
+        };
+        // 重疊行全取、鄰行不混入
+        let lines = vec![line("目標文字", 100.0, 100.0), line("鄰行", 100.0, 200.0)];
+        let sel = select_first_lines(&lines, init);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].text, "目標文字");
+        // 框略偏移無重疊：取最近行；太遠不誤認
+        let lines = vec![line("偏移行", 100.0, 140.0), line("遠行", 1500.0, 900.0)];
+        let sel = select_first_lines(&lines, init);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].text, "偏移行");
+        let lines = vec![line("遠行", 1500.0, 900.0)];
+        assert!(select_first_lines(&lines, init).is_empty());
+    }
+
+    #[test]
     fn det_box_pick_and_map() {
         let base = FaceBox { x: 100.0, y: 100.0, width: 200.0, height: 40.0 };
         let boxes = vec![
@@ -2494,6 +2612,26 @@ mod tests {
             ocr.samples.first().map(|s| s.x).unwrap_or(0.0),
             ocr.samples.last().map(|s| s.x).unwrap_or(0.0));
         assert!(det.coverage > 0.8, "偵測覆蓋率過低");
+    }
+
+    /// 手動 demo（v0.16.1）：小字緊框首幀 probe 辨識成功＋跟隨。
+    /// SCA_DEMO_VIDEO 指向 1280x720、28px 繁中文字在 (100,300) 右移影片。
+    #[test]
+    #[ignore]
+    fn probe_small_tight_box_demo() {
+        let video = std::env::var("SCA_DEMO_VIDEO").unwrap();
+        let ffmpeg = PathBuf::from(std::env::var("SCA_FFMPEG").unwrap());
+        let input = PathBuf::from(&video);
+        // 緊貼文字的小框（舊版外擴 20% 裁切約 269x34 易回空）
+        let init = FaceBox { x: 100.0, y: 300.0, width: 224.0, height: 28.0 };
+        let text = probe_text(None, &ffmpeg, &input, 0.0, init, 1280, 720).unwrap();
+        println!("PROBE text={text}");
+        assert!(text.contains('繁') || text.contains('跟') || text.contains('測'),
+            "probe 辨識異常: {text}");
+        let r = track_text(None, &ffmpeg, &input, 0.0, 3.0, init, 1280, 720,
+            Some(text), false, &|_, _| {}).unwrap();
+        println!("TRACK coverage={:.2} frames={}/{}", r.coverage, r.detected_frames, r.total_frames);
+        assert!(r.coverage > 0.5, "跟隨覆蓋率過低");
     }
 
     #[test]

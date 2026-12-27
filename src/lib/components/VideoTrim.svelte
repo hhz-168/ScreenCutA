@@ -849,7 +849,10 @@
         const text = await api.ocrTextProbe(videoPath, from, initial);
         textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: text, all: false };
       } catch (e) {
+        // 首幀 OCR 辨識不到：開確認框讓使用者手動輸入要跟隨的文字
+        // （或取消後放大框再試），不只跳錯誤卡住
         onToast(String(e), true);
+        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: "", all: false };
       } finally {
         textProbing = false;
       }
