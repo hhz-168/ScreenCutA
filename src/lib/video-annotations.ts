@@ -15,7 +15,7 @@ export type VideoAnnKind =
   | "spotlight" | "subtitle" | "mosaic" | "blur";
 
 /** 跟隨種類（記在每個標註自己身上，不是全域上次）。 */
-export type FollowKind = "face" | "text" | "object";
+export type FollowKind = "none" | "face" | "text" | "object";
 
 export interface AnnKeyframe {
   /** 影片絕對時間（秒） */

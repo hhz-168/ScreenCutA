@@ -1544,12 +1544,21 @@ fn choose_all_targets(
         let db = (b.center().0 - icx).hypot(b.center().1 - icy);
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
+    // v0.18.2（Ken 全畫面後 blur 框下移）：offset 必須以「主目標行」
+    // （離使用者框最近者，排序後第一個）計算，不能用 base——base 是
+    // 首幀裁切 OCR 多行聯集，y 比主目標行小，套到全畫面每個目標
+    // 會整體下移。主目標框因此恰等於使用者框，其餘相對位移一致。
+    let _ = base;
+    let (ox, oy) = chosen
+        .first()
+        .map(|p| (init.x - p.x, init.y - p.y))
+        .unwrap_or((0.0, 0.0));
     chosen
         .into_iter()
         .map(|line| {
             let box0 = FaceBox {
-                x: line.x + (init.x - base.x),
-                y: line.y + (init.y - base.y),
+                x: line.x + ox,
+                y: line.y + oy,
                 width: init.width,
                 height: init.height,
             };
@@ -3063,6 +3072,22 @@ mod tests {
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].0.width, 600.0);
         assert_eq!(chosen[0].0.height, 160.0);
+    }
+
+    #[test]
+    fn choose_all_targets_no_down_shift() {
+        // base 為多行聯集（y=80，比主目標行 y=140 小 60）：
+        // 舊版 offset=init-base 使主框下移 60px（Ken v0.18.1 回報）。
+        let init = FaceBox { x: 100.0, y: 100.0, width: 600.0, height: 160.0 };
+        let base = FaceBox { x: 150.0, y: 80.0, width: 300.0, height: 100.0 };
+        let mk = |y: f64| crate::ocr::OcrLine {
+            text: "目標文字".into(), x: 150.0, y, width: 300.0, height: 40.0, confidence: None,
+        };
+        let chosen = choose_all_targets(&[mk(140.0), mk(500.0)], init, base, &normalize_pattern("目標文字"));
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].0.y, 100.0, "主目標框不得下移");
+        assert_eq!(chosen[0].0.x, 100.0);
+        assert_eq!(chosen[1].0.y, 460.0, "第二目標相對位移一致");
     }
 
     /// 手動 demo（v0.18.1）：全畫面雙目標批次畫布＋大框大小不變。

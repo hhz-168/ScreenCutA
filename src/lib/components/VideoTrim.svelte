@@ -122,7 +122,7 @@
   );
   // 跟隨種類記在每個標註自己身上：選哪個標註，selected 就顯示它用的種類；
   // 沒跟隨過的新標註（或舊專案無欄位）才用上次種類當預設。
-  const selectedFollowKind = $derived(selectedAnn?.followKind ?? lastFollowKind);
+  const selectedFollowKind = $derived(selectedAnn?.followKind ?? "none");
   // 點軌道跟丟缺口浮出的「從缺口重新跟隨」入口
   let gapPrompt = $state<{ annId: string; start: number; end: number; x: number; y: number } | null>(null);
 
@@ -693,6 +693,12 @@
     if (followable && trimMode === "edit") {
       items.push(
         {
+          label: $t.trim.annNoFollow,
+          checked: (ann.followKind ?? "none") === "none",
+          disabled: !!followProgress,
+          action: () => { selectedAnnId = ann.id; void stopFollow(); },
+        },
+        {
           label: $t.trim.annFaceFollow,
           disabled: !!followProgress,
           action: () => { selectedAnnId = ann.id; void startFollow("face", false); },
@@ -824,6 +830,20 @@
   }
 
 
+  /** 不自動跟隨：清軌道，標註固定在目前播放頭位置。 */
+  async function stopFollow() {
+    const ann = selectedAnn;
+    if (!ann || followProgress) return;
+    const { geometryAt } = await import("$lib/video-annotations");
+    const g = geometryAt(ann, current);
+    pushUndo();
+    anns = anns.map((a) => a.id === ann.id
+      ? { ...a, followKind: "none" as const, x: g.x, y: g.y, width: g.width, height: g.height, keyframes: [] }
+      : a);
+    const lr = { ...lostRanges }; delete lr[ann.id]; lostRanges = lr;
+    onToast($t.trim.annNoFollowDone);
+  }
+
   /** 跟隨：框住目標後分析區間，結果產生關鍵幀軌道。fromCurrent=從播放頭重新跟隨。 */
   async function startFollow(
     kind: "face" | "text" | "object",
@@ -944,7 +964,7 @@
     selectedAnnId = ann.id;
     selectedKf = null;
     seek(gp.start);
-    const kind = ann.followKind ?? lastFollowKind;
+    const kind = ann.followKind && ann.followKind !== "none" ? ann.followKind : lastFollowKind;
     if (kind === "text" && ann.followPattern) {
       // 沿用確認過的文字/萬用，不再跳確認框
       void startFollow("text", true, { pattern: ann.followPattern, all: ann.followAll ?? false }, gp.start);
@@ -1462,6 +1482,13 @@
                 <progress value={followProgress.done} max={Math.max(1, followProgress.total)}></progress>
                 <button class="small" onclick={() => api.cancelFaceTrack()}>{$t.trim.annFollowCancel}</button>
               {:else}
+                <span class="small muted">{$t.trim.annFollowMode}</span>
+                <button class={["small", selectedFollowKind === "none" && "active-toggle"]}
+                  onclick={() => stopFollow()}
+                  aria-pressed={selectedFollowKind === "none"}
+                  title={$t.trim.annNoFollowHint} aria-label={$t.trim.annNoFollow}>
+                  {$t.trim.annNoFollow}
+                </button>
                 <button class={["small", selectedFollowKind === "face" && "active-toggle"]}
                   onclick={() => startFollow("face", false)}
                   aria-pressed={selectedFollowKind === "face"}
@@ -1482,7 +1509,7 @@
                   title={$t.trim.annObjectFollowHint} aria-label={$t.trim.annObjectFollow}>
                   <BoxSelect size={15} />{$t.trim.annObjectFollow}
                 </button>
-                <label class="inline small muted">{$t.trim.annLostBehavior}
+                {#if selectedFollowKind !== "none"}<label class="inline small muted">{$t.trim.annLostBehavior}
                   <select value={lostBehavior} aria-label={$t.trim.annLostBehavior}
                     onchange={(e) => {
                       lostBehavior = e.currentTarget.value as LostBehavior;
@@ -1493,7 +1520,8 @@
                     <option value="hide">{$t.trim.annLostHide}</option>
                   </select>
                 </label>
-                <label class="inline small muted">{$t.trim.annTextOcrFps}
+                {/if}
+                {#if selectedFollowKind === "text"}<label class="inline small muted">{$t.trim.annTextOcrFps}
                   <input type="number" min="1" max="24" step="1" style="width:56px" value={textOcrFps}
                     aria-label={$t.trim.annTextOcrFps}
                     onchange={(e) => {
@@ -1502,6 +1530,7 @@
                       api.getSettings().then((st) => api.saveSettings({ ...st, textOcrFps: next })).catch(() => {});
                     }} />
                 </label>
+                {/if}
                 {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
                   <span class="lost-hint small" role="status">{$t.trim.annLostHint}</span>
                 {/if}
