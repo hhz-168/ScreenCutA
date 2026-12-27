@@ -1742,7 +1742,7 @@ pub fn probe_text(
 /// pipeline 平行預載（載入不再串行化）。
 /// OCR 不可用（Linux）由呼叫端先擋；此處引擎錯誤直接回報。
 #[allow(clippy::too_many_arguments)]
-pub fn track_text(
+fn track_text_ocr(
     app: Option<&tauri::AppHandle>,
     ffmpeg: &PathBuf,
     input: &PathBuf,
@@ -1984,6 +1984,257 @@ pub fn track_text(
     Ok(result)
 }
 
+/// 文字跟隨入口（v0.16.0）：單一目標優先偵測網路逐幀追框
+/// （PP-OCRv5 det + ort，搜尋區裁切）＋每 6 幀（1 秒）OCR 錨點
+/// 確認身分/換句；全畫面符合、偵測不可用或偵測路徑失敗時降級
+/// 回逐幀 OCR 版（track_text_ocr），不假裝。Linux 無 OCR 入口
+/// 維持隱藏（偵測只知有文字、無法確認是哪一句，Ken 先前定案）。
+#[allow(clippy::too_many_arguments)]
+pub fn track_text(
+    app: Option<&tauri::AppHandle>,
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+    pattern: Option<String>,
+    all_matches: bool,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    if all_matches || !crate::textdet::available() {
+        return track_text_ocr(
+            app, ffmpeg, input, start, end, initial, video_w, video_h,
+            pattern, all_matches, on_progress,
+        );
+    }
+    match track_text_det(
+        app, ffmpeg, input, start, end, initial, video_w, video_h,
+        pattern.clone(), on_progress,
+    ) {
+        Ok(r) => Ok(r),
+        Err(e) if e == "已取消跟隨" => Err(e),
+        // 偵測路徑失敗（模型/推論/首幀校準）降級逐幀 OCR 重跑
+        Err(_) => track_text_ocr(
+            app, ffmpeg, input, start, end, initial, video_w, video_h,
+            pattern, all_matches, on_progress,
+        ),
+    }
+}
+
+/// 偵測框 → 標註框（偏移/尺寸比沿用初始關係，比照 associate_text）。
+fn map_det_box(det: FaceBox, init: FaceBox, det_base: FaceBox) -> FaceBox {
+    let ratio_w = if det_base.width > 0.0 {
+        (det.width / det_base.width).clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let ratio_h = if det_base.height > 0.0 {
+        (det.height / det_base.height).clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    FaceBox {
+        x: det.x + (init.x - det_base.x) * ratio_w,
+        y: det.y + (init.y - det_base.y) * ratio_h,
+        width: init.width * ratio_w,
+        height: init.height * ratio_h,
+    }
+}
+
+/// 在偵測框中挑目標：中心離預測近、尺寸與初始相近者勝。
+fn pick_det_box(
+    boxes: &[FaceBox],
+    predicted: (f64, f64),
+    det_base: FaceBox,
+) -> Option<FaceBox> {
+    let diag = (det_base.width.powi(2) + det_base.height.powi(2)).sqrt().max(40.0);
+    boxes
+        .iter()
+        .filter(|b| {
+            let rw = b.width / det_base.width.max(1.0);
+            let rh = b.height / det_base.height.max(1.0);
+            (0.35..=2.8).contains(&rw) && (0.35..=2.8).contains(&rh)
+        })
+        .map(|b| {
+            let (cx, cy) = b.center();
+            let dist = (cx - predicted.0).hypot(cy - predicted.1);
+            (*b, dist)
+        })
+        .filter(|(_, dist)| *dist <= diag * 2.5)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(b, _)| b)
+}
+
+/// OCR 錨點間隔（幀）：6fps 每 6 幀 = 每秒確認一次身分。
+const TEXT_ANCHOR_EVERY: usize = 6;
+
+#[allow(clippy::too_many_arguments)]
+fn track_text_det(
+    app: Option<&tauri::AppHandle>,
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+    pattern: Option<String>,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    CANCEL.store(false, Ordering::SeqCst);
+    crate::ocr::prewarm(app, 1);
+    let (mut child, mut stdout, fw, fh, total, sx, sy) = spawn_frame_stream(
+        ffmpeg, input, start, end, TEXT_FPS, video_w, video_w, video_h,
+    )?;
+    let frame_bytes = (fw * fh * 3) as usize;
+    let init = FaceBox {
+        x: initial.x * sx,
+        y: initial.y * sy,
+        width: initial.width * sx,
+        height: initial.height * sy,
+    };
+    let run = |stdout: &mut std::process::ChildStdout| -> Result<FaceTrackResult, String> {
+        // 首幀 OCR 取目標文字與行 bbox（身分來源，與 OCR 版相同）
+        let mut first = vec![0u8; frame_bytes];
+        stdout
+            .read_exact(&mut first)
+            .map_err(|_| "抽不到影格，無法跟隨".to_string())?;
+        let pad_x = init.width * 0.2;
+        let pad_y = init.height * 0.2;
+        let cx = (init.x - pad_x).max(0.0) as u32;
+        let cy = (init.y - pad_y).max(0.0) as u32;
+        let cw = ((init.width + pad_x * 2.0) as u32).min(fw.saturating_sub(cx)).max(1);
+        let ch = ((init.height + pad_y * 2.0) as u32).min(fh.saturating_sub(cy)).max(1);
+        let crop = crop_rgb_rgba(&first, fw, (cx, cy, cw, ch));
+        let (_, lines) = crate::ocr::recognize_image(app, &crop)?;
+        let ocr_text = lines
+            .iter()
+            .map(|l| l.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = pattern
+            .as_deref()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !normalize_pattern(p).is_empty())
+            .unwrap_or(ocr_text);
+        if normalize_pattern(&text).is_empty()
+            || normalize_pattern(&text).chars().all(|c| c == '*')
+        {
+            return Err("框內辨識不到文字，請確認框住的是文字區域".into());
+        }
+        let mut union: Option<FaceBox> = None;
+        for l in &lines {
+            let b = FaceBox {
+                x: cx as f64 + l.x,
+                y: cy as f64 + l.y,
+                width: l.width,
+                height: l.height,
+            };
+            union = Some(match union {
+                None => b,
+                Some(u) => FaceBox {
+                    x: u.x.min(b.x),
+                    y: u.y.min(b.y),
+                    width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
+                    height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
+                },
+            });
+        }
+        let base = union.unwrap_or(init);
+        let target_norm = normalize_pattern(&text);
+        // 首幀偵測校準 det_base（偵測框與 OCR 行框系統性差異在此吸收）
+        let region0 = search_region(init.center(), init, (0.0, 0.0), 1, fw, fh);
+        let boxes0 = crate::textdet::detect_boxes(&first, fw, fh, region0)?;
+        let det_base = pick_det_box(&boxes0, base.center(), base)
+            .ok_or("首幀偵測不到文字框，降級 OCR")?;
+        let mut tracked: Vec<(FaceBox, bool)> = vec![(init, true)];
+        let mut last = init;
+        let mut velocity = (0.0f64, 0.0f64);
+        let mut prev_hash = frame_hash(&first);
+        let mut prev_found = true;
+        let mut lost_streak = 0usize;
+        on_progress(1.min(total), total);
+        let mut idx = 0usize;
+        loop {
+            if CANCEL.load(Ordering::SeqCst) {
+                return Err("已取消跟隨".into());
+            }
+            let mut frame = vec![0u8; frame_bytes];
+            if stdout.read_exact(&mut frame).is_err() {
+                break;
+            }
+            idx += 1;
+            let h = frame_hash(&frame);
+            if h == prev_hash {
+                tracked.push((last, prev_found));
+                on_progress((idx + 1).min(total), total);
+                continue;
+            }
+            prev_hash = h;
+            let (lx, ly) = last.center();
+            let pred = (lx + velocity.0, ly + velocity.1);
+            let is_anchor = idx % TEXT_ANCHOR_EVERY == 0;
+            let found: Option<FaceBox> = if is_anchor || lost_streak >= TEXT_ANCHOR_EVERY {
+                // OCR 錨點：搜尋區裁切辨識確認身分；跟丟久了整幀重找
+                let region = if lost_streak >= TEXT_ANCHOR_EVERY {
+                    (0, 0, fw, fh)
+                } else {
+                    search_region(pred, init, velocity, 1, fw, fh)
+                };
+                let img = crop_rgb_rgba(&frame, fw, region);
+                match crate::ocr::recognize_image(app, &img) {
+                    Ok((_, mut lines)) => {
+                        for l in &mut lines {
+                            l.x += region.0 as f64;
+                            l.y += region.1 as f64;
+                        }
+                        associate_text(&lines, &target_norm, pred, init, base)
+                            .map(|(b, _)| b)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                let region = search_region(pred, init, velocity, 1, fw, fh);
+                let boxes = crate::textdet::detect_boxes(&frame, fw, fh, region)?;
+                // 預測換算到偵測框座標系：標註中心偏移近似
+                let det_pred = (
+                    pred.0 + (det_base.x - init.x),
+                    pred.1 + (det_base.y - init.y),
+                );
+                pick_det_box(&boxes, det_pred, det_base)
+                    .map(|b| map_det_box(b, init, det_base))
+            };
+            match found {
+                Some(next) => {
+                    let (nx, ny) = next.center();
+                    velocity = (nx - lx, ny - ly);
+                    last = next;
+                    prev_found = true;
+                    lost_streak = 0;
+                    tracked.push((next, true));
+                }
+                None => {
+                    velocity = (0.0, 0.0);
+                    prev_found = false;
+                    lost_streak += 1;
+                    tracked.push((last, false));
+                }
+            }
+            on_progress((idx + 1).min(total), total);
+        }
+        Ok(build_result(tracked, start, end, TEXT_FPS, sx, sy, Some(text)))
+    };
+    let result = run(&mut stdout);
+    let _ = child.kill();
+    let _ = child.wait();
+    let result = result?;
+    on_progress(result.total_frames, result.total_frames);
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2199,6 +2450,50 @@ mod tests {
         assert_eq!(img.dimensions(), (1, 1));
         let img = crop_rgb_rgba(&rgb[..5], 4, (0, 0, 4, 2));
         assert!(img.width() >= 1 && img.height() >= 1);
+    }
+
+    #[test]
+    fn det_box_pick_and_map() {
+        let base = FaceBox { x: 100.0, y: 100.0, width: 200.0, height: 40.0 };
+        let boxes = vec![
+            FaceBox { x: 800.0, y: 400.0, width: 200.0, height: 40.0 },
+            FaceBox { x: 150.0, y: 100.0, width: 200.0, height: 40.0 },
+            FaceBox { x: 150.0, y: 100.0, width: 20.0, height: 10.0 },
+        ];
+        let picked = pick_det_box(&boxes, (250.0, 120.0), base).unwrap();
+        assert_eq!(picked.x, 150.0);
+        let init = FaceBox { x: 90.0, y: 95.0, width: 220.0, height: 50.0 };
+        let mapped = map_det_box(picked, init, base);
+        assert_eq!(mapped.x, 140.0);
+        assert_eq!(mapped.width, 220.0);
+    }
+
+    /// 手動 demo：SCA_DEMO_VIDEO/FFMPEG 環境變數指向移動文字影片，
+    /// 對比偵測版與逐幀 OCR 版覆蓋率/耗時（cargo test -- --ignored）。
+    #[test]
+    #[ignore]
+    fn det_vs_ocr_demo() {
+        let video = std::env::var("SCA_DEMO_VIDEO").unwrap();
+        let ffmpeg = PathBuf::from(std::env::var("SCA_FFMPEG").unwrap());
+        let input = PathBuf::from(&video);
+        let init = FaceBox { x: 190.0, y: 470.0, width: 580.0, height: 80.0 };
+        let t0 = std::time::Instant::now();
+        let det = track_text(None, &ffmpeg, &input, 0.0, 10.0, init, 1920, 1080,
+            Some("繁體中文跟隨測試字幕".into()), false, &|_, _| {}).unwrap();
+        let det_ms = t0.elapsed().as_millis();
+        let t0 = std::time::Instant::now();
+        let ocr = track_text_ocr(None, &ffmpeg, &input, 0.0, 10.0, init, 1920, 1080,
+            Some("繁體中文跟隨測試字幕".into()), false, &|_, _| {}).unwrap();
+        let ocr_ms = t0.elapsed().as_millis();
+        println!("DET coverage={:.2} frames={}/{} {}ms first_x={:.0} last_x={:.0}",
+            det.coverage, det.detected_frames, det.total_frames, det_ms,
+            det.samples.first().map(|s| s.x).unwrap_or(0.0),
+            det.samples.last().map(|s| s.x).unwrap_or(0.0));
+        println!("OCR coverage={:.2} frames={}/{} {}ms first_x={:.0} last_x={:.0}",
+            ocr.coverage, ocr.detected_frames, ocr.total_frames, ocr_ms,
+            ocr.samples.first().map(|s| s.x).unwrap_or(0.0),
+            ocr.samples.last().map(|s| s.x).unwrap_or(0.0));
+        assert!(det.coverage > 0.8, "偵測覆蓋率過低");
     }
 
     #[test]
