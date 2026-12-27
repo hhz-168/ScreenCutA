@@ -50,6 +50,7 @@ export interface VideoAnnotation {
   /** 文字跟隨確認過的文字/萬用 pattern（缺口重新跟隨沿用，不再跳確認框） */
   followPattern?: string;
   /** 文字跟隨全畫面開關（缺口重新跟隨沿用） */
+  /** 舊專案相容欄位（v0.19.0 起文字跟隨永遠全畫面，語意忽略）。 */
   followAll?: boolean;
 }
 

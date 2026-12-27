@@ -1504,10 +1504,6 @@ function fmtElapsed(s: number): string {
           </select>
         </label>
         <label class="field">
-          <span>{$t.settings.textOcrFps}</span>
-          <input type="number" min="1" max="24" step="1" bind:value={settings.textOcrFps} />
-        </label>
-        <label class="field">
           <span>{$t.settings.language}</span>
           <select bind:value={settings.language}>
             <option value="zh-TW">繁體中文</option>
