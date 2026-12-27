@@ -89,11 +89,12 @@
   let lostRanges = $state<Record<string, { start: number; end: number }[]>>({});
   let lastFollowKind = $state<"face" | "text" | "object">("face");
   let lostBehavior = $state<LostBehavior>("stay");
-  // 文字跟隨確認框：先 OCR 一張，確認/修改文字（* ? 萬用）後全畫面跟隨
+  let textOcrFps = $state(24);
+  // 文字跟隨確認框：先 OCR 一張，確認/修改文字（* ? 萬用）與全畫面開關後才跟隨
   let textConfirm = $state<{
     annId: string; from: number; fromCurrent: boolean;
     initial: { x: number; y: number; width: number; height: number };
-    pattern: string;
+    pattern: string; all: boolean;
   } | null>(null);
   let textProbing = $state(false);
   // 文字跟隨需平台 OCR；Linux 無內建 OCR，入口完全不出現
@@ -352,6 +353,7 @@
         annRailCollapsed = st.annRailCollapsed ?? false;
         if (st.lastFollowKind) lastFollowKind = st.lastFollowKind;
         if (st.lostBehavior) lostBehavior = st.lostBehavior;
+        if (st.textOcrFps) textOcrFps = st.textOcrFps;
       })
       .catch(() => {});
     // 載入剪輯專案 sidecar（歷史剪刀圖示點擊即還原；無專案開新剪輯）
@@ -846,7 +848,7 @@
   async function startFollow(
     kind: "face" | "text" | "object",
     fromCurrent = false,
-    textOpts?: { pattern: string },
+    textOpts?: { pattern: string; all: boolean },
     fromTime?: number,
   ) {
     const ann = selectedAnn;
@@ -867,24 +869,24 @@
       textProbing = true;
       try {
         const text = await api.ocrTextProbe(videoPath, from, initial);
-        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: text };
+        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: text, all: false };
       } catch (e) {
         // 首幀 OCR 辨識不到：開確認框讓使用者手動輸入要跟隨的文字
         // （或取消後放大框再試），不只跳錯誤卡住
         onToast(String(e), true);
-        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: "" };
+        textConfirm = { annId: ann.id, from, fromCurrent, initial, pattern: "", all: false };
       } finally {
         textProbing = false;
       }
       return;
     }
-    // 種類記在這個標註身上（文字連確認過的 pattern 一起記，缺口重跟沿用）。
+    // 種類記在這個標註身上（文字連確認過的 pattern/全畫面一起記，缺口重跟沿用）。
     // 後續 applyTrack/clone 必須用 annWithKind，否則舊 ann 覆寫會把 followKind 洗掉（v0.15.9 修）。
     const annWithKind: VideoAnnotation = {
       ...ann,
       followKind: kind,
       ...(kind === "text" && textOpts
-        ? { followPattern: textOpts.pattern }
+        ? { followPattern: textOpts.pattern, followAll: textOpts.all }
         : {}),
     };
     anns = anns.map((a) => a.id === ann.id ? annWithKind : a);
@@ -893,7 +895,7 @@
       const result = kind === "face"
         ? await api.trackFace(videoPath, from, ann.end, initial)
         : kind === "text"
-          ? await api.trackText(videoPath, from, ann.end, initial, textOpts?.pattern)
+          ? await api.trackText(videoPath, from, ann.end, initial, textOpts?.pattern, textOpts?.all ?? false, textOcrFps)
           : await api.trackObject(videoPath, from, ann.end, initial);
       if (result.coverage <= 0 || result.samples.length === 0) {
         onToast(kind === "object" ? $t.trim.annObjectFollowNone : $t.trim.annFaceFollowNone, true);
@@ -911,7 +913,7 @@
           width: sm.width + dw, height: sm.height + dh,
         };
       });
-      if (kind === "text" && result.tracks && result.tracks.length > 0) {
+      if (kind === "text" && textOpts?.all && result.tracks && result.tracks.length > 0) {
         // 全畫面：第一條套原標註，其餘各複製一份標註套軌道
         const clones = result.tracks.slice(1).map((tr) => {
           const clone = duplicateVideoAnn(annWithKind, 0);
@@ -923,7 +925,7 @@
         for (const c of clones) lr[c.ann.id] = c.lost;
         lostRanges = lr;
         onToast(fmt($t.trim.annTextFollowAllDone, {
-          text: result.targetText ?? textOpts?.pattern ?? "",
+          text: result.targetText ?? textOpts.pattern,
           count: result.tracks.length,
         }));
         seek(ann.start);
@@ -965,7 +967,7 @@
     const kind = ann.followKind && ann.followKind !== "none" ? ann.followKind : lastFollowKind;
     if (kind === "text" && ann.followPattern) {
       // 沿用確認過的文字/萬用，不再跳確認框
-      void startFollow("text", true, { pattern: ann.followPattern }, gp.start);
+      void startFollow("text", true, { pattern: ann.followPattern, all: ann.followAll ?? false }, gp.start);
     } else {
       void startFollow(kind, true, undefined, gp.start);
     }
@@ -1519,6 +1521,16 @@
                   </select>
                 </label>
                 {/if}
+                {#if selectedFollowKind === "text"}<label class="inline small muted">{$t.trim.annTextOcrFps}
+                  <input type="number" min="1" max="24" step="1" style="width:56px" value={textOcrFps}
+                    aria-label={$t.trim.annTextOcrFps}
+                    onchange={(e) => {
+                      textOcrFps = Math.min(24, Math.max(1, Math.round(Number(e.currentTarget.value) || 24)));
+                      const next = textOcrFps;
+                      api.getSettings().then((st) => api.saveSettings({ ...st, textOcrFps: next })).catch(() => {});
+                    }} />
+                </label>
+                {/if}
                 {#if (lostRanges[selectedAnn.id]?.length ?? 0) > 0}
                   <span class="lost-hint small" role="status">{$t.trim.annLostHint}</span>
                 {/if}
@@ -1577,17 +1589,21 @@
                 if (isImeComposing(e)) return;
                 if (e.key === "Enter") {
                   const tc = textConfirm; textConfirm = null;
-                  if (tc && tc.pattern.trim()) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim() });
+                  if (tc && tc.pattern.trim()) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim(), all: tc.all });
                 } else if (e.key === "Escape") textConfirm = null;
               }}
             />
             <p class="muted small">{$t.trim.annTextConfirmHint}</p>
+            <label class="text-confirm-all" title={$t.trim.annTextConfirmAllHint}>
+              <input type="checkbox" bind:checked={textConfirm.all} />
+              {$t.trim.annTextConfirmAll}
+            </label>
             <div class="row text-confirm-actions">
               <button onclick={() => (textConfirm = null)}>{$t.trim.annTextConfirmCancel}</button>
               <button class="primary" disabled={!textConfirm.pattern.trim()}
                 onclick={() => {
                   const tc = textConfirm; textConfirm = null;
-                  if (tc) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim() });
+                  if (tc) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim(), all: tc.all });
                 }}>{$t.trim.annTextConfirmStart}</button>
             </div>
           </div>
@@ -2271,6 +2287,7 @@
   }
   .text-confirm h3 { margin: 0; font-size: 15px; }
   .text-confirm-input { width: 100%; font-size: 16px; padding: 8px 10px; box-sizing: border-box; }
+  .text-confirm-all { display: flex; align-items: center; gap: 8px; cursor: pointer; }
   .text-confirm-actions { justify-content: flex-end; gap: 8px; }
   /* 跟丟缺口：深底紅斜紋＋紅框，一眼看出這段標註消失、要自己補 */
   .lost-seg {

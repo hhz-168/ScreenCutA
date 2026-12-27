@@ -72,7 +72,9 @@ pub struct Settings {
     /// 跟丟行為 stay（停留最後位置，預設）| hide（該段暫時消失）。
     #[serde(default = "default_lost_behavior")]
     pub lost_behavior: String,
-    // v0.19.0 起文字跟隨 fps 固定 min(24, 源 fps)，舊設定 textOcrFps 忽略。
+    /// 文字跟隨 OCR 取樣率 fps（1–24，預設 6）：批次畫布每秒格數。
+    #[serde(default = "default_text_ocr_fps")]
+    pub text_ocr_fps: u32,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -153,6 +155,15 @@ fn default_lost_behavior() -> String {
     "stay".into()
 }
 
+fn default_text_ocr_fps() -> u32 {
+    24
+}
+
+/// 文字跟隨 OCR fps 正規化：1–24（24 為批次畫布上限概念）。
+pub fn normalize_text_ocr_fps(v: u32) -> u32 {
+    v.clamp(1, 24)
+}
+
 /// lost_behavior 未知值回 stay（停留最後位置）。
 pub fn normalize_lost_behavior(s: &str) -> &'static str {
     match s {
@@ -224,6 +235,7 @@ impl Default for Settings {
             export_format: default_export_format(),
             last_follow_kind: default_last_follow_kind(),
             lost_behavior: default_lost_behavior(),
+            text_ocr_fps: default_text_ocr_fps(),
         }
     }
 }
@@ -330,6 +342,7 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.export_format = normalize_export_format(&settings.export_format).into();
     settings.last_follow_kind = normalize_last_follow_kind(&settings.last_follow_kind).into();
     settings.lost_behavior = normalize_lost_behavior(&settings.lost_behavior).into();
+    settings.text_ocr_fps = normalize_text_ocr_fps(settings.text_ocr_fps);
     if !settings.magnifier_zoom.is_finite() {
         settings.magnifier_zoom = default_magnifier_zoom();
     }
