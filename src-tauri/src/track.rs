@@ -1402,22 +1402,14 @@ fn associate_text(
     let diag = (init.width.powi(2) + init.height.powi(2)).sqrt().max(40.0);
     let candidates = candidates_from_lines(lines);
     let (line, sim) = pick_text_candidate(&candidates, target_norm, predicted, diag)?;
-    let ratio_w = if base.width > 0.0 {
-        (line.width / base.width).clamp(0.5, 2.0)
-    } else {
-        1.0
-    };
-    let ratio_h = if base.height > 0.0 {
-        (line.height / base.height).clamp(0.5, 2.0)
-    } else {
-        1.0
-    };
+    // v0.18.1（Ken）：只跟位置（相對 offset），框寬高保留使用者設定，
+    // 不被 OCR 行框比例覆蓋——故意把框設大不會被自動縮小。
     Some((
         FaceBox {
-            x: line.x + (init.x - base.x) * ratio_w,
-            y: line.y + (init.y - base.y) * ratio_h,
-            width: init.width * ratio_w,
-            height: init.height * ratio_h,
+            x: line.x + (init.x - base.x),
+            y: line.y + (init.y - base.y),
+            width: init.width,
+            height: init.height,
         },
         sim,
     ))
@@ -1506,6 +1498,66 @@ fn ocr_frames_parallel(
 }
 
 
+/// 全畫面首幀挑目標：符合樣式的文字去重疊（包含比>0.5 視為同一處）、
+/// 上限 20、離使用者框最近者排第一。回傳 (標註框, 文字行框) 清單，
+/// 標註框大小保留使用者設定、位置移到該處文字（v0.18.1）。
+fn choose_all_targets(
+    lines: &[crate::ocr::OcrLine],
+    init: FaceBox,
+    base: FaceBox,
+    target_norm: &str,
+) -> Vec<(FaceBox, FaceBox)> {
+    let mut cands: Vec<(f64, FaceBox)> = candidates_from_lines(lines)
+        .into_iter()
+        .map(|(t, b)| (pattern_similarity(&normalize_text(&t), target_norm), b))
+        .filter(|(sim, _)| *sim >= TEXT_SIM_THRESHOLD)
+        .collect();
+    let (icx, icy) = init.center();
+    // 同相似度優先小框（單行優於多行聯集）
+    cands.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                (a.1.width * a.1.height)
+                    .partial_cmp(&(b.1.width * b.1.height))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let overlap_ratio = |a: &FaceBox, b: &FaceBox| -> f64 {
+        let x0 = a.x.max(b.x);
+        let y0 = a.y.max(b.y);
+        let x1 = (a.x + a.width).min(b.x + b.width);
+        let y1 = (a.y + a.height).min(b.y + b.height);
+        if x1 <= x0 || y1 <= y0 { return 0.0; }
+        let inter = (x1 - x0) * (y1 - y0);
+        inter / (a.width * a.height).min(b.width * b.height).max(1.0)
+    };
+    let mut chosen: Vec<FaceBox> = Vec::new();
+    for (_, b) in cands {
+        if chosen.iter().all(|c| overlap_ratio(c, &b) <= 0.5) {
+            chosen.push(b);
+            if chosen.len() >= 20 { break; }
+        }
+    }
+    chosen.sort_by(|a, b| {
+        let da = (a.center().0 - icx).hypot(a.center().1 - icy);
+        let db = (b.center().0 - icx).hypot(b.center().1 - icy);
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    chosen
+        .into_iter()
+        .map(|line| {
+            let box0 = FaceBox {
+                x: line.x + (init.x - base.x),
+                y: line.y + (init.y - base.y),
+                width: init.width,
+                height: init.height,
+            };
+            (box0, line)
+        })
+        .collect()
+}
+
 /// 全畫面文字跟隨：首幀整幀 OCR 找所有符合樣式的文字（去重疊、上限 20），
 /// 之後逐幀整幀 OCR 一次、多目標共用辨識結果各自關聯。
 #[allow(clippy::too_many_arguments)]
@@ -1539,71 +1591,18 @@ fn track_text_all(
     }
     let full = crop_rgb_rgba(&first, fw, (0, 0, fw, fh));
     let (_, lines) = crate::ocr::recognize_image(app, &full)?;
-    let mut cands: Vec<(f64, FaceBox)> = candidates_from_lines(&lines)
-        .into_iter()
-        .map(|(t, b)| (pattern_similarity(&normalize_text(&t), target_norm), b))
-        .filter(|(sim, _)| *sim >= TEXT_SIM_THRESHOLD)
-        .collect();
-    // 高相似優先，同分取離使用者框近者；去重疊（IoU>0.3 視為同一處）
-    let (icx, icy) = init.center();
-    cands.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                let da = (a.1.center().0 - icx).hypot(a.1.center().1 - icy);
-                let db = (b.1.center().0 - icx).hypot(b.1.center().1 - icy);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
-    // 重疊判定用包含比（交集/較小面積）：多行組合聯集框包住單行時
-    // IoU 很低但包含比高，須視為同一處，否則同一文字產生重複軌道。
-    let overlap_ratio = |a: &FaceBox, b: &FaceBox| -> f64 {
-        let x0 = a.x.max(b.x);
-        let y0 = a.y.max(b.y);
-        let x1 = (a.x + a.width).min(b.x + b.width);
-        let y1 = (a.y + a.height).min(b.y + b.height);
-        if x1 <= x0 || y1 <= y0 { return 0.0; }
-        let inter = (x1 - x0) * (y1 - y0);
-        inter / (a.width * a.height).min(b.width * b.height).max(1.0)
-    };
-    // 同相似度優先小框（單行優於多行聯集）
-    cands.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                (a.1.width * a.1.height)
-                    .partial_cmp(&(b.1.width * b.1.height))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
-    let mut chosen: Vec<FaceBox> = Vec::new();
-    for (_, b) in cands {
-        if chosen.iter().all(|c| overlap_ratio(c, &b) <= 0.5) {
-            chosen.push(b);
-            if chosen.len() >= 20 { break; }
-        }
-    }
+    let chosen = choose_all_targets(&lines, init, base, target_norm);
     if chosen.is_empty() {
         return Err("全畫面找不到符合的文字，請確認比對文字".into());
     }
-    // 離使用者框最近者排第一（主標註沿用其軌道）
-    chosen.sort_by(|a, b| {
-        let da = (a.center().0 - icx).hypot(a.center().1 - icy);
-        let db = (b.center().0 - icx).hypot(b.center().1 - icy);
-        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-    });
     let mut targets: Vec<Target> = chosen
         .into_iter()
-        .map(|line| {
-            let ratio_w = if base.width > 0.0 { (line.width / base.width).clamp(0.5, 2.0) } else { 1.0 };
-            let ratio_h = if base.height > 0.0 { (line.height / base.height).clamp(0.5, 2.0) } else { 1.0 };
-            let box0 = FaceBox {
-                x: line.x + (init.x - base.x) * ratio_w,
-                y: line.y + (init.y - base.y) * ratio_h,
-                width: init.width * ratio_w,
-                height: init.height * ratio_h,
-            };
-            Target { init: box0, base: line, last: box0, velocity: (0.0, 0.0), tracked: vec![(box0, true)] }
+        .map(|(box0, line)| Target {
+            init: box0,
+            base: line,
+            last: box0,
+            velocity: (0.0, 0.0),
+            tracked: vec![(box0, true)],
         })
         .collect();
     let ocr_done = AtomicUsize::new(1);
@@ -2102,8 +2101,9 @@ fn track_text_ocr(
 /// 映射回影格座標。OCR 單緒，不多緒跑多個 OCR。實際送 OCR 尺寸：
 /// 錨點整幀原尺寸；畫布格為預測框外擴裁切原尺寸（框寬 +25% 兩側、
 /// 框高 +75% 上下，有上下限；格高 <72px 放大 2 倍），畫布過大分批。
-/// 全畫面符合維持逐幀整幀 OCR（ocr_fps 取樣、單緒）；批次路徑
-/// 失敗降級逐幀 OCR。Linux 無 OCR 入口維持隱藏（Ken 定案）。
+/// 全畫面符合 v0.18.1 起也走批次畫布（每目標每格一裁切拼畫布、
+/// ocr_fps 參數適用）；批次路徑失敗降級逐幀 OCR。跟隨只跟位置、
+/// 框大小保留使用者設定。Linux 無 OCR 入口維持隱藏（Ken 定案）。
 #[allow(clippy::too_many_arguments)]
 pub fn track_text(
     app: Option<&tauri::AppHandle>,
@@ -2120,10 +2120,19 @@ pub fn track_text(
     on_progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<FaceTrackResult, String> {
     if all_matches {
-        return track_text_ocr(
+        // v0.18.1：全畫面符合也走批次畫布（每目標路徑格拼畫布），
+        // 失敗降級逐幀整幀 OCR。
+        return match track_text_all_canvas(
             app, ffmpeg, input, start, end, initial, video_w, video_h,
-            pattern, all_matches, ocr_fps, on_progress,
-        );
+            pattern.clone(), ocr_fps, on_progress,
+        ) {
+            Ok(r) => Ok(r),
+            Err(e) if e == "已取消跟隨" => Err(e),
+            Err(_) => track_text_ocr(
+                app, ffmpeg, input, start, end, initial, video_w, video_h,
+                pattern, all_matches, ocr_fps, on_progress,
+            ),
+        };
     }
     match track_text_canvas(
         app, ffmpeg, input, start, end, initial, video_w, video_h,
@@ -2172,6 +2181,73 @@ fn tile_index_at(cx: f64, cy: f64, tiles: &[(u32, u32, u32, u32)]) -> Option<usi
     tiles.iter().position(|&(x, y, w, h)| {
         cx >= x as f64 && cx < (x + w) as f64 && cy >= y as f64 && cy < (y + h) as f64
     })
+}
+
+
+/// 把多格裁切（frame_idx, region）拼畫布批次 OCR（過大分批、格間留白
+/// 防併行、格高 <72px 放大 2 倍），回傳每格影格座標的 OCR 行。
+/// ocr_calls 累計實際 OCR 呼叫次數。
+fn ocr_tiles_canvas(
+    app: Option<&tauri::AppHandle>,
+    chunk: &[Vec<u8>],
+    tiles_spec: &[(usize, (u32, u32, u32, u32))],
+    fw: u32,
+    ocr_calls: &mut usize,
+) -> Result<Vec<Vec<crate::ocr::OcrLine>>, String> {
+    let mut out: Vec<Vec<crate::ocr::OcrLine>> = vec![Vec::new(); tiles_spec.len()];
+    if tiles_spec.is_empty() {
+        return Ok(out);
+    }
+    let tile_w0 = tiles_spec.iter().map(|t| t.1.2).max().unwrap_or(1);
+    let tile_h0 = tiles_spec.iter().map(|t| t.1.3).max().unwrap_or(1);
+    let scale: u32 = if tile_h0 < 72 { 2 } else { 1 };
+    let tile_w = tile_w0 * scale;
+    let tile_h = tile_h0 * scale;
+    let batch = canvas_batch_tiles(tile_w, tile_h);
+    for (gi, group) in tiles_spec.chunks(batch).enumerate() {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("已取消跟隨".into());
+        }
+        let (cols, cw, ch) = canvas_layout(group.len(), tile_w, tile_h, CANVAS_GAP);
+        let mut canvas =
+            image::RgbaImage::from_pixel(cw, ch, image::Rgba([255, 255, 255, 255]));
+        let mut tiles: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (k, &(fi, region)) in group.iter().enumerate() {
+            let tx = (k % cols) as u32 * (tile_w + CANVAS_GAP);
+            let ty = (k / cols) as u32 * (tile_h + CANVAS_GAP);
+            tiles.push((tx, ty, tile_w, tile_h));
+            let crop = crop_rgb_rgba(&chunk[fi], fw, region);
+            let crop = if scale > 1 {
+                image::imageops::resize(
+                    &crop,
+                    crop.width() * scale,
+                    crop.height() * scale,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                crop
+            };
+            image::imageops::overlay(&mut canvas, &crop, tx as i64, ty as i64);
+        }
+        *ocr_calls += 1;
+        let (_, lines) = crate::ocr::recognize_image(app, &canvas)?;
+        for l in lines {
+            let (cx, cy) = (l.x + l.width / 2.0, l.y + l.height / 2.0);
+            if let Some(k) = tile_index_at(cx, cy, &tiles) {
+                let region = group[k].1;
+                let (tx, ty, _, _) = tiles[k];
+                out[gi * batch + k].push(crate::ocr::OcrLine {
+                    text: l.text,
+                    x: (l.x - tx as f64) / scale as f64 + region.0 as f64,
+                    y: (l.y - ty as f64) / scale as f64 + region.1 as f64,
+                    width: l.width / scale as f64,
+                    height: l.height / scale as f64,
+                    confidence: l.confidence,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2394,6 +2470,252 @@ fn track_text_canvas(
             process_chunk!(None);
         }
         let mut result = build_result(tracked, start, end, fps, sx, sy, Some(text));
+        result.ocr_calls = *ocr_calls;
+        Ok(result)
+    };
+    let result = run(&mut stdout, &mut ocr_calls);
+    let _ = child.kill();
+    let _ = child.wait();
+    let result = result?;
+    on_progress(result.total_frames, result.total_frames);
+    Ok(result)
+}
+
+/// 全畫面符合批次畫布版（v0.18.1）：首幀整幀 OCR 挑所有目標，
+/// 之後每秒 1fps 整幀錨點取各目標 offset、按路徑內插每秒 ocr_fps 格，
+/// 每目標每格外擴裁切全拼畫布一次 OCR 拆解。框大小保留使用者設定。
+#[allow(clippy::too_many_arguments)]
+fn track_text_all_canvas(
+    app: Option<&tauri::AppHandle>,
+    ffmpeg: &PathBuf,
+    input: &PathBuf,
+    start: f64,
+    end: f64,
+    initial: FaceBox,
+    video_w: u32,
+    video_h: u32,
+    pattern: Option<String>,
+    ocr_fps: f64,
+    on_progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<FaceTrackResult, String> {
+    struct Target {
+        init: FaceBox,
+        base: FaceBox,
+        anchor: FaceBox,
+        offset: (f64, f64),
+        last: FaceBox,
+        tracked: Vec<(FaceBox, bool)>,
+    }
+    CANCEL.store(false, Ordering::SeqCst);
+    let fps = normalize_ocr_fps(ocr_fps);
+    let per_sec = fps as usize;
+    crate::ocr::prewarm(app, 1);
+    let (mut child, mut stdout, fw, fh, total, sx, sy) = spawn_frame_stream(
+        ffmpeg, input, start, end, fps, video_w, video_w, video_h,
+    )?;
+    let frame_bytes = (fw * fh * 3) as usize;
+    let init = FaceBox {
+        x: initial.x * sx,
+        y: initial.y * sy,
+        width: initial.width * sx,
+        height: initial.height * sy,
+    };
+    let mut ocr_calls = 0usize;
+    let run = |stdout: &mut std::process::ChildStdout,
+               ocr_calls: &mut usize|
+     -> Result<FaceTrackResult, String> {
+        let mut first = vec![0u8; frame_bytes];
+        stdout
+            .read_exact(&mut first)
+            .map_err(|_| "抽不到影格，無法跟隨".to_string())?;
+        let (ocr_text, lines) = ocr_first_frame_text(app, &first, fw, fh, init)?;
+        *ocr_calls += 1;
+        let text = pattern
+            .as_deref()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !normalize_pattern(p).is_empty())
+            .unwrap_or(ocr_text);
+        if normalize_pattern(&text).is_empty()
+            || normalize_pattern(&text).chars().all(|c| c == '*')
+        {
+            return Err("框內辨識不到文字：可放大框住整行文字再試，或直接手動輸入要跟隨的文字".into());
+        }
+        let mut union: Option<FaceBox> = None;
+        for l in &lines {
+            let b = FaceBox { x: l.x, y: l.y, width: l.width, height: l.height };
+            union = Some(match union {
+                None => b,
+                Some(u) => FaceBox {
+                    x: u.x.min(b.x),
+                    y: u.y.min(b.y),
+                    width: (u.x + u.width).max(b.x + b.width) - u.x.min(b.x),
+                    height: (u.y + u.height).max(b.y + b.height) - u.y.min(b.y),
+                },
+            });
+        }
+        let base = union.unwrap_or(init);
+        let target_norm = normalize_pattern(&text);
+        // 首幀整幀 OCR 挑所有目標
+        let full = crop_rgb_rgba(&first, fw, (0, 0, fw, fh));
+        *ocr_calls += 1;
+        let (_, full_lines) = crate::ocr::recognize_image(app, &full)?;
+        let chosen = choose_all_targets(&full_lines, init, base, &target_norm);
+        if chosen.is_empty() {
+            return Err("全畫面找不到符合的文字，請確認比對文字".into());
+        }
+        let mut targets: Vec<Target> = chosen
+            .into_iter()
+            .map(|(box0, line)| Target {
+                init: box0,
+                base: line,
+                anchor: box0,
+                offset: (0.0, 0.0),
+                last: box0,
+                tracked: Vec::new(),
+            })
+            .collect();
+        let mut chunk: Vec<Vec<u8>> = vec![first];
+        let mut prev_hash: Option<u64> = None;
+        let mut prev_results: Option<Vec<(FaceBox, bool)>> = None;
+        let mut done_frames = 0usize;
+
+        macro_rules! process_chunk {
+            ($next:expr) => {{
+                if CANCEL.load(Ordering::SeqCst) {
+                    return Err("已取消跟隨".into());
+                }
+                let next_frame: Option<&Vec<u8>> = $next;
+                // 1fps 整幀錨點：各目標取 offset
+                let mut anchor_next: Vec<Option<FaceBox>> = vec![None; targets.len()];
+                if let Some(nf) = next_frame {
+                    let img = crop_rgb_rgba(nf, fw, (0, 0, fw, fh));
+                    *ocr_calls += 1;
+                    if let Ok((_, lines)) = crate::ocr::recognize_image(app, &img) {
+                        for (ti, tg) in targets.iter().enumerate() {
+                            let (ax, ay) = tg.anchor.center();
+                            let pred = (ax + tg.offset.0, ay + tg.offset.1);
+                            if let Some((b, _)) =
+                                associate_text(&lines, &target_norm, pred, tg.init, tg.base)
+                            {
+                                anchor_next[ti] = Some(b);
+                            }
+                        }
+                    }
+                }
+                for (ti, tg) in targets.iter_mut().enumerate() {
+                    if let Some(b) = anchor_next[ti] {
+                        let (ax, ay) = tg.anchor.center();
+                        let (bx, by) = b.center();
+                        tg.offset = (bx - ax, by - ay);
+                    }
+                }
+                // 相同幀去重：不進畫布，沿用上一幀各目標結果
+                let mut dup: Vec<bool> = vec![false; chunk.len()];
+                for i in 0..chunk.len() {
+                    let h = frame_hash(&chunk[i]);
+                    if prev_hash == Some(h) && prev_results.is_some() {
+                        dup[i] = true;
+                    }
+                    prev_hash = Some(h);
+                }
+                // 每目標每格預測框外擴裁切 → 拼畫布批次 OCR
+                let mut tiles_spec: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
+                let mut tile_key: Vec<(usize, usize)> = Vec::new(); // (frame, target)
+                for i in 0..chunk.len() {
+                    if dup[i] {
+                        continue;
+                    }
+                    for (ti, tg) in targets.iter().enumerate() {
+                        let (ax, ay) = tg.anchor.center();
+                        let pred = (
+                            ax + tg.offset.0 * i as f64 / fps,
+                            ay + tg.offset.1 * i as f64 / fps,
+                        );
+                        let vel = (tg.offset.0 / fps, tg.offset.1 / fps);
+                        let region = search_region(pred, tg.init, vel, 1, fw, fh);
+                        tiles_spec.push((i, region));
+                        tile_key.push((i, ti));
+                    }
+                }
+                let lines_of = ocr_tiles_canvas(app, &chunk, &tiles_spec, fw, ocr_calls)?;
+                let mut tile_lines: std::collections::HashMap<(usize, usize), &Vec<crate::ocr::OcrLine>> =
+                    std::collections::HashMap::new();
+                for (k, key) in tile_key.iter().enumerate() {
+                    tile_lines.insert(*key, &lines_of[k]);
+                }
+                for i in 0..chunk.len() {
+                    let mut frame_results: Vec<(FaceBox, bool)> = Vec::with_capacity(targets.len());
+                    for (ti, tg) in targets.iter_mut().enumerate() {
+                        let result = if dup[i] {
+                            prev_results.as_ref().map(|r| r[ti]).unwrap_or((tg.last, false))
+                        } else if done_frames == 0 && i == 0 {
+                            (tg.init, true)
+                        } else {
+                            let (ax, ay) = tg.anchor.center();
+                            let pred = (
+                                ax + tg.offset.0 * i as f64 / fps,
+                                ay + tg.offset.1 * i as f64 / fps,
+                            );
+                            match tile_lines
+                                .get(&(i, ti))
+                                .and_then(|lines| {
+                                    associate_text(lines, &target_norm, pred, tg.init, tg.base)
+                                }) {
+                                Some((b, _)) => (b, true),
+                                None => (tg.last, false),
+                            }
+                        };
+                        if result.1 {
+                            tg.last = result.0;
+                        }
+                        tg.tracked.push(result);
+                        frame_results.push(result);
+                    }
+                    prev_results = Some(frame_results);
+                    done_frames += 1;
+                }
+                for (ti, tg) in targets.iter_mut().enumerate() {
+                    tg.anchor = anchor_next[ti].unwrap_or(tg.last);
+                }
+                on_progress(done_frames.min(total), total);
+            }};
+        }
+
+        loop {
+            if CANCEL.load(Ordering::SeqCst) {
+                return Err("已取消跟隨".into());
+            }
+            let mut frame = vec![0u8; frame_bytes];
+            if stdout.read_exact(&mut frame).is_err() {
+                break;
+            }
+            if chunk.len() >= per_sec {
+                process_chunk!(Some(&frame));
+                chunk = vec![frame];
+            } else {
+                chunk.push(frame);
+            }
+        }
+        if !chunk.is_empty() {
+            process_chunk!(None);
+        }
+        let mut tracks: Vec<TextTrackResult> = Vec::new();
+        let mut primary: Option<FaceTrackResult> = None;
+        for tg in targets {
+            let r = build_result(tg.tracked, start, end, fps, sx, sy, Some(text.clone()));
+            tracks.push(TextTrackResult {
+                samples: r.samples.clone(),
+                lost: r.lost.clone(),
+                coverage: r.coverage,
+                total_frames: r.total_frames,
+                detected_frames: r.detected_frames,
+            });
+            if primary.is_none() {
+                primary = Some(r);
+            }
+        }
+        let mut result = primary.ok_or("全畫面找不到符合的文字")?;
+        result.tracks = tracks;
         result.ocr_calls = *ocr_calls;
         Ok(result)
     };
@@ -2717,6 +3039,58 @@ mod tests {
         assert_eq!(normalize_ocr_fps(0.0), 1.0);
         assert_eq!(normalize_ocr_fps(99.0), 24.0);
         assert_eq!(normalize_ocr_fps(f64::NAN), 6.0);
+    }
+
+
+    #[test]
+    fn associate_text_preserves_user_box_size() {
+        // 使用者故意把框設大：跟隨只跟位置，寬高不被 OCR 行框縮小（v0.18.1）
+        let init = FaceBox { x: 100.0, y: 100.0, width: 600.0, height: 160.0 };
+        let base = FaceBox { x: 150.0, y: 140.0, width: 300.0, height: 40.0 };
+        let lines = vec![crate::ocr::OcrLine {
+            text: "目標文字".into(), x: 450.0, y: 240.0,
+            width: 280.0, height: 36.0, confidence: None,
+        }];
+        let (b, _) = associate_text(&lines, &normalize_pattern("目標文字"), (400.0, 180.0), init, base)
+            .unwrap();
+        assert_eq!(b.width, 600.0);
+        assert_eq!(b.height, 160.0);
+        // 位置 = 行位置 + 初始相對 offset
+        assert_eq!(b.x, 400.0);
+        assert_eq!(b.y, 200.0);
+        // 全畫面挑目標同樣保留使用者框大小
+        let chosen = choose_all_targets(&lines, init, base, &normalize_pattern("目標文字"));
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.width, 600.0);
+        assert_eq!(chosen[0].0.height, 160.0);
+    }
+
+    /// 手動 demo（v0.18.1）：全畫面雙目標批次畫布＋大框大小不變。
+    /// SCA_DEMO_VIDEO_ALL 指向 1920x1080、兩處相同繁中文字移動影片，
+    /// 主框故意設大（700x160）。
+    #[test]
+    #[ignore]
+    fn all_canvas_demo() {
+        let video = std::env::var("SCA_DEMO_VIDEO_ALL").unwrap();
+        let ffmpeg = PathBuf::from(std::env::var("SCA_FFMPEG").unwrap());
+        let input = PathBuf::from(&video);
+        let init = FaceBox { x: 140.0, y: 180.0, width: 700.0, height: 160.0 };
+        let t0 = std::time::Instant::now();
+        let r = track_text(None, &ffmpeg, &input, 0.0, 6.0, init, 1920, 1080,
+            Some("目標文字跟隨".into()), true, 6.0, &|_, _| {}).unwrap();
+        println!("ALL-CANVAS tracks={} ocr_calls={} coverage={:.2} {}ms",
+            r.tracks.len(), r.ocr_calls, r.coverage, t0.elapsed().as_millis());
+        for (i, tr) in r.tracks.iter().enumerate() {
+            let first = tr.samples.first().unwrap();
+            let last = tr.samples.last().unwrap();
+            println!(" track{i} coverage={:.2} first=({:.0},{:.0},{:.0}x{:.0}) last=({:.0},{:.0},{:.0}x{:.0})",
+                tr.coverage, first.x, first.y, first.width, first.height,
+                last.x, last.y, last.width, last.height);
+            assert_eq!(first.width, 700.0, "框寬被改");
+            assert_eq!(last.height, 160.0, "框高被改");
+        }
+        assert!(r.tracks.len() >= 2, "雙目標未都跟到");
+        assert!(r.coverage > 0.8, "覆蓋率過低");
     }
 
     #[test]
