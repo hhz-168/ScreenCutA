@@ -1497,6 +1497,13 @@ function fmtElapsed(s: number): string {
           </select>
         </label>
         <label class="field">
+          <span>{$t.settings.lostBehavior}</span>
+          <select bind:value={settings.lostBehavior}>
+            <option value="stay">{$t.settings.lostBehaviorStay}</option>
+            <option value="hide">{$t.settings.lostBehaviorHide}</option>
+          </select>
+        </label>
+        <label class="field">
           <span>{$t.settings.language}</span>
           <select bind:value={settings.language}>
             <option value="zh-TW">繁體中文</option>

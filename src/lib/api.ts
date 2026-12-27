@@ -70,6 +70,8 @@ export interface Settings {
   annRailCollapsed: boolean;
   /** 上次使用的跟隨種類（人臉/文字/物件）：浮窗按鈕選取態跟著它。 */
   lastFollowKind: "face" | "text" | "object";
+  /** 跟丟行為：停留最後位置（預設）或該段暫時消失。 */
+  lostBehavior: "stay" | "hide";
   /** 匯出圖檔上次選擇：邊距/背景/格式（按匯出時對話框選，記住上次）。 */
   exportPadding: number;
   exportBackground: "transparent" | "white";

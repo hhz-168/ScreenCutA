@@ -69,6 +69,9 @@ pub struct Settings {
     /// 上次使用的跟隨種類 face|text|object（浮窗按鈕選取態跟著它）。
     #[serde(default = "default_last_follow_kind")]
     pub last_follow_kind: String,
+    /// 跟丟行為 stay（停留最後位置，預設）| hide（該段暫時消失）。
+    #[serde(default = "default_lost_behavior")]
+    pub lost_behavior: String,
 }
 
 pub const TAB_STRIP_MIN_W: u32 = 72;
@@ -145,6 +148,18 @@ pub fn normalize_last_follow_kind(s: &str) -> &'static str {
     }
 }
 
+fn default_lost_behavior() -> String {
+    "stay".into()
+}
+
+/// lost_behavior 未知值回 stay（停留最後位置）。
+pub fn normalize_lost_behavior(s: &str) -> &'static str {
+    match s {
+        "hide" => "hide",
+        _ => "stay",
+    }
+}
+
 /// 匯出選項正規化：邊距只接受 0/8/16/32、背景 transparent|white、格式 png|jpg。
 pub fn normalize_export_padding(v: u32) -> u32 {
     if [0, 8, 16, 32].contains(&v) { v } else { 0 }
@@ -207,6 +222,7 @@ impl Default for Settings {
             export_background: default_export_background(),
             export_format: default_export_format(),
             last_follow_kind: default_last_follow_kind(),
+            lost_behavior: default_lost_behavior(),
         }
     }
 }
@@ -312,6 +328,7 @@ pub fn load(app: &AppHandle) -> Settings {
     settings.export_background = normalize_export_background(&settings.export_background).into();
     settings.export_format = normalize_export_format(&settings.export_format).into();
     settings.last_follow_kind = normalize_last_follow_kind(&settings.last_follow_kind).into();
+    settings.lost_behavior = normalize_lost_behavior(&settings.lost_behavior).into();
     if !settings.magnifier_zoom.is_finite() {
         settings.magnifier_zoom = default_magnifier_zoom();
     }

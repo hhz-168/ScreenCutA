@@ -107,8 +107,11 @@ export function duplicateVideoAnn(ann: VideoAnnotation, offset = 24): VideoAnnot
   };
 }
 
-/** 跟丟區間（跟隨不到的段；該段標註消失，軌道留缺口讓使用者自己補）。 */
+/** 跟丟區間（跟隨不到的段；軌道留紅斜紋缺口標示）。 */
 export interface LostRange { start: number; end: number }
+
+/** 跟丟行為：stay=停留最後跟隨位置（預設），hide=該段暫時消失。 */
+export type LostBehavior = "stay" | "hide";
 
 export function isLostAt(
   ranges: readonly LostRange[] | undefined,
@@ -117,13 +120,15 @@ export function isLostAt(
   return !!ranges?.some((r) => t >= r.start && t < r.end);
 }
 
-/** 區間內且不在跟丟段才顯示（編輯/預覽/匯出一致，跟丟段直接消失）。 */
+/** 是否顯示：hide 模式跟丟段消失；stay 模式跟丟段停留最後位置照常顯示。 */
 export function annVisibleAt(
   ann: VideoAnnotation,
   t: number,
   lost?: readonly LostRange[],
+  behavior: LostBehavior = "stay",
 ): boolean {
-  return t >= ann.start && t < ann.end && !isLostAt(lost, t);
+  if (t < ann.start || t >= ann.end) return false;
+  return behavior === "stay" || !isLostAt(lost, t);
 }
 
 /** [start,end] 扣掉跟丟段後的子區間（匯出切段用）。 */
@@ -158,8 +163,21 @@ export function annDisplayAlpha(ann: VideoAnnotation, t: number, preview: boolea
 const sortedKfs = (ann: VideoAnnotation): AnnKeyframe[] =>
   [...ann.keyframes].sort((a, b) => a.t - b.t);
 
-/** 時間 t 的幾何（關鍵幀線性插值；無關鍵幀回基準幾何）。 */
-export function geometryAt(ann: VideoAnnotation, t: number): Bounds {
+/**
+ * 時間 t 的幾何（關鍵幀線性插值；無關鍵幀回基準幾何）。
+ * stay 模式且 t 在跟丟段：凍結在跟丟起點（最後跟隨位置），
+ * 重新跟到（段外）才跳到正確位置，不在跟丟段內滑動。
+ */
+export function geometryAt(
+  ann: VideoAnnotation,
+  t: number,
+  lost?: readonly LostRange[],
+  behavior: LostBehavior = "stay",
+): Bounds {
+  if (behavior === "stay" && lost) {
+    const r = lost.find((x) => t >= x.start && t < x.end);
+    if (r) return geometryAt(ann, Math.max(ann.start, r.start));
+  }
   const kfs = sortedKfs(ann);
   if (kfs.length === 0) return { x: ann.x, y: ann.y, width: ann.width, height: ann.height };
   const pick = (k: AnnKeyframe): Bounds =>
@@ -404,6 +422,7 @@ export function remapAnnotations(
   anns: readonly VideoAnnotation[],
   segments: readonly Segment[],
   lostRanges?: Record<string, readonly LostRange[]>,
+  behavior: LostBehavior = "stay",
 ): RemapResult {
   const pieces: BurnPiece[] = [];
   const dropped: VideoAnnotation[] = [];
@@ -417,8 +436,11 @@ export function remapAnnotations(
   }
   for (const ann of anns) {
     let kept = 0;
-    // 跟丟段不燒錄：先扣掉跟丟子區間，再與保留段取交集
-    const visible = visibleSubRanges(ann.start, ann.end, lostRanges?.[ann.id]);
+    // hide：跟丟段不燒錄，先扣掉跟丟子區間；stay：整段燒錄，跟丟段幾何凍結
+    const lost = lostRanges?.[ann.id];
+    const visible = behavior === "hide"
+      ? visibleSubRanges(ann.start, ann.end, lost)
+      : [{ start: ann.start, end: ann.end }];
     segments.forEach((seg, i) => {
       for (const vis of visible) {
         const s = Math.max(vis.start, seg.start);
@@ -426,8 +448,12 @@ export function remapAnnotations(
         if (e - s < 0.01) continue;
         kept += e - s;
         const toOut = (t: number) => offsets[i] + (t - seg.start);
-        const times = [s, ...sortedKfs(ann).map((k) => k.t).filter((t) => t > s && t < e), e];
-        const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t) }));
+        const holdTimes = behavior === "stay"
+          ? (lost ?? []).flatMap((r) => [r.start, Math.max(r.start, r.end - 0.001)])
+          : [];
+        const times = [...new Set([s, ...sortedKfs(ann).map((k) => k.t), ...holdTimes]
+          .filter((t) => t >= s && t <= e).concat(e))].sort((a, b) => a - b);
+        const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t, lost, behavior) }));
         pieces.push({
           ann, outStart: toOut(s), outEnd: toOut(e),
           fadeIn: ann.fade && Math.abs(s - ann.start) < 0.01,

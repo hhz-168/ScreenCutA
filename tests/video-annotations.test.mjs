@@ -247,13 +247,13 @@ test("duplicateVideoAnn：新 id、位置微偏移、區間與關鍵幀保留", 
   assert.equal(geometryAt(a, 5).x, 300);
 });
 
-test("跟丟段標註消失：annVisibleAt 與匯出切段、fade 只在真端點", () => {
+test("跟丟 hide 模式：標註消失、匯出切段、fade 只在真端點", () => {
   const a = { ...makeVideoAnn("blur", 0, 20, { x: 0, y: 0, width: 50, height: 50 }), end: 10 };
   const lost = { [a.id]: [{ start: 3, end: 6 }] };
   assert.equal(annVisibleAt(a, 2, lost[a.id]), true);
-  assert.equal(annVisibleAt(a, 4, lost[a.id]), false);
+  assert.equal(annVisibleAt(a, 4, lost[a.id], "hide"), false);
   assert.equal(annVisibleAt(a, 6, lost[a.id]), true);
-  const r = remapAnnotations([a], [seg(0, 20)], lost);
+  const r = remapAnnotations([a], [seg(0, 20)], lost, "hide");
   assert.equal(r.pieces.length, 2);
   assert.deepEqual([r.pieces[0].outStart, r.pieces[0].outEnd], [0, 3]);
   assert.deepEqual([r.pieces[1].outStart, r.pieces[1].outEnd], [6, 10]);
@@ -261,7 +261,21 @@ test("跟丟段標註消失：annVisibleAt 與匯出切段、fade 只在真端�
   assert.deepEqual([r.pieces[0].fadeIn, r.pieces[0].fadeOut], [true, false]);
   assert.deepEqual([r.pieces[1].fadeIn, r.pieces[1].fadeOut], [false, true]);
   // 全段跟丟 = dropped
-  const r2 = remapAnnotations([a], [seg(0, 20)], { [a.id]: [{ start: 0, end: 10 }] });
+  const r2 = remapAnnotations([a], [seg(0, 20)], { [a.id]: [{ start: 0, end: 10 }] }, "hide");
   assert.equal(r2.pieces.length, 0);
   assert.deepEqual(r2.dropped.map((x) => x.id), [a.id]);
+});
+
+test("跟丟 stay 模式（預設）：停留最後位置、重新跟到跳正確位置、匯出整段", () => {
+  let a = { ...makeVideoAnn("blur", 0, 20, { x: 0, y: 0, width: 50, height: 50 }), end: 10 };
+  a = upsertKeyframe(a, 3, { x: 300, y: 0, width: 50, height: 50 });
+  a = upsertKeyframe(a, 6, { x: 600, y: 0, width: 50, height: 50 });
+  const lost = { [a.id]: [{ start: 3, end: 6 }] };
+  assert.equal(annVisibleAt(a, 4.5, lost[a.id]), true);
+  assert.equal(geometryAt(a, 4.5, lost[a.id]).x, 300);
+  assert.equal(geometryAt(a, 6, lost[a.id]).x, 600);
+  const r = remapAnnotations([a], [seg(0, 20)], lost);
+  assert.equal(r.pieces.length, 1);
+  const mid = r.pieces[0].points.filter((pt) => pt.t > 3 && pt.t < 6);
+  assert.ok(mid.length > 0 && mid.every((pt) => pt.x === 300));
 });

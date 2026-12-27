@@ -4,7 +4,7 @@
   // 手動拖移錄軌（recording 時拖著標註跟目標移動，父層取樣成軌道）。
   import {
     makeVideoAnn, geometryAt, upsertKeyframe, annVisibleAt, annDisplayAlpha,
-    type VideoAnnotation, type VideoAnnKind, type LostRange,
+    type VideoAnnotation, type VideoAnnKind, type LostRange, type LostBehavior,
   } from "$lib/video-annotations";
   import { arrowHeadPoints, type Bounds } from "$lib/editor-model";
   import { t } from "$lib/i18n";
@@ -14,6 +14,7 @@
   let {
     annotations,
     lostRanges = {},
+    lostBehavior = "stay",
     current,
     duration,
     videoW,
@@ -36,8 +37,9 @@
     onContextMenu,
   }: {
     annotations: VideoAnnotation[];
-    /** 跟丟段（annId → 區間）：該段標註消失，編輯/預覽一致 */
+    /** 跟丟段（annId → 區間）與跟丟行為（stay 停留最後位置/hide 消失） */
     lostRanges?: Record<string, LostRange[]>;
+    lostBehavior?: LostBehavior;
     current: number;
     duration: number;
     videoW: number;
@@ -117,7 +119,7 @@
 
   function geomOf(ann: VideoAnnotation): Bounds {
     if (liveGeom && liveGeom.id === ann.id) return liveGeom.geom;
-    return geometryAt(ann, current);
+    return geometryAt(ann, current, lostRanges[ann.id], lostBehavior);
   }
 
   function boundsOf(ann: VideoAnnotation): Bounds {
@@ -406,7 +408,7 @@
   // 標註只在區間內且非跟丟段顯示（播放/暫停/選取皆然，無殘影）；
   // 跟丟段直接消失，軌道留缺口，使用者自己再加標註補。
   const visible = $derived(
-    annotations.filter((a) => annVisibleAt(a, current, lostRanges[a.id])),
+    annotations.filter((a) => annVisibleAt(a, current, lostRanges[a.id], lostBehavior)),
   );
   const editingAnn = $derived(annotations.find((a) => a.id === editingId) ?? null);
 </script>
