@@ -31,3 +31,15 @@ builds). The user's ffmpeg copy is governed by its own license:
 <https://ffmpeg.org/legal.html>. If you redistribute ScreenCutA together
 with an ffmpeg binary, you must comply with that build's license yourself.
 
+
+## whisper.cpp + Whisper model (NOT bundled)
+
+Auto subtitles shell out to **whisper.cpp** (`whisper-cli`, MIT License,
+Copyright (c) 2023-2026 The ggml authors, <https://github.com/ggml-org/whisper.cpp>)
+with the **ggml-small-q5_1** quantized model (MIT License; OpenAI Whisper
+small weights converted/quantized by the whisper.cpp project, distributed via
+<https://huggingface.co/ggerganov/whisper.cpp>). ScreenCutA does not bundle,
+link, or redistribute either: on first use, after the user consents, it
+downloads pinned versions (engine release b5907; model SHA-256 pinned) into
+the app data directory, or on macOS uses a user-installed Homebrew
+`whisper-cli`. The downloaded copies are governed by the MIT License.

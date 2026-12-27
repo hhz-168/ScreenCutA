@@ -2,7 +2,8 @@
   import { onMount, onDestroy } from "svelte";
   import { t, fmt } from "$lib/i18n";
   import { isImeComposing } from "$lib/ime";
-  import { api, type VideoInfo, type BurnPayloadArg } from "$lib/api";
+  import { api, type VideoInfo, type BurnPayloadArg, type WhisperStatus, type WhisperDownloadProgress, type TranscribeProgress } from "$lib/api";
+  import { segmentsToSubtitleAnns, buildSrt } from "$lib/subtitles";
   import AnnotationLayer, { type AnnTool } from "$lib/components/AnnotationLayer.svelte";
   import {
     remapAnnotations, groupStaticPieces, buildVideoAnnSvg, assignLanes,
@@ -24,12 +25,12 @@
   } from "$lib/util";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { open, save } from "@tauri-apps/plugin-dialog";
   import {
     Scissors, ImageDown, FolderOpen, Play, Pause, Trash2, Undo2, Repeat,
     MousePointer2, Square, ArrowUpRight, Type, ListOrdered, Pencil,
     Flashlight, Captions, Grid2x2, Droplets, Eye, ScanFace, ScanText, BoxSelect,
-    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X, Maximize,
+    ChevronsLeft, ChevronsRight, ZoomIn, ZoomOut, X, Maximize, Speech, FileDown,
   } from "@lucide/svelte";
 
   let {
@@ -96,6 +97,12 @@
     pattern: string; all: boolean;
   } | null>(null);
   let textProbing = $state(false);
+  // Whisper 自動字幕：下載確認對話框 / 下載進度 / 辨識進度（同時只跑一個）
+  let whisperConfirm = $state<WhisperStatus | null>(null);
+  let whisperDownload = $state<WhisperDownloadProgress | null>(null);
+  let whisperRun = $state<TranscribeProgress | null>(null);
+  const whisperBusy = $derived(!!whisperDownload || !!whisperRun);
+  let whisperToolPrompted = false; // 拉字幕元件只提示一次，取消後不反覆跳（自動字幕按鈕仍會提示）
   // 文字跟隨需平台 OCR；Linux 無內建 OCR，入口完全不出現
   let ocrSupported = $state(false);
   // 剪輯專案自動存檔（sidecar，比照圖片編輯；無 load/儲存 button）
@@ -347,6 +354,14 @@
       "track-progress",
       (e) => { if (followProgress) followProgress = e.payload; },
     );
+    const unlistenWhisperDownload = listen<WhisperDownloadProgress>(
+      "whisper-download-progress",
+      (e) => { if (whisperDownload) whisperDownload = e.payload; },
+    );
+    const unlistenWhisperRun = listen<TranscribeProgress>(
+      "whisper-transcribe-progress",
+      (e) => { if (whisperRun) whisperRun = e.payload; },
+    );
     api.getSettings()
       .then((st) => {
         annRailCollapsed = st.annRailCollapsed ?? false;
@@ -413,6 +428,8 @@
       window.removeEventListener("pointerdown", onWinPointerDown, true);
       window.removeEventListener("keydown", onWinKeyDown);
       void unlistenProgress.then((u) => u());
+      void unlistenWhisperDownload.then((u) => u());
+      void unlistenWhisperRun.then((u) => u());
     };
   });
 
@@ -535,6 +552,118 @@
   function pickAnnTool(toolId: AnnTool) {
     annTool = toolId;
     if (toolId !== "select") videoEl?.pause();
+    // 拉字幕元件時先檢查 Whisper 元件：未下載就提示同意下載（不擋手動字幕條）
+    if (toolId === "subtitle") void maybePromptWhisperDownload();
+  }
+
+  // ---- Whisper 自動字幕 ----
+  /** 字幕工具被選取時：元件未就緒且可下載 → 跳確認對話框（同意才下載，下載完不自動辨識）。 */
+  async function maybePromptWhisperDownload() {
+    if (whisperBusy || whisperConfirm || whisperToolPrompted) return;
+    whisperToolPrompted = true;
+    try {
+      const st = await api.whisperStatus();
+      if ((!st.engineReady || !st.modelReady) && st.downloadBytes > 0) {
+        whisperConfirm = st;
+      }
+    } catch { /* 狀態查詢失敗不擋手動字幕 */ }
+  }
+
+  /** 自動字幕入口：就緒直接辨識；未就緒跳下載確認（同意→下載→自動辨識）。 */
+  async function startAutoSubtitle() {
+    if (!videoPath || whisperBusy) return;
+    if (info && !info.hasAudio) {
+      onToast($t.trim.autoSubtitleNoAudio, true);
+      return;
+    }
+    try {
+      const st = await api.whisperStatus();
+      if (st.engineReady && st.modelReady) {
+        await runTranscribe();
+      } else if (st.downloadBytes > 0) {
+        whisperConfirm = st;
+      } else if (st.hint) {
+        onToast(st.hint, true);
+      }
+    } catch (e) {
+      onToast(fmt($t.trim.autoSubtitleFailed, { error: String(e) }), true);
+    }
+  }
+
+  /** 確認對話框同意後：下載（進度條+取消）→ 引擎就緒才自動辨識。 */
+  async function confirmWhisperDownload() {
+    whisperConfirm = null;
+    if (whisperBusy) return;
+    whisperDownload = { stage: "download", part: "", percent: 0, downloaded: 0, total: 0 };
+    try {
+      const st = await api.downloadWhisper();
+      whisperDownload = null;
+      if (st.engineReady && st.modelReady) {
+        await runTranscribe();
+      } else if (st.hint) {
+        // macOS 等：模型下載好了但引擎需 brew 安裝，明示不假裝
+        onToast(st.hint, true);
+      }
+    } catch (e) {
+      whisperDownload = null;
+      onToast(fmt($t.trim.autoSubtitleFailed, { error: String(e) }), true);
+    }
+  }
+
+  async function runTranscribe() {
+    if (!videoPath || !info || whisperBusy) return;
+    videoEl?.pause();
+    whisperRun = { stage: "extract", percent: 0 };
+    try {
+      const result = await api.transcribeVideo(videoPath);
+      const fresh = segmentsToSubtitleAnns(
+        result.segments, info.width, info.height, duration || info.durationSecs,
+      );
+      if (fresh.length === 0) {
+        onToast(fmt($t.trim.autoSubtitleFailed, { error: "未辨識到語音" }), true);
+        return;
+      }
+      // 取代舊的自動字幕（手動字幕條保留），避免重複疊字幕
+      const oldAuto = anns.filter((a) => a.auto).length;
+      const keptAnns = anns.filter((a) => !a.auto);
+      if (keptAnns.length + fresh.length > MAX_VIDEO_ANNS) {
+        onToast(`標註上限 ${MAX_VIDEO_ANNS} 個`, true);
+        return;
+      }
+      pushUndo();
+      anns = [...keptAnns, ...fresh];
+      selectedAnnId = fresh[0].id;
+      seek(fresh[0].start);
+      onToast(oldAuto > 0
+        ? fmt($t.trim.autoSubtitleReplaced, { old: oldAuto, count: fresh.length })
+        : fmt($t.trim.autoSubtitleDone, { count: fresh.length }));
+    } catch (e) {
+      onToast(fmt($t.trim.autoSubtitleFailed, { error: String(e) }), true);
+    } finally {
+      whisperRun = null;
+    }
+  }
+
+  /** 字幕條匯出 .srt（存檔對話框選位置，後端驗證寫檔）。 */
+  async function exportSrt() {
+    const subs = anns.filter((a) => a.kind === "subtitle" && a.text.trim());
+    if (subs.length === 0) {
+      onToast($t.trim.exportSrtNone, true);
+      return;
+    }
+    const base = (videoPath?.split(/[\\/]/).pop() ?? "subtitles").replace(/\.[^.]+$/, "");
+    try {
+      const chosen = await save({
+        defaultPath: `${base}.srt`,
+        filters: [{ name: "SRT", extensions: ["srt"] }],
+      });
+      if (!chosen) return;
+      const path = chosen.toLowerCase().endsWith(".srt") ? chosen : `${chosen}.srt`;
+      const saved = await api.saveSrtFile(path, buildSrt(anns));
+      onToast(fmt($t.trim.exportSrtDone, { path: saved }));
+    } catch (e) {
+      onToast(String(e), true);
+    }
   }
 
   /** 左側標註工具列折疊切換，持久化 settings（只改這一欄）。 */
@@ -1461,6 +1590,39 @@
               </label>
             {/if}
           </div>
+          <div class="rail-whisper">
+            <button
+              class="small tool-btn rail-tool rail-whisper-btn"
+              onclick={() => void startAutoSubtitle()}
+              disabled={whisperBusy}
+              aria-label={$t.trim.autoSubtitle}
+              title={$t.trim.autoSubtitleHint}
+            ><Speech size={15} />{#if !annRailCollapsed}<span>{$t.trim.autoSubtitle}</span>{/if}</button>
+            <button
+              class="small tool-btn rail-tool rail-whisper-btn"
+              onclick={() => void exportSrt()}
+              aria-label={$t.trim.exportSrt}
+              title={$t.trim.exportSrtHint}
+            ><FileDown size={15} />{#if !annRailCollapsed}<span>{$t.trim.exportSrt}</span>{/if}</button>
+            {#if whisperDownload}
+              <span class="small whisper-progress" role="status">
+                {#if whisperDownload.stage === "verify"}{$t.trim.autoSubtitleVerifying}
+                {:else if whisperDownload.stage === "extract" || whisperDownload.stage === "install"}{$t.trim.autoSubtitleInstalling}
+                {:else if whisperDownload.part === "engine"}{fmt($t.trim.autoSubtitleDownloadingEngine, { percent: whisperDownload.percent, downloaded: fmtBytes(whisperDownload.downloaded), total: fmtBytes(whisperDownload.total) })}
+                {:else if whisperDownload.part === "model"}{fmt($t.trim.autoSubtitleDownloadingModel, { percent: whisperDownload.percent, downloaded: fmtBytes(whisperDownload.downloaded), total: fmtBytes(whisperDownload.total) })}
+                {:else}{fmt($t.trim.autoSubtitleDownloading, { percent: whisperDownload.percent, downloaded: fmtBytes(whisperDownload.downloaded), total: fmtBytes(whisperDownload.total) })}{/if}
+              </span>
+              <progress value={whisperDownload.percent} max="100"></progress>
+              <button class="small" onclick={() => api.cancelWhisper()}>{$t.trim.autoSubtitleCancel}</button>
+            {:else if whisperRun}
+              <span class="small whisper-progress" role="status">
+                {#if whisperRun.stage === "extract"}{$t.trim.autoSubtitleExtractingAudio}
+                {:else}{fmt($t.trim.autoSubtitleRunning, { percent: whisperRun.percent })}{/if}
+              </span>
+              <progress value={whisperRun.percent} max="100"></progress>
+              <button class="small" onclick={() => api.cancelWhisper()}>{$t.trim.autoSubtitleCancel}</button>
+            {/if}
+          </div>
         </div>
         {#if selectedAnn}
         <!-- 標註屬性浮窗：緊貼左欄右側浮出（absolute，不推擠影片），取消選取/✕ 收起 -->
@@ -1593,6 +1755,20 @@
                   const tc = textConfirm; textConfirm = null;
                   if (tc) void startFollow("text", tc.fromCurrent, { pattern: tc.pattern.trim(), all: tc.all });
                 }}>{$t.trim.annTextConfirmStart}</button>
+            </div>
+          </div>
+        </div>
+      {/if}
+      {#if whisperConfirm}
+        <div class="text-confirm-backdrop" role="presentation"
+          onclick={(e) => { if (e.target === e.currentTarget) whisperConfirm = null; }}>
+          <div class="text-confirm" role="dialog" aria-modal="true" aria-label={$t.trim.autoSubtitleDownloadTitle}>
+            <h3>{$t.trim.autoSubtitleDownloadTitle}</h3>
+            <p class="muted small">{fmt($t.trim.autoSubtitleDownloadBody, { size: fmtBytes(whisperConfirm.downloadBytes) })}</p>
+            {#if whisperConfirm.hint}<p class="muted small">{whisperConfirm.hint}</p>{/if}
+            <div class="row text-confirm-actions">
+              <button onclick={() => (whisperConfirm = null)}>{$t.trim.autoSubtitleDownloadCancel}</button>
+              <button class="primary" onclick={() => void confirmWhisperDownload()}>{$t.trim.autoSubtitleDownloadStart}</button>
             </div>
           </div>
         </div>
@@ -2208,6 +2384,14 @@
   .rail-style .inline { justify-content: space-between; }
   .rail-slider { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .rail-slider input { flex: 1; min-width: 0; }
+  .rail-whisper {
+    display: flex; flex-direction: column; gap: 5px;
+    border-top: 1px solid var(--border); padding-top: 8px; margin-top: 2px;
+  }
+  .rail-whisper-btn { justify-content: flex-start; }
+  .ann-rail.collapsed .rail-whisper-btn { justify-content: center; padding: 7px 0; }
+  .whisper-progress { overflow-wrap: anywhere; }
+  .rail-whisper progress { width: 100%; }
   /* 時間軸縮放捲動區 */
   .tl-scroll { overflow-x: auto; overflow-y: hidden; }
   .tl-inner { min-width: 100%; display: flex; flex-direction: column; gap: 6px; }

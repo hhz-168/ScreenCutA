@@ -84,6 +84,32 @@ export interface FfmpegDownloadProgress {
   downloaded: number;
   total: number;
 }
+export interface WhisperStatus {
+  engineReady: boolean;
+  enginePath: string | null;
+  /** 本平台可否一鍵下載引擎（macOS 為 false，需 brew install whisper-cpp） */
+  engineDownloadable: boolean;
+  modelReady: boolean;
+  modelPath: string | null;
+  /** 尚缺部分合計下載量 bytes（確認對話框顯示） */
+  downloadBytes: number;
+  hint: string | null;
+}
+export interface WhisperDownloadProgress {
+  stage: "download" | "verify" | "extract" | "install" | "done";
+  part: "engine" | "model" | "";
+  percent: number;
+  downloaded: number;
+  total: number;
+}
+export interface TranscribeProgress {
+  stage: "extract" | "transcribe" | "done";
+  percent: number;
+}
+export interface TranscribeResult {
+  segments: { start: number; end: number; text: string }[];
+  language: string | null;
+}
 export interface FfmpegStatus {
   found: boolean;
   path: string | null;
@@ -304,6 +330,17 @@ export const api = {
     pattern?: string, allMatches = false) =>
     invoke<FaceTrackResult>("track_text", { path, start, end, initial, pattern: pattern ?? null, allMatches }),
   cancelFaceTrack: () => invoke<void>("cancel_face_track"),
+  /** Whisper 自動字幕狀態（引擎/模型就緒、尚缺下載量） */
+  whisperStatus: () => invoke<WhisperStatus>("whisper_status"),
+  /** 下載 Whisper 引擎+small 量化模型（進度事件 whisper-download-progress） */
+  downloadWhisper: () => invoke<WhisperStatus>("download_whisper"),
+  /** Whisper 辨識影片音軌（進度事件 whisper-transcribe-progress） */
+  transcribeVideo: (path: string) =>
+    invoke<TranscribeResult>("transcribe_video", { path }),
+  cancelWhisper: () => invoke<void>("cancel_whisper"),
+  /** SRT 匯出到存檔視窗選的路徑 */
+  saveSrtFile: (path: string, content: string) =>
+    invoke<string>("save_srt_file", { path, content }),
 };
 
 export interface FaceBoxArg { x: number; y: number; width: number; height: number }

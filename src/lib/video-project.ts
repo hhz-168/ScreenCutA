@@ -83,6 +83,7 @@ function sanitizeAnn(raw: unknown, duration: number): VideoAnnotation | null {
       ? { followPattern: r.followPattern.slice(0, 500) }
       : {}),
     ...(r.followAll === true ? { followAll: true } : {}),
+    ...(r.auto === true ? { auto: true } : {}),
     keyframes,
   };
 }

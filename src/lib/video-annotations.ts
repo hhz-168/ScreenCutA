@@ -51,11 +51,14 @@ export interface VideoAnnotation {
   followPattern?: string;
   /** 文字跟隨全畫面開關（缺口重新跟隨沿用） */
   followAll?: boolean;
+  /** Whisper 自動字幕產生（重新辨識時取代舊的自動字幕；手動字幕無此欄） */
+  auto?: boolean;
 }
 
 export const DEFAULT_ANN_SECS = 3;
 export const ANN_FADE_SECS = 0.3;
-export const MAX_VIDEO_ANNS = 64;
+// 自動字幕段落可達數百，64 上限會擋下整批字幕；提高至 1000（燒錄 PNG 數隨之增加）
+export const MAX_VIDEO_ANNS = 1000;
 export const MAX_KEYFRAMES = 600;
 export const MIN_ANN_SECS = 0.1;
 
@@ -97,6 +100,7 @@ export function makeVideoAnn(
 export function duplicateVideoAnn(ann: VideoAnnotation, offset = 24): VideoAnnotation {
   return {
     ...ann,
+    auto: undefined, // 複製出來的是手動標註，重新辨識不取代它
     id: newId(),
     x: ann.x + offset,
     y: ann.y + offset,

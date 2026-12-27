@@ -7,6 +7,7 @@ mod settings;
 mod track;
 mod transparency;
 mod util;
+mod whisper;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -1975,6 +1976,121 @@ async fn download_ffmpeg(app: AppHandle, window: WebviewWindow) -> Result<String
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Whisper 自動字幕狀態（引擎/模型是否就緒、尚缺下載量、macOS brew 指引）。
+#[tauri::command]
+async fn whisper_status(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<whisper::WhisperStatus, String> {
+    require_main(&window)?;
+    let dest = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("whisper");
+    whisper::set_app_whisper_dir(dest.clone());
+    tauri::async_runtime::spawn_blocking(move || whisper::status(&dest))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 下載 Whisper 引擎+small 量化模型（使用者同意後前端才呼叫）：
+/// 固定版本、SHA-256 驗證、安裝到 app 資料目錄 whisper/，
+/// 進度以 whisper-download-progress 事件回報。已就緒部分跳過。
+#[tauri::command]
+async fn download_whisper(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<whisper::WhisperStatus, String> {
+    require_main(&window)?;
+    let dest = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("whisper");
+    whisper::set_app_whisper_dir(dest.clone());
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        whisper::download_and_install(&dest, &|p| {
+            let _ = emit_app.emit("whisper-download-progress", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whisper 自動字幕辨識：抽音軌 → whisper-cli（auto 語言）→ 段落。
+/// 進度事件 whisper-transcribe-progress；cancel_whisper 可取消。
+#[tauri::command]
+async fn transcribe_video(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<whisper::TranscribeResult, String> {
+    require_main(&window)?;
+    let dest = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("whisper");
+    whisper::set_app_whisper_dir(dest.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let input = ffmpeg::validate_input_file(&path, VIDEO_EXTS)?;
+        let ffmpeg_path = require_ffmpeg(&app)?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        let emit_app = app.clone();
+        whisper::transcribe(&dest, &ffmpeg_path, &input, info.has_audio, &|p| {
+            let _ = emit_app.emit("whisper-transcribe-progress", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_whisper(window: WebviewWindow) -> Result<(), String> {
+    require_main(&window)?;
+    whisper::request_cancel();
+    Ok(())
+}
+
+/// SRT 字幕匯出到使用者存檔視窗選的路徑（只收 .srt、非敏感目錄、大小上限）。
+#[tauri::command]
+async fn save_srt_file(
+    window: WebviewWindow,
+    path: String,
+    content: String,
+) -> Result<String, String> {
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() > 4 * 1024 * 1024 {
+            return Err("SRT 內容太大（上限 4MB）".to_string());
+        }
+        let target = PathBuf::from(path.trim());
+        let ext_ok = target
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("srt"))
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err("字幕匯出只支援 .srt".to_string());
+        }
+        if is_sensitive_path(&target) {
+            return Err("不能匯出到系統敏感目錄".to_string());
+        }
+        let parent_ok = target
+            .parent()
+            .map(|p| p.as_os_str().is_empty() || p.is_dir())
+            .unwrap_or(false);
+        if !parent_ok {
+            return Err("匯出目錄不存在".to_string());
+        }
+        std::fs::write(&target, content.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(target.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn require_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
     ffmpeg::find_ffmpeg(&settings::load(app).ffmpeg_path)
         .ok_or_else(|| "找不到 ffmpeg，請到設定頁點「下載 ffmpeg」一鍵下載，或安裝系統 ffmpeg".to_string())
@@ -3557,6 +3673,7 @@ pub fn run() {
             let handle = app.handle().clone();
             if let Ok(data_dir) = handle.path().app_data_dir() {
                 ffmpeg::set_app_ffmpeg_dir(data_dir.join("ffmpeg"));
+                whisper::set_app_whisper_dir(data_dir.join("whisper"));
             }
             let settings = settings::load(&handle);
             grant_asset_scope(&handle, &settings);
@@ -3661,6 +3778,11 @@ pub fn run() {
             record_preview_close,
             ffmpeg_status,
             download_ffmpeg,
+            whisper_status,
+            download_whisper,
+            transcribe_video,
+            cancel_whisper,
+            save_srt_file,
             probe_video,
             export_segments,
             export_gif_segments,
@@ -3730,6 +3852,31 @@ pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -
     match run() {
         Ok(v) => { println!("{v}"); 0 }
         Err(e) => { eprintln!("track-test failed: {e}"); 1 }
+    }
+}
+
+/// CLI Whisper 測試（debug only）：`--whisper-test <whisper目錄> <影片>`
+/// 先 download_and_install（已就緒跳過）再 transcribe，段落 JSON 輸出 stdout。
+#[cfg(debug_assertions)]
+pub fn cli_whisper_test(dir: &str, video: &str) -> i32 {
+    let run = || -> Result<serde_json::Value, String> {
+        let dest = PathBuf::from(dir);
+        let status = whisper::download_and_install(&dest, &|p| {
+            eprintln!("download {} {} {}% {}/{}", p.stage, p.part, p.percent, p.downloaded, p.total);
+        })?;
+        eprintln!("status: {}", serde_json::to_string(&status).unwrap_or_default());
+        let input = ffmpeg::validate_input_file(video, VIDEO_EXTS)?;
+        let ffmpeg_path = ffmpeg::find_ffmpeg("")
+            .ok_or_else(|| "找不到 ffmpeg".to_string())?;
+        let info = ffmpeg::probe(&ffmpeg_path, &input.to_string_lossy())?;
+        let result = whisper::transcribe(&dest, &ffmpeg_path, &input, info.has_audio, &|p| {
+            eprintln!("transcribe {} {}%", p.stage, p.percent);
+        })?;
+        serde_json::to_value(&result).map_err(|e| e.to_string())
+    };
+    match run() {
+        Ok(v) => { println!("{v}"); 0 }
+        Err(e) => { eprintln!("whisper-test failed: {e}"); 1 }
     }
 }
 
