@@ -18,7 +18,7 @@
     fmtTime, clamp, makeSegment, keptDuration, segmentAt, nextKeptTime,
     splitSegmentAt, deleteSegment, setSelectionIn, setSelectionOut,
     estimateExportBytes, estimateGifBytes, fmtBytes,
-    GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, clampTimelineZoom,
+    GIF_PRESETS, PLAYBACK_RATES, stepPlaybackRate, frameStepTime, clampTimelineZoom,
     maxTimelineZoom, zoomAnchorScrollLeft, rulerStepSecs,
     type Segment, type ExportPreset,
   } from "$lib/util";
@@ -226,7 +226,15 @@
   const kept = $derived(keptDuration(segments));
   const selIn = $derived(segments[0]?.start ?? 0);
   const selOut = $derived(segments[segments.length - 1]?.end ?? duration);
-  const frameStep = $derived(info && info.fps > 0 ? 1 / info.fps : 1 / 30);
+  let frameFlash = $state("");
+  let frameFlashTimer: ReturnType<typeof setTimeout> | undefined;
+  function stepFrames(frames: number) {
+    videoEl?.pause();
+    seek(frameStepTime(current, info?.fps ?? 30, frames));
+    frameFlash = `${frames > 0 ? "+" : ""}${frames} ${Math.abs(frames) === 1 ? $t.trim.frameUnit : $t.trim.frameUnitPlural}`;
+    clearTimeout(frameFlashTimer);
+    frameFlashTimer = setTimeout(() => (frameFlash = ""), 900);
+  }
   const isEdited = $derived(
     anns.length > 0 ||
       segments.length > 1 ||
@@ -989,12 +997,10 @@
       seek(current + 5);
     } else if (key === "ArrowLeft") {
       e.preventDefault();
-      videoEl?.pause();
-      seek(current - (e.shiftKey ? 1 : frameStep));
+      stepFrames(e.shiftKey ? -10 : -1);
     } else if (key === "ArrowRight") {
       e.preventDefault();
-      videoEl?.pause();
-      seek(current + (e.shiftKey ? 1 : frameStep));
+      stepFrames(e.shiftKey ? 10 : 1);
     } else if (key.toLowerCase() === "i") {
       pushUndo();
       segments = setSelectionIn(segments, current, duration);
@@ -1803,7 +1809,7 @@
         {#if trimMode === "preview"}
           <span class="muted small">{$t.trim.previewEqualsExport}</span>
         {/if}
-        <span class="time muted">{fmtTime(current)} / {fmtTime(duration)}</span>
+        <span class="time muted">{fmtTime(current)} / {fmtTime(duration)}{#if frameFlash} <strong>{frameFlash}</strong>{/if}</span>
         <span class="muted small">
           {$t.trim.keptDuration} {fmtTime(kept)} · {fmt($t.trim.segmentCount, { count: segments.length })}
         </span>

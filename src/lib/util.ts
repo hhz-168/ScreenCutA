@@ -382,6 +382,12 @@ export function stepPlaybackRate(rate: number, dir: 1 | -1): number {
   return PLAYBACK_RATES[next];
 }
 
+/** 逐幀步進：依影片實際 fps 吸附幀格（24fps 一幀=1/24），frames 可負。 */
+export function frameStepTime(current: number, fps: number, frames: number): number {
+  const f = fps > 0 && Number.isFinite(fps) ? fps : 30;
+  return Math.max(0, (Math.round(current * f) + frames) / f);
+}
+
 /** 時間軸縮放上限（全覽 1x 到逐秒細節）。 */
 export const TL_ZOOM_MAX = 20;
 

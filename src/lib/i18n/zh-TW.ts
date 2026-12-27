@@ -209,7 +209,9 @@ export const zhTW = {
     loadingTimeline: "產生時間軸縮圖與波形中…",
     splitFailed: "播放頭不在保留段內部，無法切割（先移動播放頭到段中間）",
     deleteFailed: "至少要保留一段",
-    shortcutsHint: "空白/K 播放暫停 · J/L 後退/快進 5 秒 · Shift+J/L 倍速 · ←/→ 逐幀（Shift 1 秒）· I/O 設起訖 · S 切割 · Delete 刪段 · Ctrl+Z 復原",
+    frameUnitPlural: "幀",
+    frameUnit: "幀",
+    shortcutsHint: "空白/K 播放暫停 · J/L 後退/快進 5 秒 · Shift+J/L 倍速 · ←/→ 逐幀（Shift 10 幀）· I/O 設起訖 · S 切割 · Delete 刪段 · Ctrl+Z 復原",
 
     annTools: "標註",
     annSelect: "選取",

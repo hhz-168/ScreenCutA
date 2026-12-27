@@ -30,6 +30,7 @@ import {
   fmtBytes,
   PLAYBACK_RATES,
   stepPlaybackRate,
+  frameStepTime,
   maxTimelineZoom,
   clampTimelineZoom,
   zoomAnchorScrollLeft,
@@ -231,4 +232,11 @@ test("timeline zoom: 上限依長度、clamp、游標錨點、刻度", () => {
   assert.equal(rulerStepSecs(33), 5);
   assert.equal(rulerStepSecs(3.3), 0.5);
   assert.equal(rulerStepSecs(600), 60);
+});
+
+test("frameStepTime 逐幀吸附幀格（24fps 一幀 1/24）", () => {
+  assert.ok(Math.abs(frameStepTime(1, 24, 1) - (1 + 1 / 24)) < 1e-9);
+  assert.ok(Math.abs(frameStepTime(1, 24, -10) - (1 - 10 / 24)) < 1e-9);
+  assert.equal(frameStepTime(0.01, 24, -1), 0);
+  assert.ok(Math.abs(frameStepTime(1.02, 24, 1) - 25 / 24) < 1e-9);
 });
