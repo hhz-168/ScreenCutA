@@ -19,7 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest, ubuntu-22.04]
+        # Linux 需 ubuntu-24.04：xcap → pipewire/libspa 0.10 用到
+        # spa_video_info_raw.flags、spa_meta_first 等較新 PipeWire API，
+        # ubuntu-22.04 的 libpipewire 0.3.48 headers 沒有，編譯失敗。
+        # 代價：產物 glibc 需求升到 2.39（README 已同步）。
+        platform: [windows-latest, macos-latest, ubuntu-24.04]
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -56,7 +60,7 @@ jobs:
           cache-workspaces: ./src-tauri -> target
 
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \

@@ -23,7 +23,7 @@ Grab the installer for your platform from GitHub Releases.
 
 - **Windows** (`.msi` / NSIS `.exe`): builds are currently **unsigned**, so SmartScreen may show "Windows protected your PC". Click **More info → Run anyway** if you trust the download source. Recording/trimming also needs ffmpeg (see below).
 - **macOS** (universal `.dmg`, Apple Silicon + Intel, macOS 12.3+): if the build is not signed/notarized, Gatekeeper may refuse to open it ("damaged" or "unidentified developer"). Right-click the app → **Open**, or go to System Settings → Privacy & Security → **Open Anyway**. On first capture, grant **Screen Recording** permission (System Settings → Privacy & Security → Screen Recording), then restart the app.
-- **Linux** (`.deb` / `.AppImage`): built on Ubuntu 22.04, so it needs **glibc ≥ 2.35** (Ubuntu 22.04+, Debian 12+, Fedora 36+ or similar) and WebKitGTK 4.1. The `.deb` declares its dependencies (including ffmpeg); the AppImage still needs system WebKitGTK/GTK libraries and, on some distros, FUSE 2 (`libfuse2`) to run.
+- **Linux** (`.deb` / `.AppImage`): built on Ubuntu 24.04, so it needs **glibc ≥ 2.39** (Ubuntu 24.04+, Debian 13+, Fedora 40+ or similar) and WebKitGTK 4.1. The `.deb` declares its dependencies (including ffmpeg); the AppImage still needs system WebKitGTK/GTK libraries and, on some distros, FUSE 2 (`libfuse2`) to run.
 
 Screenshot + annotation work without ffmpeg; recording and trimming need it.
 

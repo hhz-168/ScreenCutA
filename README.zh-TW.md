@@ -22,7 +22,7 @@
 
 - **Windows**（`.msi` / NSIS `.exe`）：目前 build **未簽章**，SmartScreen 可能跳「Windows 已保護您的電腦」。確認下載來源可信後，點 **其他資訊 → 仍要執行**。錄製/剪輯另需 ffmpeg（見下）。
 - **macOS**（universal `.dmg`，Apple Silicon + Intel，macOS 12.3+）：若 build 未簽章/未公證，Gatekeeper 可能拒絕開啟（顯示「已損毀」或「未識別的開發者」）。在 app 上按右鍵 → **打開**，或到系統設定 → 隱私權與安全性 → **仍要打開**。首次擷取需授權**螢幕錄製**權限（系統設定 → 隱私權與安全性 → 螢幕錄製），授權後重開 app。
-- **Linux**（`.deb` / `.AppImage`）：在 Ubuntu 22.04 上建置，需要 **glibc ≥ 2.35**（Ubuntu 22.04+、Debian 12+、Fedora 36+ 或同級）與 WebKitGTK 4.1。`.deb` 已宣告相依套件（含 ffmpeg）；AppImage 仍需系統的 WebKitGTK/GTK 函式庫，某些發行版還需 FUSE 2（`libfuse2`）才能執行。
+- **Linux**（`.deb` / `.AppImage`）：在 Ubuntu 24.04 上建置，需要 **glibc ≥ 2.39**（Ubuntu 24.04+、Debian 13+、Fedora 40+ 或同級）與 WebKitGTK 4.1。`.deb` 已宣告相依套件（含 ffmpeg）；AppImage 仍需系統的 WebKitGTK/GTK 函式庫，某些發行版還需 FUSE 2（`libfuse2`）才能執行。
 
 截圖與標註不需 ffmpeg；錄製與剪輯需要。
 

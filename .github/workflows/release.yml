@@ -18,7 +18,7 @@ jobs:
   # 發版前驗證：三處版號必須一致；tag 觸發時 tag 必須等於 v<版號>。
   verify:
     name: Verify version
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
@@ -70,7 +70,9 @@ jobs:
         include:
           - platform: macos-latest
             args: --target universal-apple-darwin --bundles app,dmg
-          - platform: ubuntu-22.04
+          # ubuntu-24.04：pipewire/libspa 0.10 需較新 PipeWire headers，
+          # 22.04 編不過（見 ci.yml 說明）；glibc 需求 2.39，README 已同步。
+          - platform: ubuntu-24.04
             args: --bundles deb,appimage
           - platform: windows-latest
             args: --bundles nsis,msi
@@ -107,7 +109,7 @@ jobs:
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \

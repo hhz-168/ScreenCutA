@@ -277,6 +277,29 @@ pub fn magnifier_crop_png_base64(
     Some(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// xcap `VideoRecorder` 的跨執行緒包裝。
+///
+/// macOS 上 xcap 內部持有 `Retained<SCStream>`（objc2 型別非 Send/Sync），
+/// 整個 `VideoRecorder` 因此非 Send，無法 move 進寫入執行緒（CI macOS
+/// cargo test 編譯失敗）；Windows/Linux 後端本身即 Send。
+///
+/// 安全理由：所有權只單向移交一次（呼叫端 → 寫入執行緒）。`start()` 在
+/// 移交前於呼叫端執行，移交後只有寫入執行緒呼叫 `stop()` 並 drop，
+/// 不存在跨執行緒同時存取（本包裝不 impl Sync，`&SendRecorder` 不能
+/// 跨執行緒共享）。xcap macOS 後端的串流狀態本就放在 `Arc<Mutex<..>>`
+/// 內，SCStream 的 start/stop 為 completion-handler API、可從任意
+/// queue 呼叫，ObjC retain/release 亦為原子操作。
+struct SendRecorder(xcap::VideoRecorder);
+
+// SAFETY: 見上方型別說明——單向所有權移交、移交後單執行緒存取。
+unsafe impl Send for SendRecorder {}
+
+impl SendRecorder {
+    fn stop(&self) -> xcap::XCapResult<()> {
+        self.0.stop()
+    }
+}
+
 /// 開始錄製。on_error 在 ffmpeg 中途死亡時呼叫一次（訊息字串）。
 pub fn start_recording(
     target: RecordTarget,
@@ -466,6 +489,8 @@ pub fn start_recording(
     let output_path_thread = output_path.clone();
     let ffmpeg_path_thread = ffmpeg_path.clone();
     let started_at = Instant::now();
+    // 移交給寫入執行緒（macOS VideoRecorder 非 Send，見 SendRecorder 說明）
+    let recorder = SendRecorder(recorder);
 
     let thread = std::thread::spawn(move || {
         let tick = Duration::from_secs_f64(1.0 / fps as f64);
