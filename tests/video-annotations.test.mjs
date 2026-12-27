@@ -181,12 +181,13 @@ test("移動聚光燈：超大畫布 bounds、overlay 只平移不縮放", () =>
   assert.equal(groups[0].first.x, 100);
 });
 
-test("標註只在區間內顯示（起點含、終點不含，區間外無殘影）", () => {
+test("標註只在區間內顯示（起訖含、區間外無殘影）", () => {
   const a = makeVideoAnn("rect", 2, 20); // 2..5
   assert.equal(annVisibleAt(a, 1.99), false);
   assert.equal(annVisibleAt(a, 2), true);
   assert.equal(annVisibleAt(a, 4.99), true);
-  assert.equal(annVisibleAt(a, 5), false);
+  assert.equal(annVisibleAt(a, 5), true); // 結尾幀含入，全片區間最後一幀不失效
+  assert.equal(annVisibleAt(a, 5.01), false);
   assert.equal(annVisibleAt(a, 8), false);
 });
 
@@ -258,7 +259,7 @@ test("跟丟 hide 模式：標註消失、匯出切段、fade 只在真端點", 
   assert.deepEqual([r.pieces[0].outStart, r.pieces[0].outEnd], [0, 3]);
   assert.deepEqual([r.pieces[1].outStart, r.pieces[1].outEnd], [6, 10]);
   // 跟丟切口不淡入淡出，只有標註真出現/消失端淡
-  assert.deepEqual([r.pieces[0].fadeIn, r.pieces[0].fadeOut], [true, false]);
+  assert.deepEqual([r.pieces[0].fadeIn, r.pieces[0].fadeOut], [false, false]); // start=0 貼開頭不淡入
   assert.deepEqual([r.pieces[1].fadeIn, r.pieces[1].fadeOut], [false, true]);
   // 全段跟丟 = dropped
   const r2 = remapAnnotations([a], [seg(0, 20)], { [a.id]: [{ start: 0, end: 10 }] }, "hide");
@@ -278,4 +279,33 @@ test("跟丟 stay 模式（預設）：停留最後位置、重新跟到跳正�
   assert.equal(r.pieces.length, 1);
   const mid = r.pieces[0].points.filter((pt) => pt.t > 3 && pt.t < 6);
   assert.ok(mid.length > 0 && mid.every((pt) => pt.x === 300));
+});
+
+test("區間=全片長：首尾幀全效不淡、結尾幀可見、匯出不淡（v0.15.9）", () => {
+  const a = { ...makeVideoAnn("mosaic", 0, 10, { x: 0, y: 0, width: 50, height: 50 }), end: 10 };
+  assert.equal(annAlphaAt(a, 0, 10), 1);
+  assert.equal(annAlphaAt(a, 9.99, 10), 1);
+  assert.equal(annAlphaAt(a, 10, 10), 1);
+  assert.equal(annVisibleAt(a, 0), true);
+  assert.equal(annVisibleAt(a, 10), true);
+  const r = remapAnnotations([a], [seg(0, 10)], undefined, "stay", 10);
+  assert.deepEqual([r.pieces[0].fadeIn, r.pieces[0].fadeOut], [false, false]);
+  // 不貼邊的端仍淡
+  const b = { ...makeVideoAnn("mosaic", 2, 10, {}), end: 8 };
+  const rb = remapAnnotations([b], [seg(0, 10)], undefined, "stay", 10);
+  assert.deepEqual([rb.pieces[0].fadeIn, rb.pieces[0].fadeOut], [true, true]);
+});
+
+test("followKind 記在標註：applyTrack/複製不洗掉（v0.15.9）", () => {
+  const a = { ...makeVideoAnn("blur", 0, 10, { x: 0, y: 0, width: 50, height: 50 }),
+    end: 10, followKind: "text", followPattern: "目標*", followAll: true };
+  const tracked = applyTrack(a, [
+    { t: 0, x: 0, y: 0, width: 50, height: 50 },
+    { t: 5, x: 100, y: 0, width: 50, height: 50 },
+  ]);
+  assert.equal(tracked.followKind, "text");
+  assert.equal(tracked.followPattern, "目標*");
+  const clone = duplicateVideoAnn(a, 0);
+  assert.equal(clone.followKind, "text");
+  assert.equal(clone.followAll, true);
 });

@@ -127,7 +127,7 @@ export function annVisibleAt(
   lost?: readonly LostRange[],
   behavior: LostBehavior = "stay",
 ): boolean {
-  if (t < ann.start || t >= ann.end) return false;
+  if (t < ann.start || t > ann.end) return false; // 結尾幀含入：區間=全片長時最後一幀也要顯示
   return behavior === "stay" || !isLostAt(lost, t);
 }
 
@@ -143,12 +143,14 @@ export function visibleSubRanges(
 }
 
 /** 預覽淡入淡出 alpha（0..1）；fade 關閉恆 1。 */
-export function annAlphaAt(ann: VideoAnnotation, t: number): number {
+export function annAlphaAt(ann: VideoAnnotation, t: number, duration?: number): number {
   if (!ann.fade) return 1;
   const d = Math.min(ANN_FADE_SECS, (ann.end - ann.start) / 2);
   if (d <= 0) return 1;
-  if (t < ann.start + d) return clamp((t - ann.start) / d, 0, 1);
-  if (t > ann.end - d) return clamp((ann.end - t) / d, 0, 1);
+  // 貼齊影片開頭/結尾的端不淡：區間=全片長時首尾幀也要全效（馬賽克不能失效）
+  if (ann.start > 0.01 && t < ann.start + d) return clamp((t - ann.start) / d, 0, 1);
+  const atVideoEnd = duration !== undefined && duration > 0 && ann.end >= duration - 0.01;
+  if (!atVideoEnd && t > ann.end - d) return clamp((ann.end - t) / d, 0, 1);
   return 1;
 }
 
@@ -156,8 +158,8 @@ export function annAlphaAt(ann: VideoAnnotation, t: number): number {
  * 預覽顯示 alpha：編輯模式區間內一律全不透明（新增當下立即看見，
  * 不被淡入起點 alpha=0 吃掉）；預覽模式照匯出效果淡入淡出。
  */
-export function annDisplayAlpha(ann: VideoAnnotation, t: number, preview: boolean): number {
-  return preview ? annAlphaAt(ann, t) : 1;
+export function annDisplayAlpha(ann: VideoAnnotation, t: number, preview: boolean, duration?: number): number {
+  return preview ? annAlphaAt(ann, t, duration) : 1;
 }
 
 const sortedKfs = (ann: VideoAnnotation): AnnKeyframe[] =>
@@ -423,6 +425,7 @@ export function remapAnnotations(
   segments: readonly Segment[],
   lostRanges?: Record<string, readonly LostRange[]>,
   behavior: LostBehavior = "stay",
+  duration?: number,
 ): RemapResult {
   const pieces: BurnPiece[] = [];
   const dropped: VideoAnnotation[] = [];
@@ -456,8 +459,10 @@ export function remapAnnotations(
         const points = times.map((t) => ({ t: toOut(t), ...geometryAt(ann, t, lost, behavior) }));
         pieces.push({
           ann, outStart: toOut(s), outEnd: toOut(e),
-          fadeIn: ann.fade && Math.abs(s - ann.start) < 0.01,
-          fadeOut: ann.fade && Math.abs(e - ann.end) < 0.01,
+          // 貼齊影片開頭/結尾不淡，首尾幀全效（與預覽 annAlphaAt 一致）
+          fadeIn: ann.fade && ann.start > 0.01 && Math.abs(s - ann.start) < 0.01,
+          fadeOut: ann.fade && !(duration !== undefined && duration > 0 && ann.end >= duration - 0.01)
+            && Math.abs(e - ann.end) < 0.01,
           points,
         });
       }

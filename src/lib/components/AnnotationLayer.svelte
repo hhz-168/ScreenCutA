@@ -417,7 +417,7 @@
   <!-- 馬賽克/模糊真效果層（在 SVG 下、影片上；預覽＝匯出） -->
   {#each visible.filter((a) => a.kind === "mosaic" || a.kind === "blur") as ann (ann.id)}
     {@const b = boundsOf(ann)}
-    {@const alpha = annDisplayAlpha(ann, current, previewMode)}
+    {@const alpha = annDisplayAlpha(ann, current, previewMode, duration)}
     {#if ann.kind === "blur"}
       <div
         class="mask-fx"
@@ -458,7 +458,7 @@
     {#each visible as ann (ann.id)}
       {@const g = geomOf(ann)}
       {@const b = boundsOf(ann)}
-      {@const alpha = annDisplayAlpha(ann, current, previewMode)}
+      {@const alpha = annDisplayAlpha(ann, current, previewMode, duration)}
       <g opacity={ann.opacity * alpha} data-ann={ann.id}>
         {#if ann.kind === "rect"}
           <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none"

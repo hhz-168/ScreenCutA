@@ -855,14 +855,16 @@
       }
       return;
     }
-    // 種類記在這個標註身上（文字連確認過的 pattern/全畫面一起記，缺口重跟沿用）
-    anns = anns.map((a) => a.id === ann.id ? {
-      ...a,
+    // 種類記在這個標註身上（文字連確認過的 pattern/全畫面一起記，缺口重跟沿用）。
+    // 後續 applyTrack/clone 必須用 annWithKind，否則舊 ann 覆寫會把 followKind 洗掉（v0.15.9 修）。
+    const annWithKind: VideoAnnotation = {
+      ...ann,
       followKind: kind,
       ...(kind === "text" && textOpts
         ? { followPattern: textOpts.pattern, followAll: textOpts.all }
         : {}),
-    } : a);
+    };
+    anns = anns.map((a) => a.id === ann.id ? annWithKind : a);
     followProgress = { done: 0, total: 1 };
     try {
       const result = kind === "face"
@@ -889,10 +891,10 @@
       if (kind === "text" && textOpts?.all && result.tracks && result.tracks.length > 0) {
         // 全畫面：第一條套原標註，其餘各複製一份標註套軌道
         const clones = result.tracks.slice(1).map((tr) => {
-          const clone = duplicateVideoAnn(ann, 0);
+          const clone = duplicateVideoAnn(annWithKind, 0);
           return { ann: applyTrack(clone, tr.samples), lost: tr.lost };
         });
-        const next = applyTrack(ann, result.tracks[0].samples);
+        const next = applyTrack(annWithKind, result.tracks[0].samples);
         anns = [...anns.map((a) => (a.id === ann.id ? next : a)), ...clones.map((c) => c.ann)];
         const lr = { ...lostRanges, [ann.id]: result.tracks[0].lost };
         for (const c of clones) lr[c.ann.id] = c.lost;
@@ -904,7 +906,7 @@
         seek(ann.start);
         return;
       }
-      const next = applyTrack(ann, samples);
+      const next = applyTrack(annWithKind, samples);
       anns = anns.map((a) => (a.id === ann.id ? next : a));
       lostRanges = { ...lostRanges, [ann.id]: result.lost };
       if (kind === "text" && result.targetText) {
@@ -1273,7 +1275,7 @@
   /** 組燒錄 payload：刪段重映射、靜態標註預渲染 PNG、遮罩軌跡。null=使用者取消。 */
   async function buildBurnPayload(): Promise<BurnPayloadArg | null> {
     if (anns.length === 0 || !info) return { images: [], masks: [] };
-    const { pieces, dropped } = remapAnnotations(anns, segments, lostRanges, lostBehavior);
+    const { pieces, dropped } = remapAnnotations(anns, segments, lostRanges, lostBehavior, duration);
     if (dropped.length > 0) {
       const msg = fmt($t.trim.annDroppedConfirm, { count: dropped.length });
       let proceed = true;
