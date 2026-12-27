@@ -2457,6 +2457,7 @@ async fn track_text(
     initial: track::FaceBox,
     pattern: Option<String>,
     all_matches: bool,
+    ocr_fps: Option<f64>,
 ) -> Result<track::FaceTrackResult, String> {
     require_main(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -2469,7 +2470,7 @@ async fn track_text(
         let app_progress = app.clone();
         track::track_text(
             Some(&app), &ffmpeg_path, &input, start, end, initial, info.width, info.height,
-            pattern, all_matches,
+            pattern, all_matches, ocr_fps.unwrap_or(6.0),
             &move |done, total| {
                 let _ = app_progress.emit(
                     "track-progress",
@@ -3710,7 +3711,7 @@ pub fn cli_track_test(video: &str, x: f64, y: f64, w: f64, h: f64, mode: &str) -
                 None, &ffmpeg_path, &input, 0.0, info.duration_secs,
                 initial, info.width, info.height,
                 if mode == "textall" { Some("目標*".to_string()) } else { None },
-                mode == "textall", &progress,
+                mode == "textall", 6.0, &progress,
             )?
         } else if mode == "object" {
             track::track_object(

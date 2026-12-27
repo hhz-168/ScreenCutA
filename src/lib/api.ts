@@ -72,6 +72,8 @@ export interface Settings {
   lastFollowKind: "face" | "text" | "object";
   /** 跟丟行為：停留最後位置（預設）或該段暫時消失。 */
   lostBehavior: "stay" | "hide";
+  /** 文字跟隨 OCR 取樣率 fps（1–24，預設 6）。 */
+  textOcrFps: number;
   /** 匯出圖檔上次選擇：邊距/背景/格式（按匯出時對話框選，記住上次）。 */
   exportPadding: number;
   exportBackground: "transparent" | "white";
@@ -299,10 +301,10 @@ export const api = {
   /** 文字跟隨首幀 probe：框內 OCR 文字供確認/修改（* ? 萬用） */
   ocrTextProbe: (path: string, at: number, initial: FaceBoxArg) =>
     invoke<string>("ocr_text_probe", { path, at, initial }),
-  /** 文字跟隨：確認樣式後 6fps 逐幀 OCR 定位（Linux 無 OCR，入口隱藏） */
+  /** 文字跟隨：批次畫布 OCR（1fps 整幀錨點＋每秒 ocrFps 格拼畫布單次 OCR；Linux 無 OCR，入口隱藏） */
   trackText: (path: string, start: number, end: number, initial: FaceBoxArg,
-    pattern?: string, allMatches = false) =>
-    invoke<FaceTrackResult>("track_text", { path, start, end, initial, pattern: pattern ?? null, allMatches }),
+    pattern?: string, allMatches = false, ocrFps = 6) =>
+    invoke<FaceTrackResult>("track_text", { path, start, end, initial, pattern: pattern ?? null, allMatches, ocrFps }),
   cancelFaceTrack: () => invoke<void>("cancel_face_track"),
 };
 
@@ -313,6 +315,7 @@ export interface FaceTrackResult {
   coverage: number;
   totalFrames: number;
   detectedFrames: number;
+  ocrCalls?: number;
   /** 文字跟隨辨識到的目標文字 */
   targetText?: string;
   /** 全畫面文字跟隨：每處符合文字一條軌道 */
