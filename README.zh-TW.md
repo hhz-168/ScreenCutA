@@ -1,5 +1,7 @@
 # ScreenCutA
 
+🌐 **官方網站**：https://hhz-168.github.io/ScreenCutA/
+
 [English](README.md)
 
 開源的螢幕截取、標註與錄製工具，支援 **Windows / macOS / Linux**，以 **Tauri 2 + Rust + Svelte 5** 開發。

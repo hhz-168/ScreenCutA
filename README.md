@@ -1,5 +1,7 @@
 # ScreenCutA
 
+🌐 **Website**: https://hhz-168.github.io/ScreenCutA/
+
 [繁體中文](README.zh-TW.md)
 
 Open-source screenshot, annotation and screen-recording tool for **Windows, macOS and Linux**, built with **Tauri 2 + Rust + Svelte 5**.

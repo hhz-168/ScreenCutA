@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenCutA — 螢幕截取、標註、錄製與剪輯</title>
+<meta name="description" content="ScreenCutA：開源螢幕截取、標註、錄製與影片剪輯工具，支援 Windows / macOS / Linux。人臉/文字/物件跟隨、OCR、Whisper 自動字幕。">
+<style>
+:root{--teal:#0b3d42;--teal2:#0e5560;--accent:#2dd4bf;--bg:#0a1517;--card:#102226;--text:#e8f4f2;--muted:#9fc3bd}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft JhengHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
+header{background:linear-gradient(160deg,var(--teal),var(--teal2));padding:56px 20px 40px;text-align:center;position:relative}
+header h1{font-size:2.6rem;margin:0 0 8px}header p{color:#cdeae4;max-width:720px;margin:0 auto 22px;font-size:1.08rem}
+.btn{display:inline-block;background:var(--accent);color:#06333a;font-weight:700;padding:11px 24px;border-radius:10px;text-decoration:none;margin:4px}
+.btn.ghost{background:transparent;color:var(--accent);border:1.5px solid var(--accent)}
+#lang{position:absolute;top:16px;right:16px;background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:8px;padding:6px 14px;cursor:pointer;font-size:.95rem}
+main{max-width:1060px;margin:0 auto;padding:36px 20px 60px}
+.hero{width:100%;border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.5);margin-bottom:40px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
+.card{background:var(--card);border:1px solid #1c3a3f;border-radius:14px;padding:22px}
+.card h3{margin:6px 0 8px;font-size:1.15rem}.card p{margin:0;color:var(--muted);font-size:.97rem}
+.ico{font-size:1.7rem}
+h2{margin:48px 0 18px;font-size:1.6rem}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+.shots figure{margin:0}.shots img{width:100%;border-radius:12px;border:1px solid #1c3a3f}
+.shots figcaption{text-align:center;color:var(--muted);margin-top:8px;font-size:.93rem}
+footer{text-align:center;color:var(--muted);padding:28px 20px 44px;font-size:.92rem}
+footer a{color:var(--accent)}
+[lang-en]{display:none}body.en [lang-en]{display:revert}body.en [lang-zh]{display:none}
+</style>
+</head>
+<body>
+<header>
+<button id="lang" onclick="document.body.classList.toggle('en');document.documentElement.lang=document.body.classList.contains('en')?'en':'zh-TW'">EN / 中文</button>
+<h1>🐭 ScreenCutA</h1>
+<p lang-zh>開源的螢幕截取、標註、錄製與影片剪輯工具，支援 Windows / macOS / Linux。截圖標註、錄影剪輯、人臉・文字・物件跟隨、OCR、Whisper 自動字幕，一支搞定。</p>
+<p lang-en>Open-source screenshot, annotation, screen-recording and video-editing tool for Windows, macOS and Linux. Face / text / object follow, OCR and Whisper auto subtitles — all in one app.</p>
+<a class="btn" href="https://github.com/hhz-168/ScreenCutA/releases/latest"><span lang-zh>⬇ 下載最新版</span><span lang-en>⬇ Download latest</span></a>
+<a class="btn ghost" href="https://github.com/hhz-168/ScreenCutA">GitHub</a>
+</header>
+<main>
+<img class="hero" lang-zh src="screenshots/editor-zh-TW.png" alt="ScreenCutA 標註編輯">
+<img class="hero" lang-en src="screenshots/editor-en.png" alt="ScreenCutA annotation editor">
+
+<div class="grid">
+<div class="card"><div class="ico">📸</div><h3 lang-zh>截圖</h3><h3 lang-en>Screenshot</h3>
+<p lang-zh>區域（凍結畫面拖曳選取）、全螢幕、指定視窗、3/5/10 秒延遲、多螢幕。全域快捷鍵 Ctrl+Shift+A/F/R。</p>
+<p lang-en>Region (frozen-frame drag select), fullscreen, window, 3/5/10s delay, multi-monitor. Global hotkeys Ctrl+Shift+A/F/R.</p></div>
+
+<div class="card"><div class="ico">✏️</div><h3 lang-zh>標註編輯</h3><h3 lang-en>Annotation editor</h3>
+<p lang-zh>自寫 SVG 物件編輯器：框、箭頭、文字、步驟數字、馬賽克、手撕紙邊、圖層、群組、無界畫布，跨分頁整包複製貼上，自動存檔。</p>
+<p lang-en>Built-in SVG object editor: boxes, arrows, text, step numbers, mosaic, torn-paper edges, layers, groups, unbounded canvas, cross-tab package copy/paste, autosave.</p></div>
+
+<div class="card"><div class="ico">🎥</div><h3 lang-zh>螢幕錄製</h3><h3 lang-en>Screen recording</h3>
+<p lang-zh>浮動控制條、3-2-1 倒數、真暫停、系統音訊/麥克風混音、錄製放大鏡，控制條與邊框不入鏡。</p>
+<p lang-en>Floating control bar, 3-2-1 countdown, true pause, system/mic audio mix, recording magnifier — controls stay out of the capture.</p></div>
+
+<div class="card"><div class="ico">🎬</div><h3 lang-zh>影片剪輯</h3><h3 lang-en>Video editing</h3>
+<p lang-zh>時間軸縮圖＋波形、刪段拼接、標註軌、預覽＝匯出 MP4/GIF、逐幀步進、0.1–2x 倍速。</p>
+<p lang-en>Timeline thumbnails + waveform, cut &amp; concat, annotation track, preview = exported MP4/GIF, frame stepping, 0.1–2x speed.</p></div>
+
+<div class="card"><div class="ico">🎯</div><h3 lang-zh>自動跟隨</h3><h3 lang-en>Auto follow</h3>
+<p lang-zh>馬賽克/模糊框住目標，人臉、文字、物件三種跟隨 24fps 自己移動。文字跟隨批次畫布 OCR，又快又準。</p>
+<p lang-en>Frame a target with mosaic/blur and it follows by itself — face, text or object tracking at 24fps. Text follow uses batch-canvas OCR: fast and accurate.</p></div>
+
+<div class="card"><div class="ico">🔤</div><h3 lang-zh>OCR 文字辨識</h3><h3 lang-en>OCR</h3>
+<p lang-zh>Windows OneOCR（繁中佳）、macOS Vision，離線辨識；點一行立刻複製，貼上為文字物件。</p>
+<p lang-en>Windows OneOCR and macOS Vision, fully offline. Click a line to copy it instantly, or paste as a text object.</p></div>
+
+<div class="card"><div class="ico">💬</div><h3 lang-zh>Whisper 自動字幕</h3><h3 lang-en>Whisper auto subtitles</h3>
+<p lang-zh>本機 whisper.cpp small 量化模型辨識音軌，生成可編輯字幕條，匯出燒錄或 SRT。同意才下載模型，之後全離線。</p>
+<p lang-en>Local whisper.cpp (small quantized) transcribes audio into editable subtitle bars; burn in or export SRT. Model downloads only with your consent, then fully offline.</p></div>
+
+<div class="card"><div class="ico">🎨</div><h3 lang-zh>12 種主題・中英雙語</h3><h3 lang-en>12 themes · zh/en UI</h3>
+<p lang-zh>繁體中文 + English 介面，12 種主題即點即換，歷史紀錄虛擬列表，幾千筆也流暢。</p>
+<p lang-en>Traditional Chinese + English UI, 12 instant themes, virtualized history that stays smooth with thousands of entries.</p></div>
+
+<div class="card"><div class="ico">🔒</div><h3 lang-zh>免費開源・資料不上傳</h3><h3 lang-en>Free, open source, private</h3>
+<p lang-zh>MIT 授權，Tauri 2 + Rust + Svelte 5，安裝包小、啟動快。截圖錄影只存你的電腦。</p>
+<p lang-en>MIT licensed, Tauri 2 + Rust + Svelte 5 — small installer, fast startup. Your captures never leave your computer.</p></div>
+</div>
+
+<h2 lang-zh>畫面截圖</h2><h2 lang-en>Screenshots</h2>
+<div class="shots">
+<figure><img lang-zh src="screenshots/home-zh-TW.png" alt="主畫面"><img lang-en src="screenshots/home-en.png" alt="Home"><figcaption lang-zh>截圖 / 錄製主畫面</figcaption><figcaption lang-en>Capture / Record</figcaption></figure>
+<figure><img lang-zh src="screenshots/trim-zh-TW.png" alt="影片剪輯"><img lang-en src="screenshots/trim-en.png" alt="Trim"><figcaption lang-zh>影片剪輯（標註軌）</figcaption><figcaption lang-en>Video trimming</figcaption></figure>
+<figure><img lang-zh src="screenshots/history-zh-TW.png" alt="歷史紀錄"><img lang-en src="screenshots/history-en.png" alt="History"><figcaption lang-zh>歷史紀錄</figcaption><figcaption lang-en>History</figcaption></figure>
+<figure><img lang-zh src="screenshots/settings-zh-TW.png" alt="設定"><img lang-en src="screenshots/settings-en.png" alt="Settings"><figcaption lang-zh>設定</figcaption><figcaption lang-en>Settings</figcaption></figure>
+</div>
+
+<h2 lang-zh>下載</h2><h2 lang-en>Download</h2>
+<p lang-zh>到 <a href="https://github.com/hhz-168/ScreenCutA/releases/latest" style="color:var(--accent)">GitHub Releases</a> 下載：Windows（setup.exe / msi）、macOS universal dmg（已簽章公證）、Linux（deb / AppImage）。錄製與剪輯需 ffmpeg，找不到時 app 內一鍵下載。</p>
+<p lang-en>Grab it from <a href="https://github.com/hhz-168/ScreenCutA/releases/latest" style="color:var(--accent)">GitHub Releases</a>: Windows (setup.exe / msi), macOS universal dmg (signed &amp; notarized), Linux (deb / AppImage). Recording/trimming needs ffmpeg — one-click in-app download if missing.</p>
+</main>
+<footer>ScreenCutA · MIT License · <a href="https://github.com/hhz-168/ScreenCutA">github.com/hhz-168/ScreenCutA</a></footer>
+</body>
+</html>
