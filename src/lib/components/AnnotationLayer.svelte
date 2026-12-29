@@ -161,7 +161,18 @@
     | { mode: "move"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds; checkpointed: boolean; playing: boolean; fromT: number; lastT: number; lastGeom: Bounds | null }
     | { mode: "resize"; ann: VideoAnnotation; corner: string; orig: Bounds; checkpointed: boolean; playing: boolean; fromT: number; lastT: number; lastGeom: Bounds | null }
     | { mode: "track"; ann: VideoAnnotation; startX: number; startY: number; orig: Bounds };
-  let drag: Drag | null = null;
+  let drag = $state.raw<Drag | null>(null);
+  /** 畫布游標依工具/拖曳：繪圖類十字、文字/字幕 I-beam、拖移 grabbing、縮放對應方向。 */
+  const layerCursor = $derived(
+    drag?.mode === "resize"
+      ? (drag.corner === "nw" || drag.corner === "se" ? "nwse-resize"
+        : drag.corner === "ne" || drag.corner === "sw" ? "nesw-resize"
+        : drag.corner === "n" || drag.corner === "s" ? "ns-resize" : "ew-resize")
+    : drag?.mode === "move" || drag?.mode === "track" ? "grabbing"
+    : tool === "text" || tool === "subtitle" ? "text"
+    : tool !== "select" || recording ? "crosshair"
+    : "default",
+  );
 
   function nextStepValue(): number {
     const values = annotations.filter((a) => a.kind === "step").map((a) => a.value);
@@ -438,9 +449,11 @@
     bind:this={svgEl}
     bind:clientWidth={wrapW}
     class="ann-layer"
+    style="cursor:{layerCursor}"
     class:drawing={tool !== "select" || recording}
     class:preview={previewMode}
     class:selecting={tool === "select" && !previewMode}
+    class:dragging={drag?.mode === "move" || drag?.mode === "track"}
     viewBox="0 0 {videoW} {videoH}"
     preserveAspectRatio="none"
     onpointerdown={onPointerDown}
@@ -588,6 +601,7 @@
   .ann-layer.drawing { cursor: crosshair; }
   .ann-layer.preview { pointer-events: none; }
   .ann-layer.selecting [data-ann] { cursor: move; }
+  .ann-layer.dragging, .ann-layer.dragging * { cursor: grabbing !important; }
   .ann-layer .handle-hit { pointer-events: all; }
   .ann-layer .handle-nw, .ann-layer .handle-se { cursor: nwse-resize; }
   .ann-layer .handle-ne, .ann-layer .handle-sw { cursor: nesw-resize; }

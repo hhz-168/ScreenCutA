@@ -100,4 +100,5 @@ cd src-tauri; cargo test
 MIT，見 [LICENSE](LICENSE)。打包的第三方元件（Svelte、Lucide、Tauri、xcap）與 ffmpeg 說明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 - v0.15.2：修復文字跟隨「OCR 執行緒異常」（搜尋區/裁切超界 panic 與引擎鎖毒化防護）。
+- v0.21.2：OCR 結果點任一行立刻複製該行文字到剪貼簿（附 toast 提示）；標註編輯畫布游標依工具變化（繪圖十字、文字 I-beam、拖曳 grabbing、縮放方向游標）。
 - v0.21.1：自動存檔強化（序列化寫入、錯誤 toast＋重試、損壞 sidecar/專案備份為 `.bak` 不靜默覆寫、改回未編輯會存回不讓舊專案復活）、錄製停止/開始競態修復、字幕燒錄分批多 pass（上限 1000 個標註）、ffmpeg protocol/format whitelist 與拒 UNC 路徑、macOS 麥克風權限（Info.plist＋entitlements）、language 正規化、CI 前端測試與 Dependabot。

@@ -101,4 +101,5 @@ Version is kept in sync across `package.json`, `src-tauri/Cargo.toml`, `src-taur
 MIT — see [LICENSE](LICENSE). Bundled third-party components (Svelte, Lucide, Tauri, xcap) and the ffmpeg situation are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 - v0.15.2: fix text-follow "OCR thread error" (out-of-frame crop panic and engine lock poisoning guards).
+- v0.21.2: click an OCR result line to copy that line to the clipboard instantly (with toast); editor canvas cursor follows the tool (crosshair for drawing, I-beam for text, grabbing while dragging, directional resize).
 - v0.21.1: autosave hardening (serialized writes, error toasts with retry, corrupt sidecar/project backed up as `.bak` instead of silently overwritten, reverting to unedited saves back instead of resurrecting the old project), recording stop/begin race fixes, subtitle burn-in batched multi-pass (up to 1000 annotations), ffmpeg protocol/format whitelists and UNC path rejection, macOS microphone permission (Info.plist + entitlements), language normalization, CI frontend tests and Dependabot.

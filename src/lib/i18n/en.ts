@@ -173,6 +173,8 @@ export const en: Messages = {
     ocrEmpty: "No text recognized",
     ocrCopyAll: "Copy all text",
     ocrCopied: "OCR text copied",
+    ocrLineCopied: "Line copied",
+    ocrLineCopyHint: "Click to copy this line",
     ocrPasteText: "Paste as text object",
     ocrEngine: "Engine: {engine}",
     ocrClose: "Close OCR panel",

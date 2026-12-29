@@ -364,7 +364,7 @@
   let dirty = false;
   let cancelled = false;
   let timers: ReturnType<typeof setTimeout>[] = [];
-  let spaceDown = false;
+  let spaceDown = $state(false);
   let editing = $state<{ id: string; value: string; original: string } | null>(null);
   let propEditCaptured = false;
   let ctxMenu = $state<{ x: number; y: number; targetId: string | null; groupId?: string | null; fromTab?: boolean } | null>(null);
@@ -375,7 +375,7 @@
     | { type: "resize"; ids: string[]; handle: Handle; start: Point; origs: Annotation[]; origBounds: Bounds; pushed: boolean }
     | { type: "elbowMid"; id: string; orig: ElbowAnnotation; pushed: boolean }
     | { type: "pan"; startClient: Point; origPan: Point };
-  let drag: Drag | null = null;
+  let drag = $state.raw<Drag | null>(null);
 
   const selectedList = $derived(annotations.filter((a) => selectedIds.includes(a.id)));
   const selected = $derived(
@@ -2211,6 +2211,18 @@
       busy = false;
     }
   }
+  /** 點 OCR 結果任一行：高亮該行 bbox 並立刻複製該行文字到剪貼簿。 */
+  async function copyOcrLine(i: number) {
+    const line = ocrLines[i];
+    if (!line) return;
+    ocrHighlight = i;
+    try {
+      await writeText(line.text);
+      onToast($t.editor.ocrLineCopied);
+    } catch (e) {
+      onToast(fmt($t.editor.copyFailed, { error: String(e) }), true);
+    }
+  }
   async function copyOcrText() {
     if (!ocrLines.length) return;
     try {
@@ -2278,6 +2290,17 @@
     nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize",
     n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize",
   };
+  /** 畫布游標依工具/拖曳狀態：繪圖類十字、文字 I-beam、選取預設、拖移/平移 grabbing、縮放對應方向。 */
+  const viewportCursor = $derived(
+    cutMode ? "crosshair"
+    : drag?.type === "resize" ? handleCursor[drag.handle]
+    : drag?.type === "elbowMid" ? "ew-resize"
+    : drag ? (drag.type === "draw" ? (drag.tool === "text" ? "text" : "crosshair") : "grabbing")
+    : spaceDown ? "grab"
+    : tool === "text" ? "text"
+    : tool === "select" ? "default"
+    : "crosshair",
+  );
   const showTextStyle = $derived(
     tool === "text" || selectedList.some((a) => a.kind === "text"),
   );
@@ -2426,8 +2449,8 @@
       </div>
 
       <div
-        class={["viewport", cutMode && "cut-mode"]}
-        style="background-position:{pan.x}px {pan.y}px;background-size:{24 * scale}px {24 * scale}px"
+        class={["viewport", cutMode && "cut-mode", (drag?.type === "move" || drag?.type === "pan") && "dragging"]}
+        style="background-position:{pan.x}px {pan.y}px;background-size:{24 * scale}px {24 * scale}px;cursor:{viewportCursor}"
         bind:this={viewport}
         id="{clipUid}-viewport"
         role="application"
@@ -2765,7 +2788,8 @@
             {:else}
               {#each ocrLines as line, i (i)}
                 <button class={["ocr-line", ocrHighlight === i && "active"]}
-                  onclick={() => (ocrHighlight = ocrHighlight === i ? null : i)}
+                  title={$t.editor.ocrLineCopyHint}
+                  onclick={() => void copyOcrLine(i)}
                   onmouseenter={() => (ocrHighlight = i)}>
                   {line.text}
                 </button>
@@ -2930,6 +2954,7 @@
   }
   .stage-svg { position: absolute; left: 0; top: 0; display: block; }
   .viewport.cut-mode, .viewport.cut-mode * { cursor: crosshair !important; }
+  .viewport.dragging, .viewport.dragging * { cursor: grabbing !important; }
   .scrollbar {
     position: absolute; z-index: 9; background: color-mix(in srgb, var(--surface-2) 55%, transparent);
     touch-action: none; user-select: none;
@@ -2944,7 +2969,7 @@
   .scrollbar-x .scroll-thumb { top: 2px; bottom: 2px; }
   .scrollbar:hover .scroll-thumb { opacity: 0.8; }
   .scroll-thumb:active { opacity: 1; background: var(--accent); }
-  .viewport.cut-mode .scrollbar, .viewport.cut-mode .scrollbar * { cursor: default !important; }
+  .viewport .scrollbar, .viewport .scrollbar * { cursor: default !important; }
   .cut-mask {
     position: absolute; z-index: 6; background: rgba(0,0,0,0.45);
     pointer-events: none;
@@ -3003,7 +3028,7 @@
   .ocr-line {
     border: none; background: transparent; text-align: left; padding: 5px 7px;
     border-radius: 7px; font-size: 13px; line-height: 1.45; color: var(--text);
-    white-space: pre-wrap; word-break: break-word;
+    white-space: pre-wrap; word-break: break-word; cursor: pointer;
   }
   .ocr-line:hover { background: var(--surface-2); }
   .ocr-line.active { background: var(--accent-soft); color: var(--accent); }

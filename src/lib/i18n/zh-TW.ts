@@ -171,6 +171,8 @@ export const zhTW = {
     ocrEmpty: "沒有辨識到文字",
     ocrCopyAll: "複製全文",
     ocrCopied: "OCR 全文已複製",
+    ocrLineCopied: "已複製該行文字",
+    ocrLineCopyHint: "點一下複製這行文字",
     ocrPasteText: "貼上為文字物件",
     ocrEngine: "引擎：{engine}",
     ocrClose: "關閉 OCR 面板",
