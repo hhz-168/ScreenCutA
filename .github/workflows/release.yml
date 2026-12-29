@@ -186,7 +186,7 @@ jobs:
       # `-- --locked` 把 --locked 透傳給 cargo，依 Cargo.lock 鎖定依賴。
       - name: Build and release (macOS signed/notarized)
         if: matrix.platform == 'macos-latest' && steps.apple.outputs.signed == 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -215,7 +215,7 @@ jobs:
       # 不帶任何 APPLE_* env，避免空字串被 Tauri 誤判為已設定簽章。
       - name: Build and release (unsigned / Windows / Linux)
         if: matrix.platform != 'macos-latest' || steps.apple.outputs.signed != 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
