@@ -3705,7 +3705,7 @@ dependencies = [
  "chrono",
  "cpal",
  "image",
- "libloading 0.8.9",
+ "libloading 0.9.1",
  "objc2",
  "objc2-foundation",
  "objc2-vision",
