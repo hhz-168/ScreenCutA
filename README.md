@@ -1,6 +1,6 @@
 # ScreenCutA
 
-🌐 **Website**: https://hhz-168.github.io/ScreenCutA/
+<img src="docs/logo.png" alt="ScreenCutA logo" width="128">
 
 [繁體中文](README.zh-TW.md)
 
