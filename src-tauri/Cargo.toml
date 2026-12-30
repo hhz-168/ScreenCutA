@@ -36,7 +36,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # 錄製音訊擷取（WASAPI loopback / 麥克風，MIT/Apache-2.0）
-cpal = "0.15"
+cpal = "0.18"
 # 一鍵下載 ffmpeg 的 SHA-256 驗證（已在依賴樹，MIT/Apache-2.0）
 sha2 = "0.11"
 
